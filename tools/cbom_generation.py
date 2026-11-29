@@ -221,16 +221,41 @@ class _BatchInputs:
 
 class _V3BatchInputs(_BatchInputs):
     """Partition a single trusted V3 snapshot; never accept caller indexes."""
-    def __init__(self, published):
+    def __init__(self, published, *, retain_projections=False):
+        _require(type(retain_projections) is bool)
         from tools import portal_asset_indexes
         crypto = portal_indexes._project_v3_crypto_indexes(published)
         assets = portal_asset_indexes._project_v3_asset_indexes(published)
         super().__init__(published, crypto, assets)
         assessed = published.artifacts.get('assessed_evidence.json')
         self.assessed_sha256 = None if assessed is None else hashlib.sha256(assessed).hexdigest()
+        self.retain_projections = retain_projections
+        if retain_projections:
+            # Keep the original full projections, not copies per host. Charge
+            # the extra retained references and the completed-pair registry.
+            self.charge(3)
+            self.crypto_projection = crypto
+            self.asset_projection = assets
+            self.completed_pairs = {}
 
 
-def _prepare_v3_cbom_batch(published):
+def _retained_v3_projections(published, batch):
+    # An internal consistency check, not an authenticator. Only the trusted
+    # assembly call chain constructs this batch from the actual snapshot.
+    _require(type(batch) is _V3BatchInputs and batch.published is published
+             and batch.retain_projections is True)
+    crypto, assets = batch.crypto_projection, batch.asset_projection
+    m = published.manifest
+    _require(type(crypto) is type(assets) is dict
+             and crypto['run_id'] == assets['run_id'] == m['run_id']
+             and crypto['assessed'] is assets['assessed'] is (published.assessed is not None)
+             # Crypto registry contains referenced hosts, not coverage-only hosts.
+             and set(crypto['hosts']) <= set(batch.hosts)
+             and set(assets['hosts']) == set(batch.hosts) == set(m['expected_host_ids']))
+    return crypto, assets
+
+
+def _prepare_v3_cbom_batch(published, *, retain_projections=False):
     """Private C4b-1 admission and bounded full-run partition, once per run.
 
     The caller owns the original actual open_v3 snapshot. This function is
@@ -240,7 +265,8 @@ def _prepare_v3_cbom_batch(published):
     code = None
     try:
         _require(type(published) is run_store.PublishedRun)
-        return _V3BatchInputs(published)
+        _require(type(retain_projections) is bool)
+        return _V3BatchInputs(published, retain_projections=retain_projections)
     except CBOMGenerationError:
         raise
     except run_store.StoreError as exc:
@@ -1091,8 +1117,17 @@ def _build_v3_cbom_projection_bytes(published, host_id, *, batch, limit=None):
     _require(0 < cap <= MAX_BYTES, 'CBOM_SIZE_LIMIT')
     code = None
     try:
+        if batch.retain_projections:
+            _require(host_id not in batch.completed_pairs)
         bom, provenance = _V3Projection(published, host_id, include_certificates=True, batch=batch).finish()
-        return _serialize_cbom_pair(bom, provenance, cap)
+        pair = _serialize_cbom_pair(bom, provenance, cap)
+        if batch.retain_projections:
+            # Private same-call byte binding to the actual validated pair.
+            # Not a publication receipt, not a caller-supplied proof.
+            batch.charge(5)
+            batch.completed_pairs[host_id] = tuple((len(raw), hashlib.sha256(raw).hexdigest())
+                                                   for raw in pair)
+        return pair
     except CBOMGenerationError:
         raise
     except cbom_validation.CBOMValidationError as exc:

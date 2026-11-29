@@ -289,3 +289,51 @@ version, or automatic catalog recovery. Catalog lock precedes run lock;
 release the run-only probe first. Explicit catalog rebuild is required after
 publication. Formal filesystem/power-loss/load, Windows/Linux file:// browser,
 production target and release acceptance remain #28.
+
+## I2-C4b-3a: private verified V3 payload assembly
+
+Only the trusted caller owning an unmodified result of actual
+`RunStore.open_v3` may use `_assemble_v3_payload(published)`. The V3
+1.1.0 / B04_PRODUCER_V3 / B04_V3_CAPACITY_R2 SYNTHETIC admission and
+1--10 expected hosts remain the original C4b-1 contract. This is neither a
+public Store/path/JSON reader nor an authenticator. No implicit mode switch,
+reopening, recovery, reassessment, acquisition or publication is performed.
+Older private assemblers and public V1--V6 readers retain their own contracts.
+
+The private completed `_assemble_v3_buffers` work state shares the actual
+snapshot and original retained crypto and asset projection references from
+one `_prepare_v3_cbom_batch(..., retain_projections=True)` call. The default
+C4b-2 single-host path does not retain these full projections. Retention and
+completed-pair bindings charge the original batch membership budget. C2 keeps
+its internal crypto membership check; the named shared crypto projection is
+also evaluated once (two crypto projections total). Asset and summary
+projections, batch partitioning and verified taxonomy are each performed once.
+Summary reuses the same retained batch, never caller-provided indexes; asset
+pages use the existing render-only projection path. The crypto host registry
+may omit hosts without crypto references; coverage and asset registries and
+per-host pairs retain all expected hosts, including missing and failed hosts.
+
+The private payload consists of exactly 9 + 2h nonempty immutable byte
+buffers, with sorted fixed names and size/SHA-256 entries: four HTML pages
+(certificates, services, findings, coverage), asset_indexes.json and
+scan_summary.json, algorithms.csv, certificates.csv, summary.csv, and the
+CBOM/provenance pair for each expected host. The same C4b-2 generator and
+actual pinned CycloneDX 1.6 schema/reference validation produce every pair.
+Its internal same-call size/hash binding, canonical decode and V3-only
+metadata checks bind device/host, run, source, scope, saved CFF and evidence,
+coverage, local observations, claims, definitions and references. Unknown
+standalone key algorithms remain unknown; no invented algorithmRef or
+foreign-host links. The completed work state supplies five batch-wide download
+entries and each host's own pair only. These bindings are not a new receipt
+or public proof. HTML rendering and CSV escaping keep the original contracts.
+
+Source, membership and row caps are unchanged. Every new serialization uses
+actual remaining budgets: HTML 16 MiB/page and 128 MiB total; JSON 32 MiB each;
+CSV 16 MiB/file and 32 MiB total; CBOM/provenance 32 MiB/pair and 256 MiB total;
+512 MiB payload aggregate. No truncation or partial return. Derived limits
+map to PORTAL_PAYLOAD_SIZE_LIMIT; invalid source, proof, schema, reference or
+pair to PORTAL_PAYLOAD_INVALID. Local pinned schema/template reads are allowed;
+no network, subprocess, filesystem mutation or publication. Root/index, CSS,
+search, receipt, catalog and public V3 Portal activation are not part of this
+slice. Full V3 render buffers and actual safe publication require later
+separately authorized work; formal capacity and browser QA remain #28.

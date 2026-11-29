@@ -75,8 +75,9 @@ class _Bytes:
         return bytes(self.data)
 
 
-def _json_bytes(p):
-    out = _Bytes(_MAX_JSON)
+def _json_bytes(p, *, limit=None):
+    _require(limit is None or (type(limit) is int and limit >= 0), 'SUMMARY_SIZE_LIMIT')
+    out = _Bytes(_MAX_JSON if limit is None else min(_MAX_JSON, limit))
     for chunk in json.JSONEncoder(ensure_ascii=True, sort_keys=True, separators=(',', ':'),
                                   allow_nan=False).iterencode(p):
         out.write(chunk)
@@ -99,7 +100,7 @@ def _collector_attempt(host, requested, row):
 
 
 class _Projection:
-    def __init__(self, published, *, crypto=None, v3_context=None):
+    def __init__(self, published, *, crypto=None, v3_context=None, v3_batch=None):
         # As in #21, this API is not an authenticator for a caller-created
         # NamedTuple. Supply the unmodified result of trusted RunStore.open.
         _require(type(published) is run_store.PublishedRun)
@@ -108,12 +109,15 @@ class _Projection:
         _require(m['run_id'] == doc['run']['run_id'] and 0 < len(ids) <= 1000 and
                  ids == sorted(set(ids)) and set(ids) == set(doc['run']['expected_host_ids']))
         if v3_context is None:
-            _require(not portal_indexes._is_v3_manifest(m))
+            _require(v3_batch is None and not portal_indexes._is_v3_manifest(m))
             for name in ('evidence.json', *(['assessed_evidence.json'] if assessed is not None else [])):
                 _require(type(artifacts.get(name)) is bytes and 0 < len(artifacts[name]) <= evidence.MAX_BYTES)
         else:
             # No caller-provided crypto dictionary is accepted in V3 mode.
             _require(v3_context.published is published and crypto is None)
+            if v3_batch is not None:
+                from tools import cbom_generation
+                crypto, _ = cbom_generation._retained_v3_projections(published, v3_batch)
         self.v3_context = v3_context
         self.published, self.m, self.doc, self.saved = published, m, doc, assessed
         self._crypto = crypto
@@ -350,7 +354,8 @@ class _Projection:
         if self.v3_context is None:
             crypto = self._crypto if self._crypto is not None else portal_indexes.project_crypto_indexes(self.published)
         else:
-            crypto = portal_indexes._project_crypto_indexes(self.published, v3_context=self.v3_context)
+            crypto = (self._crypto if self._crypto is not None else
+                      portal_indexes._project_crypto_indexes(self.published, v3_context=self.v3_context))
         _require(crypto['run_id'] == self.m['run_id'])
         index = crypto['algorithms']
         self.unresolved = self.b.refs(index['unresolved_claim_ids'])
@@ -432,11 +437,19 @@ def _project_scan_summary(published, *, crypto=None):
     return result
 
 
-def _project_v3_scan_summary(published):
-    """Explicit private summary of the unmodified trusted V3 publication."""
+def _project_v3_scan_summary(published, *, batch=None, limit=None):
+    """Private V3 summary; only the trusted retained batch may supply crypto.
+
+    Without a batch, preserve the original independent projection path.
+    No caller-provided crypto dictionary is accepted in either V3 mode.
+    """
+    _require(batch is not None or limit is None)
     context = portal_indexes._v3_projection_context(published)
-    result = _Projection(published, v3_context=context).finish()
-    _json_bytes(result)
+    result = _Projection(published, v3_context=context, v3_batch=batch).finish()
+    if limit is None:
+        _json_bytes(result)
+    else:
+        _json_bytes(result, limit=limit)
     return result
 
 
@@ -462,16 +475,23 @@ def _csv_number(value):
     return '' if value is None else str(value)
 
 
-def _csv_bytes(run_id, columns, rows):
-    out = _Bytes(_MAX_CSV)
+def _csv_bytes(run_id, columns, rows, *, limit=None):
+    _require(limit is None or (type(limit) is int and limit >= 0), 'SUMMARY_SIZE_LIMIT')
+    out = _Bytes(_MAX_CSV if limit is None else min(_MAX_CSV, limit))
     out.write('\ufeff')
     writer = csv.writer(out, quoting=csv.QUOTE_ALL, lineterminator='\r\n')
     writer.writerow(columns)
     for row in rows:
         values = {'run_id': run_id, **row}
         _require(values.keys() <= set(columns))
-        writer.writerow([(_csv_number if k in ('count', 'denominator') else _csv_text)(values.get(k))
-                         for k in columns])
+        cells = [(_csv_number if k in ('count', 'denominator') else _csv_text)(values.get(k))
+                 for k in columns]
+        if limit is not None:
+            # In the V3 bounded path, charge the complete quoted UTF-8 row
+            # before handing it to csv.writer (quotes, commas, CRLF included).
+            size = sum(len(c.encode('utf-8')) + c.count('"') + 2 for c in cells) + len(cells) + 1
+            _require(size <= out.cap - len(out.data), 'SUMMARY_SIZE_LIMIT')
+        writer.writerow(cells)
     return out.finish()
 
 
@@ -498,17 +518,37 @@ def _validate_summary_v5_hosts(p):
 
 
 def _render_summary_projection(p, *, portal_v5=False, page_limit=None,
-                               html_limit=None, bundle_limit=None):
+                               html_limit=None, bundle_limit=None, bounded_exports=False,
+                               json_limit=None, csv_limit=None, csv_total_limit=None):
     # Fixed private caller only. No new projection or public authority.
-    _require(type(portal_v5) is bool)
+    _require(type(portal_v5) is bool and type(bounded_exports) is bool
+             and (not bounded_exports or portal_v5))
     if portal_v5:
         for cap in (page_limit, html_limit, bundle_limit):
             _require(cap is None or (type(cap) is int and cap >= 0), 'SUMMARY_SIZE_LIMIT')
         _validate_summary_v5_hosts(p)
     rid = p['run']['run_id']
-    exports = {'scan_summary.json': _json_bytes(p),
-               'summary.csv': _csv_bytes(rid, _SUMMARY_COLUMNS, p['metrics']),
-               'algorithms.csv': _csv_bytes(rid, _ALGORITHM_COLUMNS, p['algorithm_rows'])}
+    if bounded_exports:
+        # Only the private V3 assembler uses these remaining budgets. Apply
+        # each cap BEFORE serialization, debit actual bytes before the next.
+        for cap in (json_limit, csv_limit, csv_total_limit, bundle_limit):
+            _require(type(cap) is int and cap >= 0, 'SUMMARY_SIZE_LIMIT')
+        remaining = bundle_limit
+        csv_remaining = min(csv_total_limit, _MAX_CSV_TOTAL)
+        raw = _json_bytes(p, limit=min(json_limit, remaining))
+        exports = {'scan_summary.json': raw}
+        remaining -= len(raw)
+        for name, columns, rows in (('summary.csv', _SUMMARY_COLUMNS, p['metrics']),
+                                    ('algorithms.csv', _ALGORITHM_COLUMNS, p['algorithm_rows'])):
+            raw = _csv_bytes(rid, columns, rows, limit=min(csv_limit, csv_remaining, remaining))
+            exports[name] = raw
+            remaining -= len(raw)
+            csv_remaining -= len(raw)
+    else:
+        _require(json_limit is csv_limit is csv_total_limit is None)
+        exports = {'scan_summary.json': _json_bytes(p),
+                   'summary.csv': _csv_bytes(rid, _SUMMARY_COLUMNS, p['metrics']),
+                   'algorithms.csv': _csv_bytes(rid, _ALGORITHM_COLUMNS, p['algorithm_rows'])}
     _require(len(exports['summary.csv']) + len(exports['algorithms.csv']) <= _MAX_CSV_TOTAL, 'SUMMARY_SIZE_LIMIT')
     pages = {}
     if portal_v5 and bundle_limit is not None:

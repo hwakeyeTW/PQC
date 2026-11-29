@@ -56,12 +56,14 @@ def _href(hid, ref=None, prefix=None):
     return hid + '.html#' + (_id(ref, prefix) if ref is not None else hid)
 
 
-def _bounded_bytes(value):
+def _bounded_bytes(value, *, limit=None):
+    _require(limit is None or (type(limit) is int and limit >= 0), 'ASSET_INDEX_SIZE_LIMIT')
+    cap = _MAX_JSON if limit is None else min(_MAX_JSON, limit)
     out = bytearray()
     encoder = json.JSONEncoder(ensure_ascii=True, sort_keys=True, separators=(',', ':'), allow_nan=False)
     for chunk in encoder.iterencode(value):
         part = chunk.encode('ascii')
-        _require(len(part) <= _MAX_JSON - len(out), 'ASSET_INDEX_SIZE_LIMIT')
+        _require(len(part) <= cap - len(out), 'ASSET_INDEX_SIZE_LIMIT')
         out.extend(part)
     return bytes(out)
 
@@ -724,6 +726,13 @@ def _render_asset_indexes(published, *, portal_v5=False, page_limit=None, total_
     """Fixed private renderer; V5 changes HTML only, not the verified projection."""
     _require(type(portal_v5) is bool)
     result = project_asset_indexes(published)
+    return _render_asset_projection(result, portal_v5=portal_v5, page_limit=page_limit,
+                                    total_limit=total_limit)
+
+
+def _render_asset_projection(result, *, portal_v5=False, page_limit=None, total_limit=None):
+    """Render only the existing projection inside its trusted assembly chain."""
+    _require(type(portal_v5) is bool)
     if portal_v5:
         for row in result['coverage']:
             hid = _id(row['host_id'], 'h-')
