@@ -508,14 +508,79 @@ def _admit_core(fd, device, header, entries):
         raise invalid
 
 
-def _published_row(store, rid, fd, lock, budget):
+def _v7_status(store, fd, lock, published, binding, recheck):
+    """Core has already been verified and all fixed V7 slots admitted."""
+    device = store._device
+    if not any(rs._exists(fd, name) for name in ('index.html', 'portal.css', portal._V7_GENERATION)):
+        return 'NOT_GENERATED', None
+    if not rs._exists(fd, 'index.html'):
+        return 'INVALID', None
+    try:
+        current = portal._current_index(fd, device)
+        rs.require(current is not None and current[0].startswith(portal._V7_MARKER), 'PORTAL_OUTPUT_COLLISION')
+        caps = portal._v7_layout(published.manifest['expected_host_ids'])[0]
+        css_sig = portal._file_signature(fd, 'portal.css', device)
+        css = rs._read(fd, 'portal.css', device, caps['portal.css'], css_sig[5])
+        with rs._directory(fd, (portal._V7_GENERATION,), device) as gen:
+            index, expected_css, pages, receipt = portal._render_v7(published, binding.raw['run_manifest.json'])
+            rs.require(current[0] == index and css == expected_css, 'PORTAL_OUTPUT_COLLISION')
+            signatures = {}
+            portal._generation(gen, device, pages, receipt, complete=True, signatures=signatures, caps=caps)
+            binding.recheck(store, fd, lock, recheck, check_derived=True)
+            _same_entry(fd, portal._V7_GENERATION, gen)
+            rs.require(portal._current_index(fd, device) == current and
+                       portal._file_signature(fd, 'portal.css', device) == css_sig and
+                       rs._read(fd, 'portal.css', device, caps['portal.css']) == css and
+                       set(rs._entries(gen, len(signatures))) == set(signatures) and
+                       all(portal._file_signature(gen, name, device) == signatures[name]
+                           for name in signatures), 'ARTIFACT_CHANGED')
+    except rs.StoreError as exc:
+        if exc.code in ('PORTAL_PAYLOAD_SIZE_LIMIT', 'V3_ADMISSION_CAPACITY'):
+            raise CapacityError('CATALOG_CAPACITY') from None
+        return 'INVALID', None
+    except OSError:
+        return 'INVALID', None
+    return 'AVAILABLE', portal._V7_GENERATION
+
+
+def _row(pub, marker, state, generation):
+    m = pub.manifest; rid = m['run_id']
+    return {'run_id': rid, 'publication_status': 'PUBLISHED',
+            **{key: m[key] for key in ('run_state', 'run_kind', 'recovery', 'started_at',
+                                      'finished_at', 'recorded_at')},
+            'source_kind': m['source']['source_kind'], 'expected_host_count': len(m['expected_host_ids']),
+            'host_state_counts': {s: m['counts'][s] for s in rs.HOST_STATES},
+            'missing_artifact_count': len(m['missing_artifacts']), 'manifest_sha256': rs._digest(marker),
+            'portal_status': state, 'portal_generation': generation,
+            'href': rid + '/index.html' if state == 'AVAILABLE' else None,
+            'reason_code': 'PUBLISHED' if state == 'AVAILABLE' else 'PORTAL_' + state}
+
+
+def _published_row(store, rid, fd, lock, budget, *, with_v3=False, prior_published=False, recheck=None):
     device = store._device
     if not rs._exists(fd, 'run_manifest.json'):
         return _unknown(rid, 'UNPUBLISHED_OR_INCOMPLETE', 'UNPUBLISHED_OR_INCOMPLETE')
     marker_size = budget.file(fd, 'run_manifest.json', device, rs.MAX_MANIFEST)
+    marker_sig = portal._file_signature(fd, 'run_manifest.json', device)
     marker = rs._read(fd, 'run_manifest.json', device, rs.MAX_MANIFEST, marker_size)
     header = rs._loads(marker)
     rs.require(marker == rs._json_bytes(header), 'NONCANONICAL_MANIFEST')
+    if type(header) is dict and header.get('manifest_version') == '1.1.0':
+        from tools import run_store_v3 as v3, run_store_v2 as v2
+        if not with_v3:
+            # Preserve an already admitted V3 row or a fixed V7 generation;
+            # never infer authority from receipt paths or contents.
+            if prior_published or (header.get('batch_contract') == v3.CONTRACT and
+                    header.get('capacity_profile') == v3.CAPACITY_PROFILE and
+                    header.get('source') == v2.SOURCE and rs._exists(fd, portal._V7_GENERATION)):
+                raise rs.StoreError('CATALOG_V3_OPT_IN_REQUIRED')
+            raise rs.StoreError('UNSUPPORTED_MANIFEST_VERSION')
+        rs.require(recheck is not None, 'ARTIFACT_CHANGED')
+        pub, binding = v3._read_bound(store, rid, fd, lock, recheck, admission=budget.add,
+                                      marker_input=(marker, marker_sig))
+        state, generation = _v7_status(store, fd, lock, pub, binding, recheck)
+        binding.recheck(store, fd, lock, recheck, check_derived=True)
+        return _row(pub, marker, state, generation)
     entries = _admitted_entries(header, rid)
     budget.add(sum(x['size'] for x in entries.values()))
     journal_size = budget.file(fd, 'journal.json', device, rs.MAX_MANIFEST)
@@ -538,19 +603,24 @@ def _published_row(store, rid, fd, lock, budget):
     rs.require(rs._read(fd, 'run_manifest.json', device, rs.MAX_MANIFEST, marker_size) == marker and
                rs._read(fd, 'journal.json', device, rs.MAX_MANIFEST, journal_size) == journal,
                'ARTIFACT_CHANGED')
-    m = pub.manifest
-    return {'run_id': rid, 'publication_status': 'PUBLISHED',
-            **{key: m[key] for key in ('run_state', 'run_kind', 'recovery', 'started_at',
-                                      'finished_at', 'recorded_at')},
-            'source_kind': m['source']['source_kind'], 'expected_host_count': len(m['expected_host_ids']),
-            'host_state_counts': {s: m['counts'][s] for s in rs.HOST_STATES},
-            'missing_artifact_count': len(m['missing_artifacts']), 'manifest_sha256': rs._digest(marker),
-            'portal_status': state, 'portal_generation': generation,
-            'href': rid + '/index.html' if state == 'AVAILABLE' else None,
-            'reason_code': 'PUBLISHED' if state == 'AVAILABLE' else 'PORTAL_' + state}
+    return _row(pub, marker, state, generation)
+
+def _v3_opt_in_hint(fd, device, rid, prior_published):
+    if not prior_published and not rs._exists(fd, portal._V7_GENERATION):
+        return False
+    try:
+        raw = rs._read(fd, 'run_manifest.json', device, rs.MAX_MANIFEST)
+        header = rs._loads(raw)
+        from tools import run_store_v3 as v3, run_store_v2 as v2
+        return (type(header) is dict and header.get('run_id') == rid and
+                header.get('manifest_version') == v3.VERSION and header.get('publication_state') == 'PUBLISHED' and
+                header.get('batch_contract') == v3.CONTRACT and header.get('capacity_profile') == v3.CAPACITY_PROFILE and
+                header.get('source') == v2.SOURCE and raw == rs._json_bytes(header))
+    except (rs.StoreError, OSError):
+        return False
 
 
-def _read_run(store, rid, budget):
+def _read_run(store, rid, budget, *, with_v3=False, prior_published=False):
     try:
         fd = rs._open_dir(store._fd, rid, store._device)
     except (rs.StoreError, OSError):
@@ -559,13 +629,23 @@ def _read_run(store, rid, budget):
         marker = rs._exists(fd, 'run_manifest.json')
         if not marker and not rs._exists(fd, '.writer.lock'):
             return _unknown(rid, 'UNPUBLISHED_OR_INCOMPLETE', 'UNPUBLISHED_OR_INCOMPLETE')
+        if with_v3:
+            with store._locked_v3_run(rid, shared=True) as (locked, lock, recheck):
+                rs.require(_identity(locked) == _identity(fd), 'ARTIFACT_CHANGED')
+                return _published_row(store, rid, locked, lock, budget, with_v3=True, recheck=recheck)
         with store._locked_run(rid, shared=True) as (locked, lock):
             rs.require(_identity(locked) == _identity(fd), 'ARTIFACT_CHANGED')
-            return _published_row(store, rid, locked, lock, budget)
+            return _published_row(store, rid, locked, lock, budget, prior_published=prior_published)
     except CapacityError:
         raise
     except rs.StoreError as exc:
+        if exc.code in ('V3_ADMISSION_CAPACITY', 'V3_CAPACITY_LIMIT'):
+            raise CapacityError('CATALOG_CAPACITY') from None
+        if exc.code == 'CATALOG_V3_OPT_IN_REQUIRED':
+            raise
         if exc.code == 'RUN_BUSY':
+            if not with_v3 and _v3_opt_in_hint(fd, store._device, rid, prior_published):
+                raise rs.StoreError('CATALOG_V3_OPT_IN_REQUIRED') from None
             return _unknown(rid, 'BUSY', 'RUN_BUSY')
         return _unknown(rid, 'INVALID', 'RUN_UNVERIFIED')
     except (OSError, evidence.EvidenceError):
@@ -594,7 +674,7 @@ def _payload(rows, ignored):
             'row_reasons': dict(sorted(Counter(r['reason_code'] for r in rows).items()))}}
 
 
-def _scan(store):
+def _scan(store, *, with_v3=False, prior_published=()):
     candidates = []
     ignored = 0
     for name in rs._entries(store._fd, rs.MAX_ROOT_ENTRIES):
@@ -611,7 +691,8 @@ def _scan(store):
     collisions = Counter(x.casefold() for x in candidates)
     budget = _Budget()
     rows = [_unknown(rid, 'INVALID', 'RUN_ID_COLLISION') if collisions[rid.casefold()] > 1
-            else _read_run(store, rid, budget) for rid in sorted(candidates)]
+            else _read_run(store, rid, budget, with_v3=with_v3,
+                           prior_published=rid in prior_published) for rid in sorted(candidates)]
     return _payload(rows, ignored)
 
 
@@ -644,7 +725,7 @@ def _validate_row(row):
     rs._int(row['missing_artifact_count'], 0, rs.MAX_SLOTS)
     rs.require(rs._match(row['manifest_sha256'], rs.HEX), 'INVALID_CATALOG')
     if pstatus == 'AVAILABLE':
-        rs._enum(row['portal_generation'], ('portal-v1', 'portal-v2', 'portal-v3', 'portal-v4', 'portal-v5', 'portal-v6'))
+        rs._enum(row['portal_generation'], ('portal-v1', 'portal-v2', 'portal-v3', 'portal-v4', 'portal-v5', 'portal-v6', 'portal-v7'))
         rs.require(row['href'] == rid + '/index.html' and row['reason_code'] == 'PUBLISHED', 'INVALID_CATALOG')
     else:
         rs.require(pstatus in ('NOT_GENERATED', 'INVALID') and row['portal_generation'] is None and
@@ -866,16 +947,29 @@ def check_catalog(report_root):
 
 
 @rs._public
-def build_catalog(report_root, *, recover=False):
+def build_catalog(report_root, *, recover=False, with_v3=False):
     """Serialize writers; validate first; publish immutable snapshot, JSON, HTML."""
     rs.require(type(recover) is bool, 'INVALID_RECOVERY_FLAG')
+    rs.require(type(with_v3) is bool, 'INVALID_V3_FLAG')
     with _locked_root(report_root, shared=False) as (store, check):
         root, device = store._fd, store._device
         with _generations(root, device) as existing:
             slots = _slots(root, device, existing)
             rs.require(_coherent(slots) or not any(slots.values()) or recover,
                        'CATALOG_RECOVERY_REQUIRED')
-            value = _encoded(_scan(store))
+            prior_published = set()
+            if not with_v3:
+                # Both valid snapshot slots are read even in explicit catalog
+                # pair recovery. Do not silently overwrite an admitted V7.
+                for slot in slots.values():
+                    if slot is None: continue
+                    with rs._directory(existing, (slot[0],), device) as snapshot:
+                        old = rs._loads(rs._read(snapshot, JSON, device, MAX_OUTPUT), MAX_OUTPUT)
+                    for row in old['rows']:
+                        rs.require(row['portal_generation'] != portal._V7_GENERATION,
+                                   'CATALOG_V3_OPT_IN_REQUIRED')
+                        if row['publication_status'] == 'PUBLISHED': prior_published.add(row['run_id'])
+            value = _encoded(_scan(store, with_v3=with_v3, prior_published=prior_published))
             # Validate our complete payload using exactly the snapshot reader.
             rs.require(_decode(value[1]) == value, 'INVALID_CATALOG')
             check()
@@ -908,12 +1002,13 @@ def main(argv=None):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--check', action='store_true')
     modes.add_argument('--recover', action='store_true')
+    parser.add_argument('--with-v3', action='store_true')
     args = parser.parse_args(argv)
     try:
         if args.check:
             check_catalog(args.report_root)
         else:
-            build_catalog(args.report_root, recover=args.recover)
+            build_catalog(args.report_root, recover=args.recover, with_v3=args.with_v3)
     except rs.StoreError as exc:
         print(exc.code, file=sys.stderr)
         return 1

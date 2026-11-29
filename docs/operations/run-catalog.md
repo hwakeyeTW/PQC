@@ -360,3 +360,52 @@ V5 generation may not fit V6; existing verified V5 remains available. The
 catalog retains its existing 4 GiB admission, 1,000 row and 16 MiB output
 limits. Full deployment browser, filesystem and maximum-load qualification
 remain release QA, not guaranteed by these engineering limits.
+
+### Portal V7: explicit offline V3 Store publication
+
+For the existing approved private report root and a published, verified
+synthetic V3 Store run (manifest 1.1.0), explicitly opt in to the new reader
+and renderer. Replace APPROVED_ROOT and RID with the approved local root and
+run ID; do not use a live scan, remote host, Inventory or public upload.
+
+```sh
+python -B -m tools.run_catalog --report-root APPROVED_ROOT --with-v3
+python -B -m tools.render_portal --report-root APPROVED_ROOT --run-id RID --with-portal-v7
+python -B -m tools.run_catalog --report-root APPROVED_ROOT --with-v3
+python -B -m tools.run_catalog --report-root APPROVED_ROOT --check
+```
+
+The equivalent API keywords are `with_v3=True` on `build_catalog` and
+`with_portal_v7=True` on `render_run`; both are exact Booleans and default
+false. The first catalog admits the verified core but does not render it.
+After the render, the explicit rebuild verifies the actual active V7 receipt,
+fixed payload and all links, and makes the run available from History.
+V7 is not an upgrade of a V1/V2/legacy Store; those continue to use the
+existing V1-V6 portal options described above. Other render flags may be
+combined with explicit V7, which takes precedence. Omitting V7 still refuses
+V3; there is no automatic fallback or downgrade. Once V3 has been admitted
+or a V7 generation exists, preserve the existing catalog by using `--with-v3`
+for subsequent rebuilds, including `--recover`. A missing opt-in refuses the
+build rather than silently replacing admitted history. `--check` is still
+read-only verification of the published catalog pair, not run freshness.
+
+Use the whole report root for local offline navigation and downloads. V7
+provides the existing Search, coverage, evidence and same-host CBOM/provenance
+links. Receipt 7 binds the original V3 manifest, marked stable index, CSS
+and all fixed nested output bytes. The catalog counts safe fixed replay
+inputs (including frozen rules, prepared plan and checkpoints), indexed core
+and V7 files once per slot before replay, under the original catalog limit.
+Ordinary invalid output has no link; an admission capacity refusal preserves
+the preceding coherent snapshot. The earlier V6 limits and the original V3
+Store caps still apply, with marker and receipt counted in the V7 bundle.
+
+Fresh V7 publication uses catalog-first locking and publishes the stable
+index last, never replacing an existing nonmatching index. Retry with the
+same explicit V7 option only: matching partial files may be completed;
+unknown/mismatched/unsafe files are refused. An exact existing V7 can be
+verified without a working catalog. No automatic cleanup, run recovery,
+core mutation or catalog rebuild is performed by the renderer. An uncertain
+sync is not success. Explicit catalog recovery repairs the catalog pair,
+not the V3 Store. Real native producer qualification, deployment, persistent
+filesystem durability, maximum load and browser `file://` acceptance remain
+separate release QA; this offline synthetic source is not live authorization.
