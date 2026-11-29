@@ -284,3 +284,56 @@ focused compatibility cases remain unchanged. SK-B must separately integrate
 this provider into a verified V3 consumer and the existing CBOM reference,
 capacity and official schema contracts. No V3 CBOM or Portal publication,
 public V3 admission, real transport, or release QA acceptance is enabled here.
+
+## I2-C4b-2 / SK-B core: verified V3 CBOM generation
+
+`build_cbom_v3_bytes(store, run_id, host_id)` is the explicit offline V3
+entry point. It requires an exact `RunStore` and valid run/host IDs, uses
+`RunStore.open_v3`, and returns a canonical CycloneDX 1.6 BOM and provenance
+pair or raises a fixed diagnostic. It always includes the certificate/key
+projection. No header auto-dispatch, caller-supplied proof, alternate path,
+recovery, reassessment, scanning, or artifact rewrite is performed. The
+existing B1/B2/legacy entries retain their original contract and bytes.
+
+* The private V3 batch prepares the existing C4b-1 crypto/asset projections
+  on the same Store-verified snapshot, reuses the existing batch partition,
+  certificate roles and saved CFF information, and supplies the host-local
+  projection. It is not a second authentication API. A private remaining
+  pair limit may only shrink the original limit; batch and host identity
+  must match. No per-host bypass of the shared full-run derived capacity.
+* V3 input retains the existing 64/96/128 MiB raw/assessed/CFF limits,
+  256 MiB core budget and Store host/slot/row/entry limits. The shared
+  projection retains its original 32 MiB serialized limits and membership
+  accounting. A legitimate V3 source can therefore fail with a named
+  derived limit such as `CRYPTO_INDEX_SIZE_LIMIT`; it is not reclassified
+  as an invalid source or a legacy input exceeding 32 MiB. The CBOM pair
+  retains its combined 32 MiB limit, original per-host and batch membership
+  limits and depth bound. No truncation or partial successful pair.
+* Only the original SK-A verified host-local key descriptors qualify for a
+  standalone `public-key` node. Preserve the run/host/asset-scoped reference,
+  fingerprint, type, size and actual collection/evidence/claim memberships.
+  Keep certificate-bound subject identities distinct. A PUBLIC_KEY algorithm
+  reference requires the original same-asset typed evidence and verified
+  saved algorithm seed; a KNOWN key alone is not proof of an algorithm
+  role. The existing SSH KEYS unknown_algorithm rows do not produce such
+  references. Do not infer a signature, KEX, service binding or negotiation.
+  Generic unproved keys still receive the original B2 omission.
+* V3 uses `V3_CERTIFICATE_STANDALONE_KEY` for BOM and provenance scope.
+  Provenance version and top-level fields stay unchanged, with additional
+  `standalone_key_coverage` under coverage: actual attempt status, collection
+  state, sorted projected asset IDs and closed SK-A omissions. Known proof
+  retains exact host-local backrefs; unavailable, disabled, partial, unknown,
+  cleanup-unconfirmed and unattempted observations do not gain proof.
+  Explicitly recovered committed observations retain only verified evidence.
+  Fixed omissions are mapped to the existing omission shape. No raw key,
+  source_ref, config refs, private material, target or path is emitted.
+* Use the common canonical pair serializer and pinned official CycloneDX
+  1.6 schema and reference validator. Both output bytes must pass before
+  return. Missing validation dependencies or invalid references fail closed.
+  Store and local pinned schema reads are required; no writes, network,
+  subprocess, or reopening of other artifact paths is part of generation.
+
+The private batch entry is available for later coherent assembly, not an
+all-host public writer. C4b-3/4 will separately connect remaining batch and
+Portal budgets, publication, catalog and links. C4b-2 does not activate
+those features or real transport, finish #26/#57, or accept release QA.
