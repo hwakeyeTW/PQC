@@ -20,6 +20,8 @@ MAX_BYTES = cbom_validation.MAX_INPUT
 MAX_MEMBERSHIPS = evidence.MAX_BYTES // 66
 _MAX_BATCH_MEMBERSHIPS = (256 * 1024 * 1024) // 66
 VERSION = 1
+_V3_SCOPE = 'V3_CERTIFICATE_STANDALONE_KEY'
+_V3_DERIVED_ERRORS = frozenset(('CRYPTO_INDEX_SIZE_LIMIT', 'ASSET_INDEX_SIZE_LIMIT'))
 _USABLE = frozenset(('COLLECTED', 'PARTIAL'))
 _DEFERRED = frozenset(('certificate', 'public-key', 'public_key'))
 _KEX_AGREEMENT = frozenset(('tls-x25519', 'tls-secp256r1', 'tls-secp384r1',
@@ -215,6 +217,42 @@ class _BatchInputs:
     def charge(self, n=1):
         self.cost += n
         _require(self.cost <= _MAX_BATCH_MEMBERSHIPS, 'CBOM_MEMBERSHIP_LIMIT')
+
+
+class _V3BatchInputs(_BatchInputs):
+    """Partition a single trusted V3 snapshot; never accept caller indexes."""
+    def __init__(self, published):
+        from tools import portal_asset_indexes
+        crypto = portal_indexes._project_v3_crypto_indexes(published)
+        assets = portal_asset_indexes._project_v3_asset_indexes(published)
+        super().__init__(published, crypto, assets)
+        assessed = published.artifacts.get('assessed_evidence.json')
+        self.assessed_sha256 = None if assessed is None else hashlib.sha256(assessed).hexdigest()
+
+
+def _prepare_v3_cbom_batch(published):
+    """Private C4b-1 admission and bounded full-run partition, once per run.
+
+    The caller owns the original actual open_v3 snapshot. This function is
+    not an authenticator, and must not accept external projection payloads.
+    """
+    _require(portal_indexes is not None, 'CBOM_DEPENDENCY_UNAVAILABLE')
+    code = None
+    try:
+        _require(type(published) is run_store.PublishedRun)
+        return _V3BatchInputs(published)
+    except CBOMGenerationError:
+        raise
+    except run_store.StoreError as exc:
+        # C4b-1 uses these exact codes for both JSON and membership caps.
+        # An actual source failure is different from a legal derived overflow.
+        code = exc.code if exc.code in _V3_DERIVED_ERRORS else 'CBOM_SOURCE_INVALID'
+    except ImportError:
+        code = 'CBOM_DEPENDENCY_UNAVAILABLE'
+    except (ValueError, TypeError, KeyError, AttributeError, IndexError,
+            OverflowError, RecursionError):
+        code = 'CBOM_SOURCE_INVALID'
+    raise CBOMGenerationError(code)
 
 
 class _Projection:
@@ -678,8 +716,11 @@ class _Projection:
         # Fail closed for every standalone asset until that contract exists.
         # Usable metadata distinguishes the omission reason only; it never
         # authorizes a node, a fingerprint or a winner among conflicting rows.
+        self._omit_unproved_standalone_keys(())
+
+    def _omit_unproved_standalone_keys(self, covered):
         for aid, a in self.assets.items():
-            if a['asset_kind'] not in ('public_key', 'public-key'):
+            if a['asset_kind'] not in ('public_key', 'public-key') or aid in covered:
                 continue
             has_metadata = a['asset_kind'] == 'public_key' and any(
                 self._usable(eid) and self.rows[eid]['evidence_kind'] == 'ASSET_METADATA'
@@ -816,6 +857,179 @@ class _Projection:
         return bom, provenance
 
 
+class _V3Projection(_Projection):
+    """Only the verified V3 path adds standalone key nodes and coverage."""
+    _KEY_BITS = {'ssh-ed25519': 256, 'ecdsa-sha2-nistp256': 256,
+                 'ecdsa-sha2-nistp384': 384, 'ecdsa-sha2-nistp521': 521,
+                 'ssh-rsa': None, 'ssh-dss': None}
+    _OMISSION_REASONS = frozenset((
+        'OUTCOME_UNKNOWN', 'KEYS_DISABLED', 'NOT_ATTEMPTED', 'HOST_NOT_USABLE',
+        'PROOF_NOT_RETAINED', 'KEY_COLLECTION_UNAVAILABLE', 'UNKNOWN_KEY_TYPE',
+        'KEY_COLLECTION_PARTIAL', 'NO_KEYS_OBSERVED'))
+
+    def _key_claims(self, aid, eids):
+        # Actual asset subject or own evidence linkage only; never join by
+        # algorithm name, fingerprint across hosts, or group membership.
+        cids = set()
+        for cid in self.asset_claims.get(aid, ()):
+            self.charge(); cids.add(cid)
+        for eid in eids:
+            for cid in self.evidence_claims.get(eid, ()):
+                if self.claims[cid]['subject'].get('asset_id') in (None, aid):
+                    self.charge(); cids.add(cid)
+        return sorted(cids)
+
+    def _check_ids(self, ids, registry):
+        _require(type(ids) is tuple)
+        self.charge(len(ids))
+        _require(ids == tuple(sorted(set(ids))) and all(x in registry for x in ids))
+
+    def standalone_keys(self):
+        from tools import cbom_ssh_keys as sk, scan_collectors as bridge
+        proof = sk._project_verified_v3_keys(self.pub, self.hid)
+        _require(type(proof) is sk._Projection and proof.run_id == self.rid
+                 and proof.host_id == self.hid and proof.recovery is self.pub.manifest['recovery']
+                 and proof.host_state == self.host['host_state']
+                 and proof.attempt_status == self.host['attempt_status']
+                 and type(proof.keys) is tuple and len(proof.keys) <= 32
+                 and type(proof.omissions) is tuple and len(proof.omissions) <= 34)
+        # SK-A already verifies the typed slot and its raw backrefs. Bind
+        # descriptors again to the local registries used by this serializer.
+        self.charge(4)
+        key_collections = []
+        for cid, c in self.collections.items():
+            if c['collector_id'] == bridge.SSH and c['scope_key'] == 'ssh-keys':
+                self.charge(); key_collections.append(cid)
+        _require(len(key_collections) <= 1 and proof.collection_state == (
+            self.collections[key_collections[0]]['collection_state'] if key_collections else None))
+        projected, omitted_assets, omissions = set(), set(), []
+        for key in proof.keys:
+            _require(type(key) is sk._Key and key.run_id == self.rid and key.host_id == self.hid
+                     and key.identity_basis == sk._BASIS and key.asset_id not in projected
+                     and key.asset_id in self.assets and type(key.fingerprint_sha256) is str
+                     and re.fullmatch(r'[0-9a-f]{64}', key.fingerprint_sha256) is not None
+                     and type(key.key_type) is str and key.key_type in self._KEY_BITS
+                     and type(key.bits) is int and 1 <= key.bits <= 16384
+                     and self._KEY_BITS[key.key_type] in (None, key.bits)
+                     and proof.host_state in ('COMPLETE', 'PARTIAL')
+                     and proof.attempt_status == 'ATTEMPTED' and proof.collection_state in _USABLE)
+            aid = key.asset_id
+            identity = 'sha256-' + key.fingerprint_sha256
+            a = self.assets[aid]
+            _require(a['asset_kind'] == 'public_key' and a['identity_scope'] == 'RUN_SCOPED'
+                     and a['identity_key'] == identity
+                     and aid == evidence.asset_id(self.hid, 'public_key', identity, run_id=self.rid))
+            self._check_ids(key.evidence_ids, self.rows)
+            self._check_ids(key.collection_ids, self.collections)
+            _require(bool(key.evidence_ids) and list(key.collection_ids) == key_collections
+                     and key.evidence_ids == tuple(sorted(a['evidence_ids'])))
+            cid = key.collection_ids[0]
+            c = self.collections[cid]
+            _require(c['scope_key'] == 'ssh-keys' and c['collection_state'] == proof.collection_state
+                     and c['collection_state'] in _USABLE)
+            # One membership index for the whole key collection, not one
+            # traversal of the fleet or the same collection for each key.
+            if not projected:
+                self.charge(len(c['evidence_ids']))
+                collection_eids = set(c['evidence_ids'])
+                key_collection = cid
+            _require(cid == key_collection and all(
+                eid in collection_eids and self.rows[eid]['asset_id'] == aid
+                and self.rows[eid]['collection_id'] == cid
+                and self.rows[eid]['evidence_kind'] == 'ASSET_METADATA'
+                and self.rows[eid]['data']['name'] == identity and self._usable(eid)
+                for eid in key.evidence_ids))
+            self.charge(1 + len(key.evidence_ids))
+            projected.add(aid)
+            role_ids = [eid for eid in key.evidence_ids
+                        if self.rows[eid]['algorithm'] is not None
+                        and self.rows[eid]['algorithm']['primitive'] == 'PUBLIC_KEY']
+            role = self._certificate_role(role_ids, 'PUBLIC_KEY')
+            # In current KEYS normalizer the algorithm is unknown even for
+            # KNOWN key type. Never classify from that key type or use a
+            # certificate signature/KEX/other asset's seed as a substitute.
+            ref = self.ref('standalone-public-key', aid)
+            material = {'type': 'public-key', 'size': key.bits}
+            self.charge(8 + len(role['evidence_ids']))
+            self.provenance(ref, 'PUBLIC_KEY', key.evidence_ids, aids=[aid],
+                cids=self._key_claims(aid, key.evidence_ids),
+                identity_basis=sk._BASIS, key_fingerprint_sha256=key.fingerprint_sha256,
+                key_type=key.key_type, size_state='RECORDED', algorithm_state=role['state'],
+                algorithm_evidence_ids=role['evidence_ids'])
+            _require(self.nodes[ref]['collection_ids'] == list(key.collection_ids))
+            if role['algorithm_ref'] is not None:
+                material['algorithmRef'] = role['algorithm_ref']
+                for eid in role['evidence_ids']:
+                    self.edge(ref, role['algorithm_ref'], 'PUBLIC_KEY_ALGORITHM', eid)
+            else:
+                self.omit('STANDALONE_PUBLIC_KEY_ALGORITHM_' + role['state'], key.evidence_ids, [aid])
+            self.components[ref] = {'type': 'cryptographic-asset', 'name': ref, 'bom-ref': ref,
+                'cryptoProperties': {'assetType': 'related-crypto-material',
+                                     'relatedCryptoMaterialProperties': material},
+                'properties': _properties(identity_basis=sk._BASIS)}
+        for omission in proof.omissions:
+            _require(type(omission) is sk._Omission and omission.reason in self._OMISSION_REASONS)
+            self._check_ids(omission.evidence_ids, self.rows)
+            self._check_ids(omission.collection_ids, self.collections)
+            self._check_ids(omission.asset_ids, self.assets)
+            _require(not projected.intersection(omission.asset_ids)
+                     and all(cid in key_collections for cid in omission.collection_ids)
+                     and all(self.assets[aid]['asset_kind'] == 'public_key' for aid in omission.asset_ids)
+                     and all(self.rows[eid]['collection_id'] in omission.collection_ids
+                             and self.rows[eid]['asset_id'] in (None, *omission.asset_ids)
+                             for eid in omission.evidence_ids))
+            self.charge(4 + len(omission.evidence_ids) + len(omission.collection_ids)
+                        + 2 * len(omission.asset_ids))
+            omitted_assets.update(omission.asset_ids)
+            omissions.append({'reason': omission.reason, 'evidence_ids': list(omission.evidence_ids),
+                'collection_ids': list(omission.collection_ids), 'asset_ids': list(omission.asset_ids)})
+            self.omit('STANDALONE_PUBLIC_KEY_' + omission.reason, omission.evidence_ids, omission.asset_ids)
+        self.charge(4 + len(projected) + len(omitted_assets))
+        self._omit_unproved_standalone_keys(projected | omitted_assets)
+        self.standalone_coverage = {'attempt_status': proof.attempt_status,
+            'collection_state': proof.collection_state, 'projected_asset_ids': sorted(projected),
+            'omissions': sorted(omissions, key=_serial)}
+
+    def cff_consistency(self, raw, observations, claims):
+        super().cff_consistency(raw, observations, claims)
+        # V3 stores the full saved CFF companion. It was replayed by Store;
+        # verify local memberships and original typed links again, without
+        # reclassification or exposing the CFF display/target fields.
+        comp = self._batch.cff_entries[self.hid]
+        _require(comp['host']['host_id'] == self.hid and comp['run']['run_id'] == self.rid
+                 and comp['evidence_document_sha256'] == self._batch.assessed_sha256,
+                 'CBOM_CFF_MISMATCH')
+        for name, key, registry in (('collections', 'collection_id', self.collections),
+                ('assets', 'asset_id', self.assets), ('evidence', 'evidence_id', self.rows),
+                ('claims', 'claim_id', self.claims)):
+            saved = comp[name]
+            self.charge(len(saved))
+            _require(len(saved) == len(registry) and {x[key] for x in saved} == registry.keys(),
+                     'CBOM_CFF_MISMATCH')
+        for row in comp['evidence']:
+            eid = row['evidence_id']; original = self.rows[eid]
+            _require(all(row[k] == original[k] for k in ('host_id', 'collection_id', 'asset_id',
+                'evidence_kind', 'source', 'observed_at')), 'CBOM_CFF_MISMATCH')
+            a, saved = original['algorithm'], row['algorithm']
+            _require((a is None) == (saved is None) and (a is None or
+                (_algorithm_tuple(a) == _algorithm_tuple(saved) and
+                 saved['migration_classification'] in _CFF_CLASSES)), 'CBOM_CFF_MISMATCH')
+        for row in comp['claims']:
+            c = self.claims[row['claim_id']]
+            _require(row['level'] == c['level'] and row['assessment_state'] == c['assessment_state']
+                     and row['evidence_ids'] == c['evidence_ids'], 'CBOM_CFF_MISMATCH')
+
+    def finish(self):
+        bom, provenance = super().finish()
+        self.charge(2)
+        provenance['coverage']['certificate_key_scope'] = _V3_SCOPE
+        provenance['coverage']['standalone_key_coverage'] = self.standalone_coverage
+        for prop in bom['metadata']['component']['properties']:
+            if prop['name'] == 'pqc:b1:scope':
+                prop['value'] = _V3_SCOPE
+        return bom, provenance
+
+
 def build_cbom_bytes(store, run_id, host_id, *, include_certificates=False):
     """Return validated canonical BOM and provenance bytes, or a fixed error.
 
@@ -848,15 +1062,71 @@ def build_cbom_bytes(store, run_id, host_id, *, include_certificates=False):
 def _build_cbom_projection_bytes(published, host_id, *, include_certificates, batch=None, limit=None):
     # Shared serializer/validator only for a caller-owned verified publication.
     # The public API still performs its original exact-type and open checks.
+    _require(not portal_indexes._is_v3_manifest(published.manifest))
     cap = MAX_BYTES if limit is None else min(MAX_BYTES, limit)
     bom, provenance = _Projection(published, host_id, include_certificates=include_certificates,
                                   batch=batch).finish()
+    return _serialize_cbom_pair(bom, provenance, cap)
+
+
+def _serialize_cbom_pair(bom, provenance, cap):
     raw = _bytes(bom, cap)
     provenance['bom_sha256'] = hashlib.sha256(raw).hexdigest()
     sidecar = _bytes(provenance, cap - len(raw))
     result = cbom_validation.validate_cbom_bytes(raw)
     _require(result.schema_status == result.reference_status == 'PASS', 'CBOM_VALIDATION_FAILED')
     return raw, sidecar
+
+
+def _build_v3_cbom_projection_bytes(published, host_id, *, batch, limit=None):
+    """Internal same-snapshot consumer for the verified V3 partition.
+
+    A future trusted assembler can lower the remaining pair budget. No
+    public caller may supply a batch, proof, cap, path or arbitrary snapshot.
+    """
+    _require(type(batch) is _V3BatchInputs and batch.published is published)
+    _require(type(host_id) is str and host_id in batch.hosts, 'CBOM_HOST_NOT_FOUND')
+    _require(limit is None or type(limit) is int, 'CBOM_INPUT_TYPE')
+    cap = MAX_BYTES if limit is None else limit
+    _require(0 < cap <= MAX_BYTES, 'CBOM_SIZE_LIMIT')
+    code = None
+    try:
+        bom, provenance = _V3Projection(published, host_id, include_certificates=True, batch=batch).finish()
+        return _serialize_cbom_pair(bom, provenance, cap)
+    except CBOMGenerationError:
+        raise
+    except cbom_validation.CBOMValidationError as exc:
+        code = 'CBOM_SIZE_LIMIT' if exc.code == 'INPUT_LIMIT' else exc.code
+    except ImportError:
+        code = 'CBOM_DEPENDENCY_UNAVAILABLE'
+    except (run_store.StoreError, assessment.AssessmentError, evidence.EvidenceError,
+            ValueError, TypeError, KeyError, AttributeError, IndexError, OverflowError, RecursionError):
+        code = 'CBOM_SOURCE_INVALID'
+    raise CBOMGenerationError(code)
+
+
+def build_cbom_v3_bytes(store, run_id, host_id):
+    """Explicit offline V3-only, verified single-host BOM/provenance pair.
+
+    Store replay and local pinned official schema reads are necessary I/O.
+    Never recover, scan, write reports or fall back to the legacy API.
+    """
+    _require(type(store) is run_store.RunStore and type(run_id) is str
+             and re.fullmatch(run_store.RID, run_id) is not None and type(host_id) is str
+             and re.fullmatch(r'h-[0-9a-f]{64}', host_id) is not None, 'CBOM_INPUT_TYPE')
+    _require(portal_indexes is not None, 'CBOM_DEPENDENCY_UNAVAILABLE')
+    code = None
+    try:
+        published = run_store.RunStore.open_v3(store, run_id)
+    except ImportError:
+        code = 'CBOM_DEPENDENCY_UNAVAILABLE'
+    except (run_store.StoreError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        code = 'CBOM_SOURCE_INVALID'
+    if code is not None:
+        raise CBOMGenerationError(code)
+    _require(host_id in published.manifest['expected_host_ids'], 'CBOM_HOST_NOT_FOUND')
+    batch = _prepare_v3_cbom_batch(published)
+    return _build_v3_cbom_projection_bytes(published, host_id, batch=batch)
 
 
 def build_cbom(store, run_id, host_id, *, include_certificates=False):
