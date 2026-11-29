@@ -31,6 +31,8 @@ _V5_GENERATION = "portal-v5"
 _V5_MARKER = b"<!-- PQC portal-v5 -->\n"
 _V6_GENERATION = "portal-v6"
 _V6_MARKER = b"<!-- PQC portal-v6 -->\n"
+_V7_GENERATION = "portal-v7"
+_V7_MARKER = b"<!-- PQC portal-v7 -->\n"
 _MAX_V5_RECEIPT = 1024 * 1024
 _CRYPTO_JSON = "crypto_indexes.json"
 _MAX_CRYPTO_JSON = evidence.MAX_BYTES
@@ -72,7 +74,114 @@ def _v5_producer(published, portal_v5):
     return portal_v5 and run_store._is_producer_v2(published.manifest)
 
 
-def _artifact_parts(published, item, *, portal_v5, producer_v2):
+class _V3RenderContext:
+    """Private same-call view of the completed 3a state, not a trust token.
+
+    C4b-1 already validated the canonical bytes and typed slot digests. Keep
+    those actual entries and immutable buffers, not a second parsed Store or
+    proof supplied by a caller. No source-file I/O or full rehash here.
+    """
+    def __init__(self, published, state):
+        from tools import portal_generation_c as assembler, cbom_generation, run_store_v2 as v2, run_store_v3 as v3
+        require = run_store.require
+        error = 'PORTAL_PAYLOAD_INVALID'
+        require(type(state) is assembler._V3Assembly and state.published is published
+                and type(published) is run_store.PublishedRun, error)
+        self.state = state
+        self.published = published
+        self.crypto, self.assets = cbom_generation._retained_v3_projections(published, state.batch)
+        self.summary = state.summary
+        m, doc, saved, artifacts = published
+        ids = m['expected_host_ids']
+        require(m['manifest_version'] == v3.VERSION and m['batch_contract'] == v3.CONTRACT
+                and m['capacity_profile'] == v3.CAPACITY_PROFILE and m['run_kind'] == 'SYNTHETIC'
+                and m['source'] == v2.SOURCE and m['evidence_schema_version'] == doc['schema_version'] == '1.1.0'
+                and m['publication_state'] == 'PUBLISHED' and type(m['recovery']) is bool
+                and m['recovery'] is (saved is None) and type(ids) is list and 1 <= len(ids) <= 10
+                and ids == sorted(set(ids)) == doc['run']['expected_host_ids']
+                and m['source'] == doc['run']['source'] and m['run_id'] == doc['run']['run_id']
+                and all(re.fullmatch(r'h-[0-9a-f]{64}', hid) for hid in ids), error)
+        self.check(published, self.crypto, self.assets, self.summary)
+        core = {'evidence', 'assessed', 'rules', 'batch', 'cff', v2.RULES_KIND}
+        required = {(kind, None, None) for kind in core}
+        for row in m['requirements']['details']:
+            require(type(row) is dict and set(row) == {'host_id', 'slot'}
+                    and row['host_id'] in ids, error)
+            key = ('detail', row['host_id'], row['slot'])
+            v3._slot(*key)
+            require(key not in required, error)
+            required.add(key)
+        require(len(required) <= 66 and type(m['artifacts']) is list and type(artifacts) is dict
+                and 0 < len(m['artifacts']) == len(artifacts) <= 66, error)
+        self.entries = {}
+        total = 0
+        for row in m['artifacts']:
+            run_store._keys(row, run_store.ENTRY_KEYS)
+            key = (row['kind'], row['host_id'], row['slot'])
+            require(key in required and key not in self.entries, error)
+            parts, cap = v3._slot(*key)
+            path = '/'.join(parts)
+            raw = artifacts[path]
+            version = ('1.1.0' if key[0] in ('evidence', 'assessed') else
+                       m['producer_rules_version'] if key[0] in ('rules', v2.RULES_KIND) else run_store.VERSION)
+            require(row['path'] == path and row['required'] is True and row['format_version'] == version
+                    and type(row['size']) is int and type(raw) is bytes and 0 < len(raw) == row['size'] <= cap
+                    and type(row['sha256']) is str and re.fullmatch(r'[0-9a-f]{64}', row['sha256']), error)
+            total += len(raw)
+            require(total <= v3.CORE_BYTES, 'PORTAL_PAYLOAD_SIZE_LIMIT')
+            if key[0] == 'detail':
+                local = state.batch.local[key[1]]
+                for field, registry in (('collection_ids', 'collections'), ('asset_ids', 'assets'),
+                                        ('evidence_ids', 'rows')):
+                    refs = row[field]
+                    require(type(refs) is list and refs == sorted(set(refs))
+                            and all(ref in local[registry] for ref in refs), error)
+            else:
+                require(all(row[k] == [] for k in ('collection_ids', 'asset_ids', 'evidence_ids')), error)
+            self.entries[key] = row
+        require(set(artifacts) == {row['path'] for row in self.entries.values()}, error)
+        present_core = {key[0] for key in self.entries if key[0] != 'detail'}
+        require(present_core == ({'evidence', v2.RULES_KIND} if m['recovery'] else core), error)
+        missing = []
+        for key in required - self.entries.keys():
+            kind, hid, _ = key
+            require(kind != 'detail' or state.batch.hosts[hid]['host_state'] != 'COMPLETE', error)
+            missing.append(dict(path='/'.join(v3._slot(*key)[0]), reason_code=(
+                'REQUIRED_DETAIL_MISSING' if kind == 'detail' else
+                'BATCH_MANIFEST_UNAVAILABLE' if kind == 'batch' else 'REQUIRED_ARTIFACT_MISSING')))
+        require(m['missing_artifacts'] == sorted(missing, key=lambda row: row['path'])
+                and self.entries[(v2.RULES_KIND, None, None)]['sha256'] == m['producer_rules_sha256']
+                and self.entries[('evidence', None, None)]['sha256'] == state.batch.evidence_sha256, error)
+        if saved is not None:
+            require(self.entries[('rules', None, None)]['sha256'] == m['rules_sha256'] == m['producer_rules_sha256']
+                    and self.entries[('assessed', None, None)]['sha256'] == state.batch.assessed_sha256
+                    and self.entries[('cff', None, None)]['sha256'] == state.batch.cff_sha256, error)
+
+    def check(self, published, crypto, assets, summary):
+        run_store.require(self.published is self.state.published is self.state.batch.published is published
+                          and self.crypto is self.state.batch.crypto_projection is crypto
+                          and self.assets is self.state.batch.asset_projection is assets
+                          and self.summary is self.state.summary is summary,
+                          'PORTAL_PAYLOAD_INVALID')
+
+    def parts(self, published, row):
+        from tools import run_store_v3 as v3
+        key = (row['kind'], row['host_id'], row['slot'])
+        run_store.require(published is self.published and self.entries.get(key) is row,
+                          'PORTAL_PAYLOAD_INVALID')
+        parts, cap = v3._slot(*key)
+        path = '/'.join(parts)
+        raw = published.artifacts[path]
+        run_store.require(path == row['path'] and type(raw) is bytes and 0 < len(raw) == row['size'] <= cap,
+                          'PORTAL_PAYLOAD_INVALID')
+        return parts, cap
+
+
+def _artifact_parts(published, item, *, portal_v5, producer_v2, v3_context=None):
+    if v3_context is not None:
+        run_store.require(type(v3_context) is _V3RenderContext and portal_v5 and not producer_v2,
+                          'PORTAL_PAYLOAD_INVALID')
+        return v3_context.parts(published, item)
     parts, cap = run_store._slot(item['kind'], item['host_id'], item['slot'], producer_v2=producer_v2)
     path = '/'.join(parts)
     run_store.require(path == item['path'] and path in published.artifacts, 'INVALID_ARTIFACT_LINK')
@@ -86,11 +195,11 @@ def _artifact_parts(published, item, *, portal_v5, producer_v2):
     return parts, cap
 
 
-def _artifact_label(kind, producer_v2):
-    return 'Producer rules' if producer_v2 and kind == 'producer-rules' else _LABELS[kind]
+def _artifact_label(kind, producer_v2, *, v3_context=None):
+    return 'Producer rules' if (producer_v2 or v3_context is not None) and kind == 'producer-rules' else _LABELS[kind]
 
 
-def _view(published, *, portal_v5=False):
+def _view(published, *, portal_v5=False, v3_context=None):
     """Project only a validated PublishedRun; callers cannot supply raw JSON."""
     producer_v2 = _v5_producer(published, portal_v5)
     m, doc, assessed, artifacts = published
@@ -119,9 +228,10 @@ def _view(published, *, portal_v5=False):
     for item in m['artifacts']:
         # Only validated, present slots; construct the relative href from the
         # closed Store slot grammar, never an Evidence/metadata URL.
-        parts, _ = _artifact_parts(published, item, portal_v5=portal_v5, producer_v2=producer_v2)
+        parts, _ = _artifact_parts(published, item, portal_v5=portal_v5, producer_v2=producer_v2,
+                                   v3_context=v3_context)
         path = '/'.join(parts)
-        label = _artifact_label(item['kind'], producer_v2)
+        label = _artifact_label(item['kind'], producer_v2, v3_context=v3_context)
         links.append({'path': path, 'label': label, 'size': item['size'],
                       'version': item['format_version']})
     gaps = Counter((c['collection_state'], c['reason_code']) for c in doc['collections']
@@ -161,7 +271,7 @@ def _view(published, *, portal_v5=False):
                                  and not any(x['path'] == name for x in m['missing_artifacts'])]}
     if portal_v5:
         result['producer_v2'] = producer_v2
-        if producer_v2:
+        if producer_v2 or v3_context is not None:
             result['run'].update(producer_rules_sha256=m['producer_rules_sha256'],
                                  producer_rules_version=m['producer_rules_version'])
     return result
@@ -275,7 +385,7 @@ def _facts(row, collection):
     return facts
 
 
-def _host_views(published, overview, *, portal_v5=False):
+def _host_views(published, overview, *, portal_v5=False, v3_context=None):
     producer_v2 = _v5_producer(published, portal_v5)
     m, doc, assessed, artifacts = published
     ids = m['expected_host_ids']
@@ -294,9 +404,10 @@ def _host_views(published, overview, *, portal_v5=False):
         by_host[row['host_id']]['collectors'].append(row)
     run_links, run_missing = [], []
     for item in m['artifacts']:
-        parts, _ = _artifact_parts(published, item, portal_v5=portal_v5, producer_v2=producer_v2)
+        parts, _ = _artifact_parts(published, item, portal_v5=portal_v5, producer_v2=producer_v2,
+                                   v3_context=v3_context)
         path = '/'.join(parts)
-        link = {'path': '../' + path, 'label': _artifact_label(item['kind'], producer_v2), 'slot': item['slot']}
+        link = {'path': '../' + path, 'label': _artifact_label(item['kind'], producer_v2, v3_context=v3_context), 'slot': item['slot']}
         (run_links if item['host_id'] is None else by_host[item['host_id']]['links']).append(link)
     for item in m['missing_artifacts']:
         parts = item['path'].split('/')
@@ -465,7 +576,7 @@ def _v5_download_context(downloads, rid, ids, raw):
 
 
 def _render_v5_core(published, projection, *, page_limit, html_limit, bundle_limit, json_limit,
-                    downloads=None, reverse_inputs=None, portal_v6=False):
+                    downloads=None, reverse_inputs=None, portal_v6=False, v3_context=None):
     """Fixed private root/nested buffers, no receipt, marker, or publication.
 
     Only the trusted assembler supplies the existing verified projection and
@@ -475,9 +586,15 @@ def _render_v5_core(published, projection, *, page_limit, html_limit, bundle_lim
     run_store.require(type(portal_v6) is bool and
                       (not portal_v6 or (downloads is not None and reverse_inputs is not None)),
                       'PORTAL_PAYLOAD_INVALID')
+    if v3_context is not None:
+        run_store.require(type(v3_context) is _V3RenderContext and not portal_v6
+                          and downloads is v3_context.state.downloads
+                          and type(reverse_inputs) is tuple and len(reverse_inputs) == 2,
+                          'PORTAL_PAYLOAD_INVALID')
+        v3_context.check(published, projection, *reverse_inputs)
     try:
-        v = _view(published, portal_v5=True)
-        hosts, views = _host_views(published, v, portal_v5=True)
+        v = _view(published, portal_v5=True, v3_context=v3_context)
+        hosts, views = _host_views(published, v, portal_v5=True, v3_context=v3_context)
         run_store.require(projection['run_id'] == v['run']['run_id'] and
                           set(projection['hosts']) <= set(published.manifest['expected_host_ids']),
                           'INVALID_CRYPTO_INDEX_PUBLICATION')
@@ -526,11 +643,13 @@ def _render_v5_core(published, projection, *, page_limit, html_limit, bundle_lim
         def page(template, **context):
             nonlocal html, remaining
             root_v6 = portal_v6 and template == 'run_index.html.j2'
+            root_v7 = v3_context is not None and template == 'run_index.html.j2'
             # Only the root template changes; nested templates receive their
             # existing context. The assembler already reserved total marker bytes.
-            limit = min(page_cap - (len(_V6_MARKER) if root_v6 else 0), html, remaining)
+            marker_size = len(_V7_MARKER) if root_v7 else len(_V6_MARKER) if root_v6 else 0
+            limit = min(page_cap - marker_size, html, remaining)
             out = bytearray()
-            mode = {'portal_v6': True} if root_v6 else {}
+            mode = {'portal_v7': True} if root_v7 else {'portal_v6': True} if root_v6 else {}
             for chunk in env.get_template(template).generate(
                     v=v, portal_v2=True, portal_v3=True, portal_v4=True, portal_v5=True,
                     crypto_backlinks=backlinks, private_navigation=navigation, **mode, **context):

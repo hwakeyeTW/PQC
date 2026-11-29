@@ -558,3 +558,84 @@ def _assemble_v3_payload(published):
     state = _assemble_v3_buffers(published)
     files = dict(sorted(state.buffers.files.items()))
     return _Payload(state.published.manifest['run_id'], files, _entries(files))
+
+
+
+def _assemble_v3_render_work(published):
+    # One trusted assembly. Preserve its original 9+2h files and metadata.
+    # The completed state is local to this call, never a caller-supplied proof.
+    from tools import portal_search
+    state = _assemble_v3_buffers(published)
+    context = render_portal._V3RenderContext(published, state)
+    m = published.manifest
+    rid, ids = m['run_id'], m['expected_host_ids']
+    out = state.buffers
+    expected = set(_HTML + _DOWNLOADS) | {hid + suffix for hid in ids
+                    for suffix in ('.cbom.json', '.cbom.provenance.json')}
+    _require(type(out) is _Buffers and set(out.files) == expected)
+    _require(out.total == sum(map(len, out.files.values()))
+             and out.html == sum(len(out.files[n]) for n in _HTML))
+    page_cap = min(_MAX_HTML, render_portal._MAX_HTML)
+    html_cap = min(_MAX_HTML_TOTAL, render_portal._MAX_TOTAL_HTML)
+    marker_size = len(render_portal._V7_MARKER)
+    # Reserve exactly once in both aggregate budgets, separately in the root
+    # page cap. No marker or receipt bytes are appended to these buffers.
+    html = html_cap - out.html - marker_size
+    remaining = _MAX_BUNDLE - out.total - marker_size
+    _require(page_cap > marker_size and html > 0 and remaining > 0
+             and all(len(out.files[n]) <= page_cap for n in _HTML),
+             'PORTAL_PAYLOAD_SIZE_LIMIT')
+    index, css, core = render_portal._render_v5_core(
+        published, context.crypto, page_limit=page_cap, html_limit=html,
+        bundle_limit=remaining, json_limit=_MAX_JSON, downloads=state.downloads,
+        reverse_inputs=(context.assets, context.summary), v3_context=context)
+    core_html = {'hosts.html', 'algorithms.html', 'libraries.html'} | {hid + '.html' for hid in ids}
+    _require(type(core) is dict and set(core) == core_html | {'crypto_indexes.json'}
+             and not (set(core) & expected))
+
+    def add(name, raw, cap, *, is_html=False):
+        # Independent exact admission of the returned buffers, using the same
+        # bounded registry (no copy of the underlying byte strings).
+        cap = min(cap, _MAX_BUNDLE - out.total - marker_size)
+        if is_html:
+            cap = min(cap, html_cap - out.html - marker_size)
+        out.add(name, raw, cap)
+        if is_html:
+            out.html += len(raw)
+
+    add('portal.css', css, render_portal._MAX_CSS)
+    add('crypto_indexes.json', core['crypto_indexes.json'], min(_MAX_JSON, render_portal._MAX_CRYPTO_JSON))
+    add('index.html', index, page_cap - marker_size, is_html=True)
+    for name in sorted(core_html):
+        add(name, core[name], page_cap, is_html=True)
+    html = html_cap - out.html - marker_size
+    remaining = _MAX_BUNDLE - out.total - marker_size
+    _require(html > 0 and remaining > 0, 'PORTAL_PAYLOAD_SIZE_LIMIT')
+    search = portal_search._render_search_page(published, context.crypto, context.assets, context.summary,
+        page_limit=page_cap, html_limit=html, bundle_limit=remaining, v3_context=context)
+    add('search.html', search, page_cap, is_html=True)
+    _require(set(out.files) == expected | set(core) | {'index.html', 'portal.css', 'search.html'})
+    _require(out.total + marker_size <= _MAX_BUNDLE and out.html + marker_size <= html_cap
+             and len(index) + marker_size <= page_cap, 'PORTAL_PAYLOAD_SIZE_LIMIT')
+    files = dict(sorted((name, raw) for name, raw in out.files.items()
+                        if name not in ('index.html', 'portal.css')))
+    _require(len(files) == 14 + 3 * len(ids))
+    prefix = render_portal._V7_GENERATION + '/'
+    entries = _entries({'index.html': index, 'portal.css': css,
+                        **{prefix + name: raw for name, raw in files.items()}})
+    return _RenderPayload(rid, index, css, files, entries)
+
+
+def _assemble_v3_render_payload(published):
+    """Private complete V7 buffers of one verified V3 snapshot, not publication."""
+    try:
+        return _assemble_v3_render_work(published)
+    except (run_store.StoreError, cbom_generation.CBOMGenerationError) as exc:
+        code = ('PORTAL_PAYLOAD_SIZE_LIMIT' if exc.code in (
+            'PORTAL_PAYLOAD_SIZE_LIMIT', 'SUMMARY_SIZE_LIMIT', 'ASSET_INDEX_SIZE_LIMIT',
+            'CRYPTO_INDEX_SIZE_LIMIT', 'CBOM_SIZE_LIMIT', 'CBOM_MEMBERSHIP_LIMIT', 'PORTAL_SIZE_LIMIT')
+            else 'PORTAL_PAYLOAD_INVALID')
+    except (cbom_validation.CBOMValidationError, ImportError, ValueError, TypeError, KeyError,
+            AttributeError, IndexError, OSError, OverflowError, RecursionError):
+        code = 'PORTAL_PAYLOAD_INVALID'
+    raise run_store.StoreError(code) from None
