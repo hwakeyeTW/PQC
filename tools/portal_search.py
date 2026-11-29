@@ -120,15 +120,26 @@ def _fields(row, names):
 
 
 class _Search:
-    def __init__(self, published, crypto, assets, summary):
+    def __init__(self, published, crypto, assets, summary, *, v3_context=None):
         _require(type(published) is run_store.PublishedRun)
         m, doc, saved, _ = published
         rid = run_store._rid(m['run_id']); ids = m['expected_host_ids']
-        _require(m['manifest_version'] == run_store.VERSION and m['publication_state'] == 'PUBLISHED'
-                 and m['batch_contract'] in (None, run_store.S1_BATCH_CONTRACT,
-                     run_store.NATIVE_BATCH_CONTRACT, run_store.PRODUCER_V2_BATCH_CONTRACT)
+        if v3_context is None:
+            _require(m['manifest_version'] == run_store.VERSION
+                     and m['batch_contract'] in (None, run_store.S1_BATCH_CONTRACT,
+                         run_store.NATIVE_BATCH_CONTRACT, run_store.PRODUCER_V2_BATCH_CONTRACT))
+            host_cap = 1000
+        else:
+            from tools import render_portal, run_store_v3 as v3, run_store_v2 as v2
+            _require(type(v3_context) is render_portal._V3RenderContext)
+            v3_context.check(published, crypto, assets, summary)
+            _require(m['manifest_version'] == v3.VERSION and m['batch_contract'] == v3.CONTRACT
+                     and m['capacity_profile'] == v3.CAPACITY_PROFILE and m['source'] == v2.SOURCE
+                     and m['run_kind'] == 'SYNTHETIC' and m['evidence_schema_version'] == '1.1.0')
+            host_cap = 10
+        _require(m['publication_state'] == 'PUBLISHED'
                  and rid == doc['run']['run_id'] == crypto['run_id'] == assets['run_id'] == summary['run']['run_id']
-                 and type(ids) is list and 0 < len(ids) <= 1000 and ids == sorted(set(ids))
+                 and type(ids) is list and 0 < len(ids) <= host_cap and ids == sorted(set(ids))
                  and ids == doc['run']['expected_host_ids'] == summary['expected_host_ids']
                  and m['source'] == doc['run']['source'] == summary['run']['source']
                  and all(type(p) is dict and p['assessed'] is (saved is not None)
@@ -142,8 +153,12 @@ class _Search:
             _require(summary['run'][k] == m[k])
         self.m, self.doc, self.saved = m, doc, saved
         self.rid, self.ids = rid, ids
-        self.cert_details = {a['host_id']: a for a in m['artifacts']
-            if a['kind'] == 'detail' and a['slot'] == 'certificate-assets-v1'}
+        self.v3_context = v3_context
+        self.published = published
+        self.cert_details = ({a['host_id']: a for a in m['artifacts']
+            if a['kind'] == 'detail' and a['slot'] == 'certificate-assets-v1'} if v3_context is None else
+            {hid: row for (kind, hid, slot), row in v3_context.entries.items()
+             if kind == 'detail' and slot == 'certificate-assets-v1'})
         self.crypto, self.assets, self.summary = crypto, assets, summary
         self.rows = _Rows()
         self.budget = _Budget()
@@ -403,9 +418,14 @@ class _Search:
                           'asset_id','root','source_id','target_id','block_index','fingerprint','evidence_ids')}
                 record['run_id'] = self.rid
                 block = dict(rc=0, reason=o['reason_code'], certificate=cert)
-                _require(self.m['batch_contract'] == run_store.PRODUCER_V2_BATCH_CONTRACT
-                         and entry['path'] == 'details/' + hid + '/certificate-assets-v1.json'
-                         and o['reason_code'] == ('METADATA_GAP' if cert['gaps'] else 'OK')
+                if self.v3_context is None:
+                    _require(self.m['batch_contract'] == run_store.PRODUCER_V2_BATCH_CONTRACT
+                             and entry['path'] == 'details/' + hid + '/certificate-assets-v1.json')
+                else:
+                    from tools import run_store_v3 as v3
+                    parts, _ = self.v3_context.parts(self.published, entry)
+                    _require(parts == v3._slot('detail', hid, 'certificate-assets-v1')[0])
+                _require(o['reason_code'] == ('METADATA_GAP' if cert['gaps'] else 'OK')
                          and _id(o['target_id'], 'src-') == o['target_id']
                          and any(cert_assets.digest(dict(record=record, block=block, format=fmt))
                                  == o['detail_sha256'] for fmt in ('PEM', 'DER')))
@@ -666,7 +686,8 @@ def _stream(chunks, limit):
     return bytes(data)
 
 
-def _render_search_page(published, crypto, assets, summary, *, page_limit, html_limit, bundle_limit):
+def _render_search_page(published, crypto, assets, summary, *, page_limit, html_limit, bundle_limit,
+                        v3_context=None):
     """Render one private search.html within trusted remaining byte budgets.
 
     SEARCH-B owns charging the complete generation/receipt and activating it.
@@ -675,7 +696,8 @@ def _render_search_page(published, crypto, assets, summary, *, page_limit, html_
     try:
         limit = _byte_limit(page_limit, html_limit, bundle_limit)
         _require(limit > 0, 'PORTAL_PAYLOAD_SIZE_LIMIT')
-        search = _Search(published, crypto, assets, summary)
+        mode = {} if v3_context is None else {'v3_context': v3_context}
+        search = _Search(published, crypto, assets, summary, **mode)
         tables = search.finish()
         template = Environment(loader=FileSystemLoader(str(_TEMPLATES)), autoescape=True,
                                undefined=StrictUndefined).get_template('search.html.j2')

@@ -337,3 +337,51 @@ no network, subprocess, filesystem mutation or publication. Root/index, CSS,
 search, receipt, catalog and public V3 Portal activation are not part of this
 slice. Full V3 render buffers and actual safe publication require later
 separately authorized work; formal capacity and browser QA remain #28.
+
+## I2-C4b-3b: complete private V7 render buffers
+
+`_assemble_v3_render_payload(published)` extends one completed private 3a
+assembly from the same unmodified actual `RunStore.open_v3` snapshot. It
+retains the exact existing 9 + 2h buffers and five batch/per-host download
+metadata bindings; it neither repeats Store admission/replay or assessment
+nor treats a caller-provided context as authorization. The renderer and
+search share the retained crypto, asset and summary objects and one closed
+registry of the original typed manifest entries. Each registry key is a
+fixed V3 core or host detail slot, and its immutable present bytes, version,
+size, owner and already verified digest come from the same validated
+snapshot. Missing required slots remain missing and never gain links.
+Producer rules and saved assessment rules are distinct labels and bindings;
+recovery and unassessed coverage are not inferred to be complete.
+
+Use the existing reverse pivots, host views, certificate occurrence checks,
+owner-checked evidence and claim anchors and the original seven-category
+search with explicit private V3 context (never a V2 producer alias). Search
+row and membership caps, literal NFKC filtering, AND semantics, ordering,
+static Vanilla JavaScript and no-JS tables are unchanged. The sixth batch
+export metadata describes the actual crypto_indexes.json bytes. A host page
+links to its own CBOM/provenance pair and typed details, plus batch-wide
+exports; provenance references remain bound to that host's actual IDs.
+
+The result is the existing private `_RenderPayload` with root index and CSS
+and exactly 14 + 3h nested buffers: the original 9 + 2h, hosts.html,
+algorithms.html, libraries.html, crypto_indexes.json, search.html and one
+host page per expected host. Entries are sorted fixed names, sizes and
+actual SHA-256: index.html, portal.css and portal-v7/ plus each nested name
+(16 + 3h total). The V7 root alone uses the fixed portal-v7/ prefix; nested
+links keep their existing relative layout. History refers to a future
+separately published catalog; the root does not assert active publication.
+No marker or receipt is included in these private bytes.
+
+Preserve all 3a capacity limits and charge actual existing buffers before
+any additional serialization. Reserve the exact length of the fixed
+`<!-- PQC portal-v7 -->` marker (including its trailing newline) once in
+HTML total and bundle total, and separately in the root page limit. Use the
+minimum applicable assembler/renderer caps, and actual remaining budgets
+for core JSON, CSS (256 KiB), HTML and then search. No truncation or partial
+return. Size excess is PORTAL_PAYLOAD_SIZE_LIMIT; other invalid inputs,
+proof/slot/reference/template errors are PORTAL_PAYLOAD_INVALID. Only local
+fixed template, CSS and pinned schema reads are permitted; no filesystem
+mutation or network. V1--V6, original 3a and single-host CBOM behavior and
+public V3 rejection remain unchanged. C4b-4 must separately implement and
+validate publication, actual marker/receipt admission, catalog and public
+opt-in; browser/file-system and formal maximum-load QA remain #28.
