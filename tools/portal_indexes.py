@@ -143,8 +143,217 @@ def _legacy_package_scope(c):
             and c['scope_key'] == 'packages')
 
 
+# V3 is a distinct, private input contract. Never use the larger budget for
+# legacy/default entry points, nor confuse source capacity with derived JSON.
+_V3_MAX_MEMBERSHIPS = (256 * 1024 * 1024) // 66
+
+
+def _is_v3_manifest(manifest):
+    # Deny V3 in old entry points even if only one discriminator is present.
+    return (manifest.get('manifest_version') == '1.1.0' or
+            manifest.get('batch_contract') == 'B04_PRODUCER_V3')
+
+
+class _V3ProjectionContext(NamedTuple):
+    published: run_store.PublishedRun
+    scope: dict
+    entries: dict
+
+
+def _v3_require(ok):
+    _require(ok, 'INVALID_V3_PROJECTION_PUBLICATION')
+
+
+def _exact_v3_document(document, raw):
+    # The Store returned canonical parsed bytes. Check snapshot consistency
+    # without making a second full aggregate serialization or invoking the
+    # historical 32 MiB validator. This is NOT a substitute for Store replay.
+    view = memoryview(raw)
+    pos = 0
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True,
+                               separators=(',', ':'), allow_nan=False)
+    for chunk in encoder.iterencode(document):
+        part = chunk.encode('utf-8')
+        end = pos + len(part)
+        _v3_require(end <= len(view) and view[pos:end] == part)
+        pos = end
+    _v3_require(pos == len(view))
+
+
+def _v3_projection_context(published):
+    """Internal consistency check of the unmodified actual open_v3 snapshot.
+
+    The caller must own the trusted Store replay chain. Neither the tuple
+    type, a hash nor this consistency check authenticates caller-built data.
+    No filesystem access, new evaluation, producer replay or legacy coercion.
+    """
+    from tools import run_store_v3 as v3, run_store_v2 as v2
+    try:
+        _v3_require(type(published) is run_store.PublishedRun)
+        m, doc, assessed, artifacts = published
+        run_store._keys(m, v3.MANIFEST_KEYS)
+        _v3_require(m['manifest_version'] == v3.VERSION and
+                    m['publication_state'] == 'PUBLISHED')
+        # Reuse the fixed V3 scope and host identity grammar. This is a view
+        # of the frozen reservation, not a synthesized journal or authority.
+        scope = {k: m[k] for k in v3.SCOPE_KEYS.split() if k != 'hosts'}
+        _v3_require(type(m['hosts']) is list and 1 <= len(m['hosts']) <= 10)
+        scope['hosts'] = [dict(run_store._host_identity(h),
+                              host_state='NOT_ATTEMPTED', reason_code='NOT_ATTEMPTED')
+                          for h in m['hosts']]
+        v3._scope(scope)
+        ids = [h['host_id'] for h in scope['hosts']]
+        _v3_require(m['expected_host_ids'] == ids and type(m['recovery']) is bool)
+        # Manifest remains bounded by its original typed input limit.
+        run_store._json_bytes(m, v3.MANIFEST_BYTES)
+        run = doc['run']
+        _v3_require(doc['schema_version'] == m['evidence_schema_version'] == '1.1.0'
+                    and run['expected_host_ids'] == ids and not doc['claims'] and not doc['findings']
+                    and all(run[k] == m[k] for k in ('run_id', 'source', 'run_state',
+                                                    'started_at', 'finished_at', 'recorded_at'))
+                    and run.get('coverage_reason') == m['reason_code'])
+        _v3_require(type(doc['hosts']) is list and len(doc['hosts']) == len(ids))
+        hosts = {h['host_id']: h for h in doc['hosts']}
+        _v3_require(set(hosts) == set(ids))
+        recovery = m['recovery']
+        _v3_require((assessed is None) is recovery)
+        if recovery:
+            _v3_require(m['recovered_at'] == m['recorded_at'] and m['finished_at'] is None
+                        and m['batch_rc'] is None and m['batch_canonical_sha256'] is None
+                        and m['rule_version'] is None and m['rules_sha256'] is None
+                        and m['batch_missing_reason'] == 'BATCH_MANIFEST_UNAVAILABLE'
+                        and m['reason_code'] == 'RECOVERY_INCOMPLETE')
+        else:
+            _v3_require(m['recovered_at'] is None and m['finished_at'] is not None
+                        and m['batch_missing_reason'] is None
+                        and m['rule_version'] == m['producer_rules_version']
+                        and m['rules_sha256'] == m['producer_rules_sha256'])
+            v3._order(m['reserved_at'], m['finished_at'], m['recorded_at'])
+            _v3_require(assessed.keys() == doc.keys() and
+                        all(assessed[k] == doc[k] for k in doc if k not in ('claims', 'findings')))
+        v3._order(m['reserved_at'], m['recorded_at'])
+        # One exact closed slot table: all payloads must have the original
+        # fixed path, size, digest and required status. Source caps stay V3.
+        required = {('detail', x['host_id'], x['slot']) for x in scope['requirements']['details']}
+        core = {'evidence', v2.RULES_KIND, 'batch', 'assessed', 'rules', 'cff'}
+        required |= {(k, None, None) for k in core}
+        _v3_require(type(m['artifacts']) is list and 0 < len(m['artifacts']) <= 66
+                    and type(artifacts) is dict and len(artifacts) == len(m['artifacts']))
+        entries, total = {}, 0
+        for entry in m['artifacts']:
+            run_store._keys(entry, run_store.ENTRY_KEYS)
+            key = (entry['kind'], entry['host_id'], entry['slot'])
+            parts, cap = v3._slot(*key)
+            path = '/'.join(parts)
+            _v3_require(key in required and key not in entries and entry['path'] == path
+                        and entry['required'] is True and type(entry['size']) is int)
+            raw = artifacts[path]
+            _v3_require(type(raw) is bytes and 0 < len(raw) == entry['size'] <= cap
+                        and hashlib.sha256(raw).hexdigest() == entry['sha256'])
+            total += len(raw)
+            _v3_require(total <= v3.CORE_BYTES)
+            version = ('1.1.0' if key[0] in ('evidence', 'assessed') else
+                       m['producer_rules_version'] if key[0] in ('rules', v2.RULES_KIND) else
+                       run_store.VERSION)
+            _v3_require(entry['format_version'] == version)
+            entries[key] = entry
+        _v3_require(set(artifacts) == {e['path'] for e in entries.values()})
+        present_core = {key[0] for key in entries if key[0] != 'detail'}
+        _v3_require(present_core == ({'evidence', v2.RULES_KIND} if recovery else core))
+        missing = []
+        for key in sorted(required - entries.keys(), key=lambda k: '/'.join(v3._slot(*k)[0])):
+            kind, hid, _ = key
+            _v3_require(kind != 'detail' or hosts[hid]['host_state'] != 'COMPLETE')
+            missing.append(dict(path='/'.join(v3._slot(*key)[0]),
+                                reason_code='REQUIRED_DETAIL_MISSING' if kind == 'detail' else
+                                'BATCH_MANIFEST_UNAVAILABLE' if kind == 'batch' else
+                                'REQUIRED_ARTIFACT_MISSING'))
+        _v3_require(m['missing_artifacts'] == missing)
+        _v3_require(hashlib.sha256(artifacts[v2.RULES_FILE]).hexdigest() == m['producer_rules_sha256'])
+        _exact_v3_document(doc, artifacts['evidence.json'])
+        if not recovery:
+            _v3_require(artifacts['assessment_rules.json'] == artifacts[v2.RULES_FILE])
+            _exact_v3_document(assessed, artifacts['assessed_evidence.json'])
+        # Bind exact terminal coverage and host-local slot references. Store
+        # replay already proved each typed payload; do not normalize again.
+        by_host = defaultdict(dict)
+        for c in doc['collections']:
+            hid, cid = c['host_id'], c['collection_id']
+            _v3_require(hid in hosts and cid not in by_host[hid] and
+                        c['collector_id'] in v3.PRODUCER_SLOTS)
+            by_host[hid][cid] = c
+        terminals = {}
+        for h in m['hosts']:
+            run_store._keys(h, v3.HOST_KEYS)
+            hid = h['host_id']; host = hosts[hid]
+            _v3_require({k: h[k] for k in host} == host and
+                        h['dispatch_intent'] is (h['dispatch_intent_at'] is not None))
+            att = run_store._attempt(scope, host, h['attempted'], h['dispatch_intent'])
+            _v3_require(all(h[k] == val for k, val in att.items()))
+            if h['dispatch_intent_at'] is not None:
+                v3._order(m['reserved_at'], h['dispatch_intent_at'], m['recorded_at'])
+            terminal = h['terminal']
+            coll = by_host[hid]
+            slots = {k[2] for k in entries if k[0] == 'detail' and k[1] == hid}
+            if terminal is None:
+                _v3_require(recovery and h['checkpoint_recorded_at'] is None and not coll and not slots
+                            and h['attempt_status'] in ('UNKNOWN', 'NOT_ATTEMPTED'))
+            else:
+                _v3_require(h['checkpoint_recorded_at'] is not None and type(h['attempted']) is bool)
+                v3._order(h['dispatch_intent_at'] or m['reserved_at'], h['checkpoint_recorded_at'], m['recorded_at'])
+                v3._terminal(scope, h, terminal, h['attempted'])
+                terminals[h['target_id']] = terminal
+                refs = [cid for row in (terminal['platform'], *terminal['collectors']) for cid in row['collection_ids']]
+                _v3_require(len(refs) == len(set(refs)) and set(refs) == set(coll))
+                # Preserve the original producer-to-flag partition, including
+                # the two shared producers. A host-local union alone is not
+                # sufficient to bind a recovery terminal's collector refs.
+                bridge = v3.bridge
+                by_flag = defaultdict(list)
+                for cid, c in coll.items():
+                    producer, scope_key = c['collector_id'], c['scope_key']
+                    if producer == bridge.PLATFORM:
+                        flag = bridge.PLATFORM
+                    elif producer == bridge.OPENSSL:
+                        flag = (bridge.PACKAGES if scope_key in
+                                {'openssl-' + x for x in bridge.openssl_runtime.PACKAGES}
+                                else bridge.SSL)
+                    elif producer == bridge.SSH:
+                        flag = bridge.KEYS if scope_key == 'ssh-keys' else bridge.SSHD
+                    else:
+                        flag = bridge.PRODUCER_FLAGS[producer][0]
+                    by_flag[flag].append(cid)
+                _v3_require(all(row['collection_ids'] == sorted(by_flag[row['collector_id']])
+                                for row in (terminal['platform'], *terminal['collectors'])))
+                if v3.HANDOFF not in slots:
+                    _v3_require(not slots and not coll)
+                    v2._no_handoff(scope, h, terminal)
+                else:
+                    _v3_require(h['attempted'] is True)
+            for slot in slots:
+                entry = entries[('detail', hid, slot)]
+                cids = set(coll) if slot == v3.HANDOFF else {
+                    cid for cid, c in coll.items() if v3.PRODUCER_SLOTS[c['collector_id']] == slot}
+                refs = v2._refs(doc, hid, cids)
+                _v3_require(all(entry[k] == val for k, val in refs.items()))
+            _v3_require(all(v3.PRODUCER_SLOTS[c['collector_id']] in slots for c in coll.values()))
+        _v3_require(all(not e[k] for key, e in entries.items() if key[0] != 'detail'
+                        for k in ('collection_ids', 'asset_ids', 'evidence_ids')))
+        counts = Counter(h['host_state'] for h in hosts.values())
+        _v3_require(m['counts'] == {'total': len(ids), **{k: counts[k] for k in run_store.HOST_STATES}})
+        if not recovery:
+            batch = v3._batch(scope, terminals, artifacts['batch_manifest.json'], m['batch_rc'])
+            _v3_require(batch['run_state'] == m['run_state'] and batch['reason_code'] == m['reason_code']
+                        and hashlib.sha256(run_store._json_bytes(batch)).hexdigest() == m['batch_canonical_sha256'])
+        else:
+            _v3_require(m['run_state'] == run_store._run_state(list(hosts.values()), interrupted=True))
+        return _V3ProjectionContext(published, scope, entries)
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
+        raise run_store.StoreError('INVALID_V3_PROJECTION_PUBLICATION') from None
+
+
 class _Projection:
-    def __init__(self, published):
+    def __init__(self, published, *, v3_context=None):
         # As in render_portal._view, this is an internal trust boundary, not
         # authentication of a caller-constructed NamedTuple. The caller MUST
         # supply the unmodified, verified result of RunStore.open.
@@ -153,9 +362,14 @@ class _Projection:
         _require(m['run_id'] == doc['run']['run_id'] and m['expected_host_ids'] == sorted(set(m['expected_host_ids']))
                  and 0 < len(m['expected_host_ids']) <= 1000 and
                  set(m['expected_host_ids']) == set(doc['run']['expected_host_ids']))
-        for name in ('evidence.json', *(['assessed_evidence.json'] if assessed is not None else [])):
-            _require(type(artifacts.get(name)) is bytes and 0 < len(artifacts[name]) <= evidence.MAX_BYTES,
-                     'CRYPTO_INDEX_SIZE_LIMIT')
+        self.v3_mode = v3_context is not None
+        if self.v3_mode:
+            _v3_require(v3_context.published is published)
+        else:
+            _require(not _is_v3_manifest(m))
+            for name in ('evidence.json', *(['assessed_evidence.json'] if assessed is not None else [])):
+                _require(type(artifacts.get(name)) is bytes and 0 < len(artifacts[name]) <= evidence.MAX_BYTES,
+                         'CRYPTO_INDEX_SIZE_LIMIT')
         self.run_id, self.assessed = m['run_id'], assessed is not None
         self.hosts = {h['host_id']: h for h in doc['hosts']}
         _require(set(self.hosts) == set(m['expected_host_ids']))
@@ -171,7 +385,8 @@ class _Projection:
 
     def charge(self, count=1):
         self.cost += count
-        _require(self.cost <= _MAX_MEMBERSHIPS, 'CRYPTO_INDEX_SIZE_LIMIT')
+        _require(self.cost <= (_V3_MAX_MEMBERSHIPS if self.v3_mode else _MAX_MEMBERSHIPS),
+                 'CRYPTO_INDEX_SIZE_LIMIT')
 
     def group(self, index, identity, fields):
         gid = _key('alg' if index == 'algorithms' else 'lib', identity)
@@ -473,9 +688,18 @@ def project_crypto_indexes(published):
     Membership counts are cardinalities of recorded ID sets. Unresolved claims
     are included in index totals but not assigned to an invented group.
     """
-    result = _Projection(published).finish()
+    return _project_crypto_indexes(published)
+
+
+def _project_crypto_indexes(published, *, v3_context=None):
+    result = _Projection(published, v3_context=v3_context).finish()
     _bounded_bytes(result)
     return result
+
+
+def _project_v3_crypto_indexes(published):
+    """Explicit private V3 entry; never automatically select it from a header."""
+    return _project_crypto_indexes(published, v3_context=_v3_projection_context(published))
 
 
 def render_crypto_indexes(published):

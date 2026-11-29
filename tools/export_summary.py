@@ -47,12 +47,14 @@ def _source(row):
 
 
 class _Budget:
-    def __init__(self):
+    def __init__(self, *, v3_mode=False):
         self.used = 0
+        self.v3_mode = v3_mode
 
     def charge(self, count=1):
         self.used += count
-        _require(self.used <= _MAX_MEMBERSHIPS, 'SUMMARY_SIZE_LIMIT')
+        _require(self.used <= (portal_indexes._V3_MAX_MEMBERSHIPS if self.v3_mode else _MAX_MEMBERSHIPS),
+                 'SUMMARY_SIZE_LIMIT')
 
     def refs(self, refs):
         self.charge(len(refs))
@@ -97,7 +99,7 @@ def _collector_attempt(host, requested, row):
 
 
 class _Projection:
-    def __init__(self, published, *, crypto=None):
+    def __init__(self, published, *, crypto=None, v3_context=None):
         # As in #21, this API is not an authenticator for a caller-created
         # NamedTuple. Supply the unmodified result of trusted RunStore.open.
         _require(type(published) is run_store.PublishedRun)
@@ -105,11 +107,17 @@ class _Projection:
         ids = m['expected_host_ids']
         _require(m['run_id'] == doc['run']['run_id'] and 0 < len(ids) <= 1000 and
                  ids == sorted(set(ids)) and set(ids) == set(doc['run']['expected_host_ids']))
-        for name in ('evidence.json', *(['assessed_evidence.json'] if assessed is not None else [])):
-            _require(type(artifacts.get(name)) is bytes and 0 < len(artifacts[name]) <= evidence.MAX_BYTES)
+        if v3_context is None:
+            _require(not portal_indexes._is_v3_manifest(m))
+            for name in ('evidence.json', *(['assessed_evidence.json'] if assessed is not None else [])):
+                _require(type(artifacts.get(name)) is bytes and 0 < len(artifacts[name]) <= evidence.MAX_BYTES)
+        else:
+            # No caller-provided crypto dictionary is accepted in V3 mode.
+            _require(v3_context.published is published and crypto is None)
+        self.v3_context = v3_context
         self.published, self.m, self.doc, self.saved = published, m, doc, assessed
         self._crypto = crypto
-        self.b = _Budget()
+        self.b = _Budget(v3_mode=v3_context is not None)
         self.b.charge(len(ids))
         self.host_ids = list(ids)
         self.metrics, self.algorithm_rows = [], []
@@ -306,8 +314,14 @@ class _Projection:
     def artifact_status(self):
         for row in self.m['artifacts']:
             self.b.charge()
-            parts, _ = run_store._slot(row['kind'], row['host_id'], row['slot'],
-                                       producer_v2=run_store._is_producer_v2(self.m))
+            if self.v3_context is None:
+                parts, _ = run_store._slot(row['kind'], row['host_id'], row['slot'],
+                                           producer_v2=run_store._is_producer_v2(self.m))
+            else:
+                from tools import run_store_v3 as v3
+                key = (row['kind'], row['host_id'], row['slot'])
+                parts, _ = v3._slot(*key)
+                _require(self.v3_context.entries[key] is row)
             _require('/'.join(parts) == row['path'] and row['path'] in self.published.artifacts)
             record = {k: row[k] for k in ('kind', 'format_version', 'host_id', 'slot', 'required', 'sha256')}
             for field, registry in (('collection_ids', self.collections), ('asset_ids', self.assets), ('evidence_ids', self.rows)):
@@ -333,7 +347,10 @@ class _Projection:
     def crypto(self):
         # #21 owns all classification/group membership decisions. Reuse it
         # once; export only its IDs, taxonomy, observed names and safe context.
-        crypto = self._crypto if self._crypto is not None else portal_indexes.project_crypto_indexes(self.published)
+        if self.v3_context is None:
+            crypto = self._crypto if self._crypto is not None else portal_indexes.project_crypto_indexes(self.published)
+        else:
+            crypto = portal_indexes._project_crypto_indexes(self.published, v3_context=self.v3_context)
         _require(crypto['run_id'] == self.m['run_id'])
         index = crypto['algorithms']
         self.unresolved = self.b.refs(index['unresolved_claim_ids'])
@@ -411,6 +428,14 @@ def project_scan_summary(published):
 def _project_scan_summary(published, *, crypto=None):
     # Private reuse within one already verified publication; no trust witness.
     result = _Projection(published, crypto=crypto).finish()
+    _json_bytes(result)
+    return result
+
+
+def _project_v3_scan_summary(published):
+    """Explicit private summary of the unmodified trusted V3 publication."""
+    context = portal_indexes._v3_projection_context(published)
+    result = _Projection(published, v3_context=context).finish()
     _json_bytes(result)
     return result
 

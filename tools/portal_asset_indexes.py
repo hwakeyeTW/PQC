@@ -67,12 +67,14 @@ def _bounded_bytes(value):
 
 
 class _Budget:
-    def __init__(self):
+    def __init__(self, *, v3_mode=False):
         self.used = 0
+        self.v3_mode = v3_mode
 
     def charge(self, count=1):
         self.used += count
-        _require(self.used <= _MAX_MEMBERSHIPS, 'ASSET_INDEX_SIZE_LIMIT')
+        _require(self.used <= (portal_indexes._V3_MAX_MEMBERSHIPS if self.v3_mode else _MAX_MEMBERSHIPS),
+                 'ASSET_INDEX_SIZE_LIMIT')
 
 
 def _cert_scope(c):
@@ -157,7 +159,7 @@ def _companion_require(ok):
     _require(ok, 'INVALID_ASSET_INDEX_COMPANION')
 
 
-def _certificate_companions(published, occurrences, budget):
+def _certificate_companions(published, occurrences, budget, *, v3_context=None):
     """Join only the fixed, Store-verified C1 slot, never an external source.
 
     Store.open owns the handoff and frozen-rule replay. The index checks the
@@ -167,14 +169,21 @@ def _certificate_companions(published, occurrences, budget):
     from tools import run_store_v2 as v2
     m, doc, _, artifacts = published
     try:
-        if m.get('batch_contract') != v2.CONTRACT:
+        if v3_context is None and m.get('batch_contract') != v2.CONTRACT:
             _companion_require(not any(a.get('slot') in v2.SLOTS or a.get('kind') == v2.RULES_KIND
                                       for a in m['artifacts']) and
                 not any(k.endswith('/' + slot + '.json') for k in artifacts for slot in v2.SLOTS) and
                 not any(a['path'].endswith('/' + slot + '.json')
                         for a in m['missing_artifacts'] for slot in v2.SLOTS))
             return {}
-        scope, _, entries = run_store._manifest_header(m, m['run_id'])
+        if v3_context is None:
+            scope, _, entries = run_store._manifest_header(m, m['run_id'])
+            slot_path, slot_cap, parse_detail = None, v2.SLOTS[v2.CERTIFICATE], v2.parse_detail
+        else:
+            from tools import run_store_v3 as v3
+            _companion_require(v3_context.published is published)
+            scope, entries = v3_context.scope, v3_context.entries
+            slot_path, slot_cap, parse_detail = v3._slot, v3.SLOTS[v2.CERTIFICATE], v3._parse_detail
         _companion_require(m['run_kind'] == 'SYNTHETIC' and m['source'] == v2.SOURCE and
             doc['schema_version'] == m['evidence_schema_version'] == '1.1.0' and
             doc['run']['source'] == v2.SOURCE and
@@ -210,7 +219,8 @@ def _certificate_companions(published, occurrences, budget):
         status = {}
         for h in m['hosts']:
             hid = _id(h['host_id'], 'h-')
-            path = 'details/' + hid + '/' + v2.CERTIFICATE + '.json'
+            path = ('details/' + hid + '/' + v2.CERTIFICATE + '.json' if slot_path is None else
+                    '/'.join(slot_path('detail', hid, v2.CERTIFICATE)[0]))
             entry = entries.get(('detail', hid, v2.CERTIFICATE))
             required = scope['flags'][hid]['system_certs']
             terminal = h['terminal']
@@ -236,8 +246,8 @@ def _certificate_companions(published, occurrences, budget):
                 entry['asset_ids'] == sorted({r['asset_id'] for r in es.values() if r['asset_id'] is not None}))
             raw = artifacts[path]
             _companion_require(type(raw) is bytes and len(raw) == entry['size'] and
-                0 < len(raw) <= v2.SLOTS[v2.CERTIFICATE] and hashlib.sha256(raw).hexdigest() == entry['sha256'])
-            details = v2.parse_detail(hid, v2.CERTIFICATE, raw)['value']
+                0 < len(raw) <= slot_cap and hashlib.sha256(raw).hexdigest() == entry['sha256'])
+            details = parse_detail(hid, v2.CERTIFICATE, raw)['value']
             _companion_require(set(details) == {'detail_format', 'detail_version', 'run_id', 'host_id',
                 'source', 'observed_at', 'snapshot', 'roots', 'occurrences'} and
                 details['detail_format'] == cert_assets.FORMAT and details['detail_version'] == cert_assets.VERSION and
@@ -496,7 +506,7 @@ def _service_groups(document, budget):
     return groups, membership
 
 
-def _coverage(manifest, collections, budget):
+def _coverage(manifest, collections, budget, *, v3_context=None):
     by_host = defaultdict(list)
     for c in collections.values():
         budget.charge()
@@ -535,10 +545,25 @@ def _coverage(manifest, collections, budget):
                 state, reason, rc, basis = 'UNKNOWN', 'TERMINAL_NOT_RETAINED', None, 'UNKNOWN'
             detail = ('certificate-inventory' if short in ('system_certs', 'nginx_certs') else
                       'ssh-posture' if short == 'sshd' else 'service-inventory')
+            detail_state = 'GENERIC_DETAIL_ONLY' if (hid, detail) in slots else 'DETAIL_NOT_RETAINED'
+            if v3_context is not None:
+                from tools import run_store_v3 as v3
+                typed = {'system_certs': 'certificate-assets-v1', 'sshd': 'ssh-posture-v2'}.get(short)
+                if requested is False:
+                    detail_state = 'NOT_REQUIRED'
+                elif typed is not None:
+                    path = '/'.join(v3._slot('detail', hid, typed)[0])
+                    _require({'host_id': hid, 'slot': typed} in v3_context.scope['requirements']['details'])
+                    if (hid, typed) in slots:
+                        detail_state = 'VERIFIED_COMPANION'
+                    else:
+                        _require(any(r['path'] == path and r['reason_code'] == 'REQUIRED_DETAIL_MISSING'
+                                     for r in manifest['missing_artifacts']))
+                        detail_state = 'REQUIRED_DETAIL_MISSING'
             result.append(dict(host_id=hid, slot=short, requested=requested, state=state, reason_code=reason,
                 rc=rc, basis=basis, collection_ids=ids, terminal_retained=terminal_row is not None,
                 slot_state='RECORDED' if ids else 'MISSING_SLOT',
-                detail_slot_state='GENERIC_DETAIL_ONLY' if (hid, detail) in slots else 'DETAIL_NOT_RETAINED',
+                detail_slot_state=detail_state,
                 collection_states=[dict(collection_id=cid, state=collections[cid]['collection_state'],
                                         reason_code=collections[cid]['reason_code']) for cid in ids]))
     return result
@@ -575,19 +600,32 @@ def _finish_index(name, groups, rows, claims, budget):
 
 def project_asset_indexes(published):
     """Project recorded sets and verified C1 details without re-evaluation or I/O."""
+    return _project_asset_indexes(published)
+
+
+def _project_v3_asset_indexes(published):
+    """Explicit private projection of a trusted open_v3 snapshot."""
+    return _project_asset_indexes(published, v3_context=portal_indexes._v3_projection_context(published))
+
+
+def _project_asset_indexes(published, *, v3_context=None):
     _require(type(published) is run_store.PublishedRun)
     m, doc, assessed, artifacts = published
     _require(m['publication_state'] == 'PUBLISHED' and m['run_id'] == doc['run']['run_id'] and
              m['expected_host_ids'] == sorted(set(m['expected_host_ids'])) and
              0 < len(m['expected_host_ids']) <= 1000 and
              set(m['expected_host_ids']) == set(doc['run']['expected_host_ids']))
-    for name in ('evidence.json', *(['assessed_evidence.json'] if assessed is not None else [])):
-        _require(type(artifacts.get(name)) is bytes and 0 < len(artifacts[name]) <= evidence.MAX_BYTES,
-                 'ASSET_INDEX_SIZE_LIMIT')
-    budget = _Budget()
+    if v3_context is None:
+        _require(not portal_indexes._is_v3_manifest(m))
+        for name in ('evidence.json', *(['assessed_evidence.json'] if assessed is not None else [])):
+            _require(type(artifacts.get(name)) is bytes and 0 < len(artifacts[name]) <= evidence.MAX_BYTES,
+                     'ASSET_INDEX_SIZE_LIMIT')
+    else:
+        _require(v3_context.published is published)
+    budget = _Budget(v3_mode=v3_context is not None)
     occurrences = _certificate_occurrences(doc, budget)
     certs, cert_members = _certificate_groups(doc, occurrences, budget)
-    companion_status = _certificate_companions(published, occurrences, budget)
+    companion_status = _certificate_companions(published, occurrences, budget, v3_context=v3_context)
     _certificate_metadata(certs, occurrences, budget)
     services, service_members = _service_groups(doc, budget)
     groups = certs | services; membership = cert_members | service_members
@@ -639,7 +677,8 @@ def project_asset_indexes(published):
             conditions=None if cl['conditions'] is None else dict(cl['conditions']), href=_href(hid, cid, 'cl-'))
     # Use #21's actual group/evidence membership. Only a shared evidence ID
     # establishes a pivot, not a matching algorithm label or host/asset name.
-    crypto = portal_indexes.project_crypto_indexes(published)
+    crypto = (portal_indexes.project_crypto_indexes(published) if v3_context is None else
+              portal_indexes._project_crypto_indexes(published, v3_context=v3_context))
     relations = defaultdict(set)
     for ag in crypto['algorithms']['groups']:
         gid = _id(ag['id'], 'alg-')
@@ -662,7 +701,7 @@ def project_asset_indexes(published):
         certificates=_finish_index('certificates', certs, rows, claims, budget),
         services=_finish_index('services', services, rows, claims, budget),
         hosts=hosts, assets=assets, evidence=rows, claims=claims, occurrences=occurrences,
-        coverage=_coverage(m, collections, budget))
+        coverage=_coverage(m, collections, budget, v3_context=v3_context))
     verified = sorted(oid for oid, r in occurrences.items() if r['detail_state'] == 'VERIFIED_COMPANION')
     budget.charge(len(verified))
     result['certificates']['verified_occurrence_ids'] = verified
