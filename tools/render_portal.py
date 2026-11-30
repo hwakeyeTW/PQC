@@ -649,7 +649,7 @@ def _render_v5_core(published, projection, *, page_limit, html_limit, bundle_lim
             marker_size = len(_V7_MARKER) if root_v7 else len(_V6_MARKER) if root_v6 else 0
             limit = min(page_cap - marker_size, html, remaining)
             out = bytearray()
-            mode = {'portal_v7': True} if root_v7 else {'portal_v6': True} if root_v6 else {}
+            mode = {'portal_v7': True} if (root_v7 or (v3_context is not None and template == 'host.html.j2')) else {'portal_v6': True} if root_v6 else {}
             for chunk in env.get_template(template).generate(
                     v=v, portal_v2=True, portal_v3=True, portal_v4=True, portal_v5=True,
                     crypto_backlinks=backlinks, private_navigation=navigation, **mode, **context):
@@ -674,9 +674,12 @@ def _render_v5_core(published, projection, *, page_limit, html_limit, bundle_lim
 
 def _v5_layout(published):
     """Fixed derived names and limits, never obtained from a receipt/path."""
+    return _v5_layout_ids(published.manifest['expected_host_ids'])
+
+
+def _v5_layout_ids(ids, *, limit=1000):
     from tools import portal_generation_c as assembler
-    ids = published.manifest['expected_host_ids']
-    run_store.require(type(ids) is list and 0 < len(ids) <= 1000,
+    run_store.require(type(ids) is list and 0 < len(ids) <= limit,
                       'PORTAL_PAYLOAD_INVALID')
     for hid in ids:
         run_store._id(hid)
@@ -707,6 +710,17 @@ def _v6_layout(published):
     return caps, html, csv, pairs
 
 
+def _v7_layout(ids):
+    """Closed layout for actual V3 expected hosts, never receipt supplied."""
+    from tools import portal_generation_c as assembler
+    caps, html, csv, pairs = _v5_layout_ids(ids, limit=10)
+    caps['search.html'] = min(_MAX_HTML, assembler._MAX_HTML)
+    caps[_CRYPTO_JSON] = min(caps[_CRYPTO_JSON], _MAX_CRYPTO_JSON)
+    html.add('search.html')
+    run_store.require(len(caps) == 17 + 3 * len(ids), 'PORTAL_PAYLOAD_INVALID')
+    return caps, html, csv, pairs
+
+
 def _v5_check_sizes(layout, sizes):
     """Also accepts a partial admitted set; count each fixed slot once."""
     from tools import portal_generation_c as assembler
@@ -734,14 +748,21 @@ def _render_v6(published, marker):
     return _render_typed(published, marker, portal_v6=True)
 
 
-def _render_typed(published, marker, *, portal_v6):
+def _render_v7(published, marker):
+    return _render_typed(published, marker, portal_v6=False, portal_v7=True)
+
+
+def _render_typed(published, marker, *, portal_v6, portal_v7=False):
     # Complete navigable reverse-pivot payload; only V6 adds the search slot.
     # Import lazily: the assembler imports this renderer.
     from tools import portal_generation_c as assembler
-    run_store.require(type(portal_v6) is bool, 'PORTAL_PAYLOAD_INVALID')
-    layout = _v6_layout(published) if portal_v6 else _v5_layout(published)
-    prefix = _V6_MARKER if portal_v6 else _V5_MARKER
-    full = (assembler._assemble_v6_render_payload(published) if portal_v6 else
+    run_store.require(type(portal_v6) is bool and type(portal_v7) is bool and
+                      not (portal_v6 and portal_v7), 'PORTAL_PAYLOAD_INVALID')
+    layout = (_v7_layout(published.manifest['expected_host_ids']) if portal_v7 else
+              _v6_layout(published) if portal_v6 else _v5_layout(published))
+    prefix = _V7_MARKER if portal_v7 else _V6_MARKER if portal_v6 else _V5_MARKER
+    full = (assembler._assemble_v3_render_payload(published) if portal_v7 else
+            assembler._assemble_v6_render_payload(published) if portal_v6 else
             assembler._assemble_v5_render_payload(published, navigation=True, reverse_pivots=True))
     pages = full.files
     run_store.require(full.run_id == published.manifest['run_id'] and
@@ -754,7 +775,7 @@ def _render_typed(published, marker, *, portal_v6):
     sizes.update({'index.html': len(full.index) + len(prefix), 'portal.css': len(full.css)})
     _v5_check_sizes(layout, sizes)
     index = prefix + full.index
-    receipt_value = {'format': 6 if portal_v6 else 5, 'run_id': full.run_id, 'manifest_sha256': _digest(marker),
+    receipt_value = {'format': 7 if portal_v7 else 6 if portal_v6 else 5, 'run_id': full.run_id, 'manifest_sha256': _digest(marker),
                      'index_sha256': _digest(index), 'css_sha256': _digest(full.css),
                      'pages': [{'name': name, 'size': len(raw), 'sha256': _digest(raw)}
                                for name, raw in sorted(pages.items())]}
@@ -857,8 +878,9 @@ def _generation(fd, device, pages, receipt, *, complete, signatures=None, caps=N
 def _publish_portal(fd, device, old, index, css, pages, receipt, refresh, *,
                     generation=_GENERATION, recheck=None, previous=None, caps=None, expected_index=None):
     run_store.require(generation in (_GENERATION, _HISTORY_GENERATION, _CRYPTO_GENERATION,
-                                     _V5_GENERATION, _V6_GENERATION), 'PORTAL_OUTPUT_COLLISION')
-    v5 = generation in (_V5_GENERATION, _V6_GENERATION)
+                                     _V5_GENERATION, _V6_GENERATION, _V7_GENERATION), 'PORTAL_OUTPUT_COLLISION')
+    v7 = generation == _V7_GENERATION
+    v5 = generation in (_V5_GENERATION, _V6_GENERATION, _V7_GENERATION)
     run_store.require(v5 == (caps is not None), 'PORTAL_PAYLOAD_INVALID')
     strict = generation == _CRYPTO_GENERATION or v5
     signatures = {} if strict else None
@@ -887,7 +909,7 @@ def _publish_portal(fd, device, old, index, css, pages, receipt, refresh, *,
         signature = _index_stat(fd, device)
         current = run_store._read(fd, 'index.html', device, _MAX_HTML)
         run_store.require(_index_stat(fd, device) == signature, 'ARTIFACT_CHANGED')
-        run_store.require(current == index or (refresh and current == old), 'PORTAL_OUTPUT_COLLISION')
+        run_store.require(current == index or (not v7 and refresh and current == old), 'PORTAL_OUTPUT_COLLISION')
     if v5:
         run_store.require(((current, signature) if index_exists else None) == expected_index, 'ARTIFACT_CHANGED')
     complete = current == index
@@ -958,7 +980,12 @@ def _publish_portal(fd, device, old, index, css, pages, receipt, refresh, *,
                                       'ARTIFACT_CHANGED')
             finally:
                 os.close(check)
-        if index_exists:
+        if v7:
+            run_store.require(not index_exists, 'PORTAL_OUTPUT_COLLISION')
+            run_store._write(fd, 'index.html', index, device, before_publish=before_index)
+            before_index()
+            run_store.require(_current_index(fd, device)[0] == index, 'ARTIFACT_CHANGED')
+        elif index_exists:
             _replace_v1_index(fd, device, old, index, signature, recheck=before_index)
         elif v5:
             # Recheck after the new index temp is fsynced, immediately before
@@ -1071,13 +1098,57 @@ class _PinnedStore(run_store.RunStore):
             yield fd, lock
 
 
+def _render_v7_in_store(report_root, store, run_id, refresh, *, catalog_check):
+    from tools import run_store_v3 as v3
+    device = store._device
+    with store._locked_v3_run(run_id, shared=True) as (fd, lock, pinned):
+        current = _current_index(fd, device)
+        if current is None and catalog_check is None:
+            return False
+        # A stable V7 never falls back or overwrites an earlier/foreign marker.
+        run_store.require(current is None or current[0].startswith(_V7_MARKER), 'PORTAL_OUTPUT_COLLISION')
+        def root_check():
+            pinned()
+            root = run_store._root(report_root)
+            try:
+                run_store.require(_identity(root) == _identity(store._fd), 'ARTIFACT_CHANGED')
+            finally:
+                os.close(root)
+            if catalog_check is not None: catalog_check()
+        published, binding = v3._read_bound(store, run_id, fd, lock, root_check)
+        index, css, pages, receipt = _render_v7(published, binding.raw['run_manifest.json'])
+        binding.recheck(store, fd, lock, root_check, check_derived=True)
+        if current is not None:
+            run_store.require(current[0] == index, 'PORTAL_OUTPUT_COLLISION')
+    with store._locked_v3_run(run_id, shared=False) as (fd, lock, pinned):
+        def recheck():
+            pinned()
+            root = run_store._root(report_root)
+            try:
+                run_store.require(_identity(root) == _identity(store._fd), 'ARTIFACT_CHANGED')
+            finally:
+                os.close(root)
+            if catalog_check is not None: catalog_check()
+        def checked():
+            binding.recheck(store, fd, lock, recheck)
+        binding.recheck(store, fd, lock, recheck, check_derived=True)
+        run_store.require(_current_index(fd, device) == current, 'ARTIFACT_CHANGED')
+        _publish_portal(fd, device, None, index, css, pages, receipt, refresh,
+                        generation=_V7_GENERATION, recheck=checked,
+                        caps=_v7_layout(published.manifest['expected_host_ids'])[0], expected_index=current)
+        checked()
+    return True
+
+
 def _render_in_store(report_root, store, run_id, refresh, history, *, crypto=False,
-                     portal_v5=False, portal_search=False, catalog_check=None):
+                     portal_v5=False, portal_search=False, portal_v7=False, catalog_check=None):
     """One run-only attempt, or a fresh attempt under a pinned catalog lock.
 
     False requests the catalog-first path. It is returned only before any
     publication work and after the run lock is released by the context.
     """
+    if portal_v7:
+        return _render_v7_in_store(report_root, store, run_id, refresh, catalog_check=catalog_check)
     device = store._device
     with store._locked_run(run_id, shared=True) as (fd, lock):
         current = _current_index(fd, device)
@@ -1259,7 +1330,8 @@ def _render_in_store(report_root, store, run_id, refresh, history, *, crypto=Fal
 
 @run_store._public
 def render_run(report_root, run_id, *, refresh_portal=False, with_history=False,
-               with_crypto_indexes=False, with_portal_v5=False, with_portal_search=False):
+               with_crypto_indexes=False, with_portal_v5=False, with_portal_search=False,
+               with_portal_v7=False):
     """Default v2; explicit v3/v4/v5/v6 require a coherent, shared-locked catalog.
 
     Exact current v6 is never downgraded and needs no catalog for no-op proof.
@@ -1273,11 +1345,12 @@ def render_run(report_root, run_id, *, refresh_portal=False, with_history=False,
     run_store.require(type(with_crypto_indexes) is bool, 'INVALID_CRYPTO_INDEXES_FLAG')
     run_store.require(type(with_portal_v5) is bool, 'INVALID_PORTAL_V5_FLAG')
     run_store.require(type(with_portal_search) is bool, 'INVALID_PORTAL_SEARCH_FLAG')
+    run_store.require(type(with_portal_v7) is bool, 'INVALID_PORTAL_V7_FLAG')
     with _PinnedStore(report_root) as store:
         root_identity = _identity(store._fd)
         done = _render_in_store(report_root, store, run_id, refresh_portal, with_history,
                                 crypto=with_crypto_indexes, portal_v5=with_portal_v5,
-                                portal_search=with_portal_search)
+                                portal_search=with_portal_search, portal_v7=with_portal_v7)
     if not done:
         # Lazy fixed import: Catalog also imports this renderer for exact proof.
         # All run locks from the probe have been released, before taking the
@@ -1288,7 +1361,7 @@ def render_run(report_root, run_id, *, refresh_portal=False, with_history=False,
             run_store.require(_render_in_store(report_root, store, run_id, refresh_portal,
                                                with_history, crypto=with_crypto_indexes,
                                                portal_v5=with_portal_v5, portal_search=with_portal_search,
-                                               catalog_check=check),
+                                               portal_v7=with_portal_v7, catalog_check=check),
                               'CATALOG_RECOVERY_REQUIRED')
     return Path(report_root) / run_id / 'index.html'
 
@@ -1303,11 +1376,13 @@ def main(argv=None):
     parser.add_argument('--with-crypto-indexes', action='store_true')
     parser.add_argument('--with-portal-v5', action='store_true')
     parser.add_argument('--with-portal-search', action='store_true')
+    parser.add_argument('--with-portal-v7', action='store_true')
     args = parser.parse_args(argv)
     try:
         render_run(args.report_root, args.run_id, refresh_portal=args.refresh_portal,
                    with_history=args.with_history, with_crypto_indexes=args.with_crypto_indexes,
-                   with_portal_v5=args.with_portal_v5, with_portal_search=args.with_portal_search)
+                   with_portal_v5=args.with_portal_v5, with_portal_search=args.with_portal_search,
+                   with_portal_v7=args.with_portal_v7)
     except run_store.StoreError as exc:
         print(exc.code, file=sys.stderr)
         return 1

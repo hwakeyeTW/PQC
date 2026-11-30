@@ -720,15 +720,12 @@ class Writer(m.RunWriter):
             os.close(fd)
 
     def _plan(self):
-        p = m._unseal(m._read(self._fd, 'prepared.json', self._device, MANIFEST_BYTES), MANIFEST_BYTES)
-        m._keys(p, 'prepared_version stage manifest')
-        m.require(p['prepared_version'] == VERSION and m._match(p['stage'], r'\.stage-[0-9a-f]{32}'), 'INVALID_STAGE')
-        _manifest(p['manifest'], self._j)
-        return p
+        return _parse_plan(m._read(self._fd, 'prepared.json', self._device, MANIFEST_BYTES), self._j)
 
-    def _replay(self, manifest, stage, verified=None):
+    def _replay(self, manifest, stage, verified=None, *, published_read=False, checkpoint_seals=None):
         entries = _manifest(manifest, self._j)
-        _check_index(self._fd, self._device, entries, stage, final_only=stage is None)
+        _check_index(self._fd, self._device, entries, stage, final_only=stage is None,
+                     published_ids=manifest['expected_host_ids'] if published_read else None)
         def read(entry):
             parts, cap = _slot(entry['kind'], entry['host_id'], entry['slot'])
             final = m._has_at(self._fd, parts, self._device)
@@ -739,7 +736,10 @@ class Writer(m.RunWriter):
             m.require(m._digest(raw) == entry['sha256'], 'ARTIFACT_HASH'); return raw
         if verified is None:
             batch = entries.get('batch_manifest.json')
-            verified = self._derive(self._checkpoints(), recovery=manifest['recovery'], recorded=manifest['recorded_at'],
+            checkpoints = self._checkpoints()
+            if checkpoint_seals is not None:
+                checkpoint_seals.update((hid, cp.seal_sha) for hid, cp in checkpoints.items())
+            verified = self._derive(checkpoints, recovery=manifest['recovery'], recorded=manifest['recorded_at'],
                 finished=manifest['finished_at'], batch_raw=None if batch is None else read(batch), batch_rc=manifest['batch_rc'])
         m.require(m._same(verified.manifest, manifest), 'MANIFEST_MISMATCH')
         for path, entry in entries.items():
@@ -788,7 +788,15 @@ class Writer(m.RunWriter):
             return result
 
 
-def _manifest(manifest, j):
+def _parse_plan(raw, journal, *, check_sizes=True):
+    plan = m._unseal(raw, MANIFEST_BYTES)
+    m._keys(plan, 'prepared_version stage manifest')
+    m.require(plan['prepared_version'] == VERSION and m._match(plan['stage'], r'\.stage-[0-9a-f]{32}'), 'INVALID_STAGE')
+    _manifest(plan['manifest'], journal, check_sizes=check_sizes)
+    return plan
+
+
+def _manifest(manifest, j, *, check_sizes=True):
     m._keys(manifest, MANIFEST_KEYS); s = j['scope']
     m.require(manifest['manifest_version'] == VERSION and manifest['publication_state'] == 'PUBLISHED', 'UNSUPPORTED_MANIFEST_VERSION')
     for k in SCOPE_KEYS.split():
@@ -815,12 +823,21 @@ def _manifest(manifest, j):
         path = '/'.join(parts)
         m.require(row['path'] == path and path not in entries, 'INVALID_SLOT_PATH')
         if row['kind'] == 'detail': m.require(row['host_id'] in expected, 'FOREIGN_HOST')
-        m._int(row['size'], 1, cap); m._bool(row['required']); m.require(m._match(row['sha256'], m.HEX), 'ARTIFACT_HASH')
-        total += row['size']; _budget(total, CORE_BYTES, 'CORE'); entries[path] = row
+        if check_sizes:
+            m._int(row['size'], 1, cap)
+        else:
+            # Catalog-only diagnostic: validate the other typed metadata
+            # before treating a positive declared size as capacity evidence.
+            m.require(type(row['size']) is int and row['size'] > 0, 'INVALID_INTEGER')
+        m._bool(row['required']); m.require(m._match(row['sha256'], m.HEX), 'ARTIFACT_HASH')
+        total += row['size']
+        if check_sizes: _budget(total, CORE_BYTES, 'CORE')
+        entries[path] = row
     return entries
 
 
-def _check_index(fd, device, entries, stage, *, final_only):
+def _check_index(fd, device, entries, stage, *, final_only, published_ids=None, admission=None,
+                 derived_signatures=None):
     # Strict actual artifact inventory. Orphan stages/temporary names from
     # interrupted writes remain private and bounded, never become indexed.
     core = {p for p in entries if '/' not in p}; details = {}
@@ -843,6 +860,15 @@ def _check_index(fd, device, entries, stage, *, final_only):
                 m._check_file_stat(os.stat(name, dir_fd=d, follow_symlinks=False), device)
             names -= stage_names | temps
             names -= {'journal.json', v2.FROZEN_FILE, 'prepared.json', 'run_manifest.json', '.writer.lock', 'checkpoints'}
+            if published_ids is not None:
+                # This exception is used solely after sealed plan/marker
+                # validation on the published read path. Never for stages,
+                # writer finalization or explicit recovery.
+                derived = names & {'index.html', 'portal.css', 'portal-v7'}
+                names -= derived
+                m.require(names <= core | ({'details'} if details else set()), 'UNINDEXED_ARTIFACT')
+                _derived_shape(fd, device, published_ids, derived, admission=admission,
+                               signatures=derived_signatures)
         m.require(names <= core | ({'details'} if details else set()), 'UNINDEXED_ARTIFACT')
         if 'details' in names:
             with m._directory(d, ('details',), device) as dd:
@@ -869,8 +895,11 @@ def _recheck_directory(parent, name, fd, device):
               'RUN_IDENTITY_CHANGED')
 
 
-def _check_published_stage(fd, device, manifest, journal, stage):
-    _check_index(fd, device, _manifest(manifest, journal), stage, final_only=True)
+def _check_published_stage(fd, device, manifest, journal, stage, *, published_read=False,
+                           admission=None, derived_signatures=None):
+    _check_index(fd, device, _manifest(manifest, journal, check_sizes=admission is None), stage, final_only=True,
+                 published_ids=manifest['expected_host_ids'] if published_read else None, admission=admission,
+                 derived_signatures=derived_signatures)
     # Current stage cannot retain any indexed core file after publication.
     # Empty generated directories may remain.
     for entry in manifest['artifacts']:
@@ -878,33 +907,237 @@ def _check_published_stage(fd, device, manifest, journal, stage):
         m.require(not m._has_at(stage, parts, device), 'DUPLICATE_ARTIFACT')
 
 
+def _signature(fd, name, device):
+    info = m._check_file_stat(os.stat(name, dir_fd=fd, follow_symlinks=False), device)
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _dir_signature(fd, device, *, mutable=False):
+    info = m._check_dir(fd, device)
+    m.require(info.st_nlink > 0, 'RUN_IDENTITY_CHANGED')
+    identity = (info.st_dev, info.st_ino, info.st_mode, info.st_uid)
+    return identity if mutable else (*identity, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _admit_limit(ok, admission, code):
+    if not ok:
+        if admission is not None:
+            raise m.StoreError('V3_ADMISSION_CAPACITY')
+        raise m.StoreError(code)
+
+
+def _derived_shape(fd, device, ids, present, *, admission=None, signatures=None):
+    """Only fixed V7 namespace metadata, never a proof of derived content."""
+    from tools import render_portal as portal
+    layout = portal._v7_layout(ids)
+    caps = layout[0]; sizes = {}; captured = {}
+    for name in ('index.html', 'portal.css'):
+        if name in present:
+            captured[name] = _signature(fd, name, device); sizes[name] = captured[name][5]
+    names = set()
+    if 'portal-v7' in present:
+        with m._directory(fd, ('portal-v7',), device) as gen:
+            names = set(m._entries(gen, len(caps)))
+            m.require(names <= caps.keys() - {'index.html', 'portal.css'}, 'UNINDEXED_ARTIFACT')
+            captured['portal-v7'] = _dir_signature(gen, device)
+            for name in sorted(names):
+                sig = _signature(gen, name, device)
+                captured['portal-v7/'+name] = sig; sizes[name] = sig[5]
+            _recheck_directory(fd, 'portal-v7', gen, device)
+            m.require(captured['portal-v7'] == _dir_signature(gen, device), 'ARTIFACT_CHANGED')
+    m.require(not present or sizes, 'UNINDEXED_ARTIFACT')
+    m.require(all(n > 0 for n in sizes.values()), 'UNINDEXED_ARTIFACT')
+    if 'index.html' in present:
+        m.require(set(sizes) == set(caps), 'UNINDEXED_ARTIFACT')
+    try:
+        portal._v5_check_sizes(layout, sizes)
+    except m.StoreError as exc:
+        if exc.code == 'PORTAL_PAYLOAD_SIZE_LIMIT' and admission is not None:
+            raise m.StoreError('V3_ADMISSION_CAPACITY') from None
+        raise
+    if admission is not None: admission(sum(sizes.values()))
+    if signatures is not None: signatures.update(captured)
+    return sizes
+
+
+def _entry_metadata(manifest, entries):
+    """Closed typed declarations for pre-replay admission, not core proof."""
+    required = {(x['host_id'], x['slot']) for x in manifest['requirements']['details']}
+    recovery = manifest['recovery']
+    kinds = {'evidence', v2.RULES_KIND} | (set() if recovery else {'assessed', 'rules', 'batch', 'cff'})
+    m.require({row['kind'] for row in entries.values() if row['kind'] != 'detail'} == kinds, 'INVALID_SLOT')
+    m.require(entries[v2.RULES_FILE]['sha256'] == manifest['producer_rules_sha256'], 'PRODUCER_RULES_MISMATCH')
+    if not recovery:
+        m.require(manifest['rule_version'] == manifest['producer_rules_version'] and
+                  entries[FILES['rules'][0]]['sha256'] == manifest['rules_sha256'] == manifest['producer_rules_sha256'],
+                  'PRODUCER_RULES_MISMATCH')
+    hosts = {h['host_id']: h for h in manifest['hosts']}
+    details = set()
+    for row in entries.values():
+        kind, hid, slot = row['kind'], row['host_id'], row['slot']
+        version = ('1.1.0' if kind in ('evidence', 'assessed') else manifest['producer_rules_version']
+                   if kind in ('rules', v2.RULES_KIND) else m.VERSION)
+        m.require(row['required'] is True and row['format_version'] == version, 'INVALID_SLOT')
+        if kind == 'detail':
+            m.require((hid, slot) in required, 'INVALID_DETAIL_REQUIREMENT'); details.add((hid, slot))
+        for field, ref_kind in (('collection_ids', 'collection'), ('asset_ids', 'asset'), ('evidence_ids', 'evidence')):
+            refs = row[field]
+            m.require(type(refs) is list and (kind == 'detail' or not refs), 'INVALID_REFS')
+            for ref in refs: m._id(ref, ref_kind)
+            m.require(refs == sorted(set(refs)), 'INVALID_REFS')
+    missing = []
+    if recovery:
+        missing += [dict(path=FILES[k][0], reason_code='BATCH_MANIFEST_UNAVAILABLE' if k == 'batch'
+                        else 'REQUIRED_ARTIFACT_MISSING') for k in ('batch', 'assessed', 'rules', 'cff')]
+    for hid, slot in required - details:
+        m.require(hosts[hid]['host_state'] != 'COMPLETE', 'REQUIRED_DETAIL_MISSING')
+        missing.append(dict(path='/'.join(_slot('detail', hid, slot)[0]), reason_code='REQUIRED_DETAIL_MISSING'))
+    m.require(manifest['missing_artifacts'] == sorted(missing, key=lambda x:x['path']), 'INVALID_SLOT')
+
+
+def _core_stats(fd, lock, device, manifest, journal, plan, *, admission=None, derived_signatures=None):
+    """Fixed private replay inputs and indexed core stat identities.
+
+    Charge actual/declared maximum once per logical slot before replay, and
+    never inspect unindexed stage contents or trust receipt paths.
+    """
+    entries = _manifest(manifest, journal, check_sizes=admission is None)
+    _entry_metadata(manifest, entries)
+    if admission is not None and (sum(row['size'] for row in entries.values()) > CORE_BYTES or
+            any(row['size'] > _slot(row['kind'], row['host_id'], row['slot'])[1] for row in entries.values())):
+        # Only diagnose declared overflow after the rest of the original
+        # manifest schema is valid. The projection never reaches replay or
+        # the published reader; actual files still need safe fixed stat.
+        from jsonschema import Draft202012Validator, FormatChecker
+        projected = dict(manifest, artifacts=[dict(row, size=1) for row in manifest['artifacts']])
+        m.require(Draft202012Validator(manifest_schema_v3(), format_checker=FormatChecker()).is_valid(projected),
+                  'INVALID_STORE_DATA')
+    result = {'run': _dir_signature(fd, device, mutable=True), 'lock': _signature(fd, '.writer.lock', device)}
+    m.require(result['lock'][:2] == (os.fstat(lock).st_dev, os.fstat(lock).st_ino), 'RUN_IDENTITY_CHANGED')
+    for name, cap in (('run_manifest.json', MANIFEST_BYTES), ('journal.json', MANIFEST_BYTES),
+                      ('prepared.json', MANIFEST_BYTES), (v2.FROZEN_FILE, v2.MAX_RULES)):
+        sig = _signature(fd, name, device); result[name] = sig
+        m.require(sig[5] > 0, 'ARTIFACT_SIZE')
+        _admit_limit(sig[5] <= cap, admission, 'ARTIFACT_SIZE')
+        # Manifest, journal, plan are charged by the bounded metadata reader.
+        if admission is not None and name == v2.FROZEN_FILE: admission(sig[5])
+    with m._directory(fd, (plan['stage'],), device) as stage:
+        _check_published_stage(fd, device, manifest, journal, stage, published_read=True, admission=admission,
+                               derived_signatures=derived_signatures)
+        result['stage'] = _dir_signature(stage, device)
+        if m._exists(stage, 'details'):
+            with m._directory(stage, ('details',), device) as d:
+                result['stage/details'] = _dir_signature(d, device)
+                for hid in sorted(m._entries(d, 10)):
+                    with m._directory(d, (hid,), device) as hd:
+                        result['stage/details/'+hid] = _dir_signature(hd, device)
+        _recheck_directory(fd, plan['stage'], stage, device)
+    allowed = {h['host_id'] for h in journal['scope']['hosts']}
+    cp_total = 0
+    with m._directory(fd, ('checkpoints',), device) as d:
+        result['checkpoints'] = _dir_signature(d, device)
+        for name in sorted(m._entries(d, 3000)):
+            if re.fullmatch(r'\.tmp-[0-9a-f]{32}', name):
+                _signature(d, name, device); continue
+            m.require(name.endswith('.json') and name[:-5] in allowed, 'FOREIGN_CHECKPOINT')
+            sig = _signature(d, name, device); result['checkpoints/'+name] = sig
+            m.require(sig[5] > 0, 'ARTIFACT_SIZE')
+            _admit_limit(sig[5] <= CHECKPOINT_BYTES, admission, 'ARTIFACT_SIZE')
+            cp_total += sig[5]; _admit_limit(cp_total <= CHECKPOINT_TOTAL, admission, 'CHECKPOINT_SIZE_LIMIT')
+            if admission is not None: admission(sig[5])
+    # Each core slot has been validated against the closed V3 grammar.
+    total = 0
+    for path, row in sorted(entries.items()):
+        parts, cap = _slot(row['kind'], row['host_id'], row['slot'])
+        if len(parts) > 1:
+            with m._directory(fd, ('details',), device) as d:
+                result['details'] = _dir_signature(d, device)
+        with m._directory(fd, parts[:-1], device) as d:
+            if len(parts) > 1: result['/'.join(parts[:-1])] = _dir_signature(d, device)
+            sig = _signature(d, parts[-1], device); result[path] = sig
+        size = max(row['size'], sig[5]); total += size
+        _admit_limit(size <= cap and total <= CORE_BYTES, admission, 'ARTIFACT_SIZE')
+        if admission is not None: admission(size)
+        m.require(sig[5] == row['size'], 'ARTIFACT_SIZE')
+    return result
+
+
+class _CoreBinding:
+    """Private same-read binding. Only the actual verifier constructs it."""
+    def __init__(self, store, rid, published, journal, plan, raw, signatures, seals, derived):
+        self.root = _dir_signature(store._fd, store._device, mutable=True)
+        self.rid, self.published, self.journal, self.plan = rid, published, journal, plan
+        self.raw, self.signatures, self.seals = raw, signatures, dict(seals)
+        self.derived = derived
+        # References only: no second raw/assessed/core buffer allocation.
+        self.artifacts = dict(published.artifacts)
+
+    def recheck(self, store, fd, lock, check, *, check_derived=False):
+        check()
+        device = store._device
+        m.require(_dir_signature(store._fd, device, mutable=True) == self.root, 'ARTIFACT_CHANGED')
+        m.require(m._json_bytes(self.published.manifest, MANIFEST_BYTES) == self.raw['run_manifest.json'] and
+                  self.published.artifacts.keys() == self.artifacts.keys() and
+                  all(self.published.artifacts[path] is raw for path, raw in self.artifacts.items()),
+                  'ARTIFACT_CHANGED')
+        derived = {} if check_derived else None
+        m.require(_core_stats(fd, lock, device, self.published.manifest, self.journal, self.plan,
+                              derived_signatures=derived) == self.signatures, 'ARTIFACT_CHANGED')
+        if check_derived:
+            m.require(derived == self.derived, 'ARTIFACT_CHANGED')
+        for name, raw in self.raw.items():
+            m.require(m._read(fd, name, device, MANIFEST_BYTES) == raw, 'ARTIFACT_CHANGED')
+        # The exact signatures cover the checkpoint seal digests from the
+        # actual replay, all indexed slots, frozen rules and stage identities.
+        check()
+
+
+def _read_bound(store, run_id, fd, lock, recheck, *, admission=None, marker_input=None):
+    """Actual verifier under caller's pinned shared V3 lease; no new Store.open."""
+    device = store._device
+    m.require(m._exists(fd, 'run_manifest.json'), 'INCOMPLETE_RUN')
+    try:
+        raw = {}; metadata = {}
+        for name in ('journal.json', 'run_manifest.json', 'prepared.json'):
+            sig = _signature(fd, name, device)
+            m.require(sig[5] > 0, 'ARTIFACT_SIZE')
+            _admit_limit(sig[5] <= MANIFEST_BYTES, admission, 'ARTIFACT_SIZE')
+            if name == 'run_manifest.json' and marker_input is not None:
+                m.require(marker_input[1] == sig and len(marker_input[0]) == sig[5], 'ARTIFACT_CHANGED')
+                raw[name] = marker_input[0]  # already read/charged under this lease
+            else:
+                if admission is not None: admission(sig[5])
+                raw[name] = m._read(fd, name, device, MANIFEST_BYTES, sig[5])
+            m.require(_signature(fd, name, device) == sig, 'ARTIFACT_CHANGED'); metadata[name] = sig
+        j = _journal(m._unseal(raw['journal.json'], MANIFEST_BYTES), run_id)
+        manifest = m._loads(raw['run_manifest.json'], MANIFEST_BYTES)
+        m.require(m._json_bytes(manifest, MANIFEST_BYTES) == raw['run_manifest.json'], 'NONCANONICAL_MANIFEST')
+        plan = _parse_plan(raw['prepared.json'], j, check_sizes=admission is None)
+        m.require(m._same(plan['manifest'], manifest), 'MANIFEST_MISMATCH')
+        derived = {}
+        signatures = _core_stats(fd, lock, device, manifest, j, plan, admission=admission,
+                                 derived_signatures=derived)
+        m.require(all(signatures[name] == sig for name, sig in metadata.items()), 'ARTIFACT_CHANGED')
+        seals = {}
+        with Writer(os.dup(fd), os.dup(lock), device, j) as reader:
+            result = reader._replay(manifest, None, published_read=True, checkpoint_seals=seals)
+        m.require(set(seals) == {name.split('/')[1][:-5] for name in signatures
+                                if name.startswith('checkpoints/')}, 'CHECKPOINT_MISMATCH')
+        binding = _CoreBinding(store, run_id, result, j, plan, raw, signatures, seals, derived)
+        binding.recheck(store, fd, lock, recheck, check_derived=True)
+        return result, binding
+    except evidence.V3CapacityError as exc:
+        raise CapacityError(exc.stage) from None
+    except FileNotFoundError:
+        raise m.StoreError('MISSING_ARTIFACT') from None
+    except (bridge.BridgeError, KeyError, TypeError, IndexError, OverflowError, RecursionError):
+        raise m.StoreError('INVALID_STORE_DATA') from None
+
+
 def open_run(store, run_id):
     with store._locked_v3_run(run_id, shared=True) as (fd, lock, recheck):
-        m.require(m._exists(fd, 'run_manifest.json'), 'INCOMPLETE_RUN')
-        try:
-            j = _read_journal(fd, store._device, run_id)
-            raw = m._read(fd, 'run_manifest.json', store._device, MANIFEST_BYTES); manifest = m._loads(raw, MANIFEST_BYTES)
-            m.require(m._json_bytes(manifest, MANIFEST_BYTES) == raw, 'NONCANONICAL_MANIFEST')
-            with Writer(os.dup(fd), os.dup(lock), store._device, j) as reader:
-                plan = reader._plan()
-                m.require(m._same(plan['manifest'], manifest), 'MANIFEST_MISMATCH')
-                with m._directory(fd, (plan['stage'],), store._device) as stage:
-                    _check_published_stage(fd, store._device, manifest, j, stage)
-                    result = reader._replay(manifest, None)
-                    _recheck_directory(fd, plan['stage'], stage, store._device)
-                    _check_published_stage(fd, store._device, manifest, j, stage)
-                    m.require(m._same(_read_journal(fd, store._device, run_id), j) and
-                              m._same(reader._plan(), plan) and
-                              m._read(fd, 'run_manifest.json', store._device, MANIFEST_BYTES) == raw,
-                              'MANIFEST_MISMATCH')
-                    recheck()
-                    return result
-        except evidence.V3CapacityError as exc:
-            raise CapacityError(exc.stage) from None
-        except FileNotFoundError:
-            raise m.StoreError('MISSING_ARTIFACT') from None
-        except (bridge.BridgeError, KeyError, TypeError, IndexError, OverflowError, RecursionError):
-            raise m.StoreError('INVALID_STORE_DATA') from None
+        return _read_bound(store, run_id, fd, lock, recheck)[0]
 
 
 def recover(store, run_id):

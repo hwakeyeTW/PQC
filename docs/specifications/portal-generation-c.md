@@ -385,3 +385,96 @@ mutation or network. V1--V6, original 3a and single-host CBOM behavior and
 public V3 rejection remain unchanged. C4b-4 must separately implement and
 validate publication, actual marker/receipt admission, catalog and public
 opt-in; browser/file-system and formal maximum-load QA remain #28.
+
+### C4b-4: explicit V3 coherent Portal V7 publication
+
+V7 is an offline derived publication of the existing synthetic V3 Store
+contract (manifest 1.1.0, B04_PRODUCER_V3, B04_V3_CAPACITY_R2). It neither
+introduces a producer nor authorizes native scanning. Explicit exact-boolean
+`render_run(..., with_portal_v7=True)` selects V7; older flags alone retain
+V3 rejection. V7 rejects other Store versions rather than falling back.
+`build_catalog(..., with_v3=True)` explicitly admits this V3 contract alongside
+existing 1.0.0 history. The default catalog must not downgrade an already
+admitted V3 row or V7 generation (`CATALOG_V3_OPT_IN_REQUIRED`).
+
+The actual published V3 verifier retains the sealed journal, prepared plan,
+canonical marker, frozen rules, original checkpoint seals, indexed artifact
+bytes and pinned stat identities under the same lease. The private binding
+is constructed only by that verifier. Catalog charges the fixed safe replay
+inputs and logical indexed slots before replay; a declared/actual size is
+charged once using its safe upper bound. No receipt-supplied paths or
+unreferenced stage traversal are admitted. The reader permits only the fixed
+V7 derived namespace after core publication. No stable index permits a safe
+nonempty bounded subset; a stable index requires the complete fixed generation
+and CSS. An unsafe shape is not a verified run. A safe shape does not prove
+publication: only the exact deterministic renderer output and receipt qualify.
+Unpublished writers and explicit Store recovery retain the original strict
+namespace. Core and derived bytes remain independent.
+
+The V7 assembler is invoked once per actual verification, retaining the
+original V3 projections and per-host validated CBOM/provenance pairs. The
+stable index is prefixed exactly once by the V7 marker. The fixed
+`portal-v7/` generation contains 14 + 3 per expected host payload files and
+one receipt; the entire run-derived publication has 17 + 3 per host slots.
+Receipt format 7 binds the original manifest, marked index, CSS and sorted
+nested file names, sizes and SHA-256 hashes. The existing class/aggregate
+caps include marker and receipt: HTML 16 MiB per page / 128 MiB total, JSON
+32 MiB, CSV 16 / 32 MiB, CBOM/provenance 32 MiB per pair / 256 MiB total,
+CSS 256 KiB, receipt 1 MiB and bundle 512 MiB. Original V3 core/replay limits
+and search/member limits are not enlarged.
+
+Fresh publication requires a coherent catalog and holds its shared lock
+before the run shared/exclusive leases. Recheck root/run/lock, core/private
+replay input identities and exact existing derived bytes at lease transfer
+and before the stable switch. Write only missing matching fixed files,
+receipt last, sync the complete generation, and publish the stable index
+last, no-replace. A verified exact V7 is a no-op independent of catalog
+availability. Safe exact partial output may resume on explicit retry; refuse
+foreign/mismatched/unsafe data. Do not repair or overwrite a stable index,
+modify core, auto-recover, or clean staging. Durability uncertainty is not
+success. The root and host text is neutral about separately verified
+publication. Catalog is read-only over runs, charges admitted private replay
+inputs plus active V7 bytes within its original 4 GiB/1000 row/16 MiB limits,
+and links only exact available V7. Ordinary corruption remains unlinked;
+proven capacity excess refuses the entire catalog build. Existing V1-V6 and
+legacy contracts remain unchanged. Browser and persistent filesystem/load
+qualification are separate release QA.
+
+### V7 historical admission: versionless snapshot protection (Option A)
+
+The catalog retains its existing version 1 / render format 1 wire format,
+row keys, receipts and public API. For an ordinary rebuild or catalog-pair
+recovery without `with_v3`, inspect only the verified immutable snapshots
+referenced by the current stable slots (both sides of a valid mixed pair).
+An admitted `portal-v7` row requires explicit V3 opt-in. For every prior
+PUBLISHED / SYNTHETIC row with no portal generation, preserve its exact
+run ID and manifest SHA-256 independently of all other rows and digests.
+
+A historical 1.0.0 manifest can discharge this protection only if its
+canonical bytes match the prior digest and its original typed manifest
+header and run identity validate. A safe canonical marker or original
+sealed prepared plan may provide this evidence. Prepared-plan validation
+uses the original sealed shape; V3 prepared evidence uses the existing
+sealed journal and plan validators. These checks classify historical type,
+not current publication. A proven V3 digest and an unresolved digest both
+require `CATALOG_V3_OPT_IN_REQUIRED`. Another run or a different digest
+(even a valid old manifest for the same run ID) cannot discharge the
+protection. Missing, unsafe, colliding or busy entries cannot bypass it.
+
+This is the approved narrow old-version compatibility exception: an
+ambiguous prior synthetic unlinked publication with insufficient historical
+version evidence requires explicit opt-in even if it originally was 1.0.0.
+Proven old generations, non-synthetic rows, previously unadmitted V3 runs
+and provable old historical types retain their previous semantics. The
+protection probe uses fixed safe private metadata, original metadata caps,
+logical-slot admission charged once, and pinned identity/signature checks;
+it does not replay core, read receipt-selected paths or repair a run.
+Refusal preserves the current stable slots and immutable generation set,
+including a missing stable slot during pair recovery.
+
+Explicit `with_v3=True` authorizes current actual mixed-run revalidation,
+not reuse of a historical proof as current evidence. Invalid, busy or
+incomplete runs remain unlinked, removed runs follow ordinary enumeration,
+and successful explicit rebuilding may retire obsolete rows without deleting
+immutable snapshots. `check_catalog` remains a snapshot-consistency check.
+No new durable admission metadata, schema, wire field or live scan is added.
