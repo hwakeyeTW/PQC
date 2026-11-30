@@ -6,6 +6,7 @@ private Ansible APIs below are version-gated; an unverified version is denied.
 import contextlib
 import contextvars
 import copy
+import errno
 import hashlib
 import importlib.util
 import ipaddress
@@ -300,7 +301,20 @@ _OPTION = frozenset(('port', 'user', 'identityfile', 'identitiesonly', 'strictho
                      'compression', 'loglevel', 'serveraliveinterval', 'serveralivecountmax', 'numberofpasswordprompts',
                      'ciphers', 'macs', 'kexalgorithms', 'hostkeyalgorithms', 'pubkeyacceptedalgorithms',
                      'casignaturealgorithms', 'hostbasedacceptedalgorithms',
-                     'sendenv', 'hashknownhosts'))
+                     'sendenv', 'hashknownhosts', 'gssapiauthentication',
+                     'gssapidelegatecredentials', 'forwardagent', 'updatehostkeys', 'proxycommand'))
+_SSSD_PROXY_PATH = '/usr/bin/sss_ssh_knownhostsproxy'
+_SSSD_PROXY_SHAPE = _SSSD_PROXY_PATH + ' -p %p %h'
+_SSSD_PROXY = Path(_SSSD_PROXY_PATH)
+
+
+def _proxy_command(value):
+    # Closed token grammar, not a shell or a token expansion.
+    value = _literal(value)
+    require(value.isascii(), 4, 'UNSUPPORTED_SSH_OPTION')
+    value = re.sub(r' +', ' ', value).strip(' ')
+    require(value in ('none', _SSSD_PROXY_SHAPE), 4, 'UNSUPPORTED_SSH_OPTION')
+    return value
 
 
 def _mux_path(value, ansible=False):
@@ -315,14 +329,19 @@ def _mux_path(value, ansible=False):
 
 def _option(key, value):
     key, value = key.lower(), _literal(value)
+    if key == 'proxycommand':
+        return key, _proxy_command(value)
     if key == 'sendenv':
         _sendenv(value)
         return key, value
     if value.startswith('"') and value.endswith('"'):
         value = value[1:-1]
     require(key in _OPTION and value, 4, 'UNSUPPORTED_SSH_OPTION')
-    if key == 'hashknownhosts':
+    if key in ('hashknownhosts', 'gssapiauthentication'):
         require(value.lower() in ('yes', 'no'), 4, 'UNSUPPORTED_SSH_OPTION')
+        return key, value
+    if key in ('gssapidelegatecredentials', 'forwardagent', 'updatehostkeys'):
+        require(value.lower() == 'no', 4, 'UNSUPPORTED_SSH_OPTION')
         return key, value
     if key == 'controlpath':
         _mux_path(value)
@@ -475,7 +494,7 @@ _OL9_QF = ('PQC_PACKAGE\t%{NAME}\t%{EPOCH}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t'
 _RPM_PROOF = contextvars.ContextVar('_pqc_rpm_proof', default=None)
 
 
-def _ol9_file(path, cap, executable=False):
+def _ol9_file(path, cap, executable=False, sssd_proxy=False):
     events = []
     with _directory(path.parent, events, owner=_OL9_OWNER, managed_root=path.parent) as fd:
         st = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
@@ -487,6 +506,14 @@ def _ol9_file(path, cap, executable=False):
                               dir_fd=fd), 'rb') as stream:
             require(_node_id(os.fstat(stream.fileno()), True) == identity,
                     4, 'SSH_IMPLICIT_ROOT_UNQUALIFIED')
+            if sssd_proxy:
+                require(stat.S_IMODE(st.st_mode) == 0o755, 4, 'SSSD_PROXY_UNVERIFIED')
+                try:
+                    os.getxattr(stream.fileno(), 'security.capability')
+                except OSError as exc:
+                    require(exc.errno == errno.ENODATA, 4, 'SSSD_PROXY_UNVERIFIED')
+                else:
+                    raise Denied(4, 'SSSD_PROXY_UNVERIFIED')
             raw = stream.read(st.st_size + 1)
             require(len(raw) == st.st_size and _node_id(os.fstat(stream.fileno()), True) == identity
                     and _node_id(os.stat(path.name, dir_fd=fd, follow_symlinks=False), True) == identity,
@@ -547,21 +574,25 @@ def _ol9_db_identity():
     return tuple(events), ds, tuple(entries)
 
 
-def _ol9_metadata(out, raw, arch):
+def _ol9_metadata(out, raw, arch, *, sssd_proxy=False):
     # Exactly one owner package and one record for the fixed binary. The
     # array is from that one package only; other files are never opened.
-    require(len(out) <= 65536 and not re.search(rb'[\x00-\x08\x0b-\x1f\x7f]', out),
+    require(len(out) <= (131072 if sssd_proxy else 65536) and not re.search(rb'[\x00-\x08\x0b-\x1f\x7f]', out),
             4, 'SSH_IMPLICIT_ROOT_UNQUALIFIED')
     rows = out.decode('ascii').splitlines()
-    require(2 <= len(rows) <= 257, 4, 'SSH_IMPLICIT_ROOT_UNQUALIFIED')
+    require(2 <= len(rows) <= (1025 if sssd_proxy else 257), 4, 'SSH_IMPLICIT_ROOT_UNQUALIFIED')
     header = rows[0].split('\t')
     require(len(header) == 9 and header[0] == 'PQC_PACKAGE', 4, 'SSH_IMPLICIT_ROOT_UNQUALIFIED')
     name, epoch, version, release, package_arch, vendor, source, algo = header[1:]
-    require(name == 'openssh-clients' and (epoch == '(none)' or re.fullmatch(r'[0-9]{1,4}', epoch))
-            and version in ('8.7p1', '9.9p1')
+    package = 'sssd-common' if sssd_proxy else 'openssh-clients'
+    source_name = 'sssd' if sssd_proxy else 'openssh'
+    version_ok = (re.fullmatch(r'[0-9]{1,3}(?:\.[0-9]{1,3}){2}', version) if sssd_proxy
+                  else version in ('8.7p1', '9.9p1'))
+    require(name == package and (epoch == '(none)' or re.fullmatch(r'[0-9]{1,4}', epoch))
+            and version_ok
             and re.fullmatch(r'[0-9][A-Za-z0-9.]*\.el9(?:_[0-9]+)?(?:\.[0-9]+)*', release)
             and package_arch == arch and vendor == 'Oracle America'
-            and source == 'openssh-' + version + '-' + release + '.src.rpm'
+            and source == source_name + '-' + version + '-' + release + '.src.rpm'
             and algo in _OL9_DIGESTS, 4, 'SSH_IMPLICIT_ROOT_UNQUALIFIED')
     files = {}
     for line in rows[1:]:
@@ -569,45 +600,64 @@ def _ol9_metadata(out, raw, arch):
         require(len(fields) == 4 and fields[0] == 'PQC_FILE' and fields[1].startswith('/')
                 and fields[1] not in files, 4, 'SSH_IMPLICIT_ROOT_UNQUALIFIED')
         files[fields[1]] = tuple(fields[2:])
-    require('/usr/bin/ssh' in files and '/etc/ssh/ssh_config' in files,
+    binary_path = _SSSD_PROXY_PATH if sssd_proxy else '/usr/bin/ssh'
+    require(binary_path in files and (sssd_proxy or '/etc/ssh/ssh_config' in files),
             4, 'SSH_IMPLICIT_ROOT_UNQUALIFIED')
-    size, digest = files['/usr/bin/ssh']
+    size, digest = files[binary_path]
     actual = hashlib.new(_OL9_DIGESTS[algo], raw).hexdigest()
     require(size.isascii() and size.isdecimal() and len(size) <= 9 and int(size) == len(raw)
             and digest == actual, 4, 'SSH_IMPLICIT_ROOT_UNQUALIFIED')
     return tuple(header[1:]), (size, digest)
 
 
+def _ol9_local_state():
+    arch, os_proof = _ol9_identity()
+    _, rpm_proof = _ol9_file(_OL9_RPM, 16 * 1024**2, executable=True)
+    _, rc_proof = _ol9_file(_OL9_RPM_RC, 256 * 1024)
+    _, macros_proof = _ol9_file(_OL9_RPM_MACROS, 256 * 1024)
+    return arch, os_proof, rpm_proof, rc_proof, macros_proof, _ol9_db_identity()
+
+
+def _ol9_rpm_query(local, *, sssd_proxy=False):
+    # Fixed read-only owner query; no plugins, user macros or caller path.
+    left = signal.getitimer(signal.ITIMER_REAL)[0]
+    budget = min(5, left - 0.05) if left > 0 else 5
+    require(budget > 0, 4, 'SSH_IMPLICIT_ROOT_UNQUALIFIED')
+    argv = [str(_OL9_RPM), '--noplugins', '--rcfile', str(_OL9_RPM_RC),
+            '--macros', str(_OL9_RPM_MACROS), '--dbpath', str(_OL9_RPM_DB),
+            '--define', '_db_backend sqlite', '-qf', '--queryformat', _OL9_QF,
+            _SSSD_PROXY_PATH if sssd_proxy else '/usr/bin/ssh']
+    rc, out, err = _scope.bounded_command(argv, {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'HOME': '/'},
+                                           timeout=budget, out_cap=131072 if sssd_proxy else 65536, err_cap=65536)
+    require(rc == 0 and not err and _ol9_local_state() == local, 4, 'SSH_IMPLICIT_ROOT_UNQUALIFIED')
+    return out
+
+
+def _sssd_proxy_identity():
+    # Recognition only; no proof/transport child, helper invocation or
+    # SSSD cache, known_hosts, ticket or credential acquisition.
+    try:
+        raw, identity = _ol9_file(_SSSD_PROXY, 16 * 1024**2, executable=True, sssd_proxy=True)
+        local = _ol9_local_state()
+        out = _ol9_rpm_query(local, sssd_proxy=True)
+        require(_ol9_file(_SSSD_PROXY, 16 * 1024**2, executable=True, sssd_proxy=True) == (raw, identity),
+                4, 'SSSD_PROXY_UNVERIFIED')
+        _ol9_metadata(out, raw, local[0], sssd_proxy=True)
+    except (OSError, ValueError, Denied):
+        raise Denied(4, 'SSSD_PROXY_UNVERIFIED') from None
+
+
 def _ol9_qualified_client(binary, raw, before, events):
     require(binary == _OL9_SSH, 4, 'SSH_IMPLICIT_ROOT_UNQUALIFIED')
-    # Same fixed paths and actual file identities at every recheck. During
-    # one destination/jump proof reuse only a result for the exact same
-    # state; a new proof or dispatch obtains fresh RPM metadata. No TTL.
-    def local_state():
-        arch, os_proof = _ol9_identity()
-        _, rpm_proof = _ol9_file(_OL9_RPM, 16 * 1024**2, executable=True)
-        _, rc_proof = _ol9_file(_OL9_RPM_RC, 256 * 1024)
-        _, macros_proof = _ol9_file(_OL9_RPM_MACROS, 256 * 1024)
-        return arch, os_proof, rpm_proof, rc_proof, macros_proof, _ol9_db_identity()
-    local = local_state()
+    # Reuse only an exact state during one destination/jump proof. No TTL.
+    local = _ol9_local_state()
     state = (before, events, hashlib.sha256(raw).hexdigest(), local)
     cache = _RPM_PROOF.get()
     if cache is not None and cache:
         require(cache[0] == state, 4, 'CONNECTION_CONTEXT_DRIFT')
         metadata = cache[1]
     else:
-        # The stock rpm query is read-only, no verify scripts, plugins,
-        # user macros or arbitrary caller-selected query/path. Fixed macro
-        # inputs are trusted files, with an explicit SQLite DB location.
-        left = signal.getitimer(signal.ITIMER_REAL)[0]
-        budget = min(5, left - 0.05) if left > 0 else 5
-        require(budget > 0, 4, 'SSH_IMPLICIT_ROOT_UNQUALIFIED')
-        argv = [str(_OL9_RPM), '--noplugins', '--rcfile', str(_OL9_RPM_RC),
-                '--macros', str(_OL9_RPM_MACROS), '--dbpath', str(_OL9_RPM_DB),
-                '--define', '_db_backend sqlite', '-qf', '--queryformat', _OL9_QF, '/usr/bin/ssh']
-        rc, out, err = _scope.bounded_command(argv, {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'HOME': '/'},
-                                               timeout=budget, out_cap=65536, err_cap=65536)
-        require(rc == 0 and not err and local_state() == local, 4, 'SSH_IMPLICIT_ROOT_UNQUALIFIED')
+        out = _ol9_rpm_query(local)
         # Recheck the selected executable after metadata acquisition as well.
         current, identity = _ol9_file(binary, 16 * 1024**2, executable=True)
         require(current == raw and identity[1] == before and identity[2] == events,
@@ -688,6 +738,7 @@ class _ConfigClosure:
     def __init__(self, path):
         self.path = path
         self.events, self.files, self.roots = [], {}, []
+        self.proxy_options = []
         self.total = self.expansions = self.enumerated = self.links = self.sendenv = 0
         self.overlay = path is None
         self.managed, self.managed_owner = _managed_config_roots()
@@ -880,6 +931,8 @@ class _ConfigClosure:
                     matches, wildcard = self.matches(value, relative)
                     children.extend(self.visit(p, relative, (*chain, path), depth + 1, wildcard) for p in matches)
                 parts.append(('include', tuple(children))); continue
+            elif key == 'proxycommand':
+                self.proxy_options.append(_option(key, ' '.join(values)))
             elif key == 'sendenv':
                 _, value = _option(key, ' '.join(values))
                 self.sendenv += len(_sendenv(value))
@@ -887,6 +940,8 @@ class _ConfigClosure:
             else:
                 require(len(values) == 1, 4, 'SSH_CONFIG_UNVERIFIED')
                 k,v = _option(key, values[0])
+                if k == 'proxyjump':
+                    self.proxy_options.append((k, v))
                 if k in _MUX and v.lower() not in {'controlmaster': ('no',), 'controlpersist': ('no','0'), 'controlpath': ('none',)}[k]:
                     self.overlay = True
             parts.append(line.encode('ascii'))
@@ -897,11 +952,31 @@ class _ConfigClosure:
         return node
 
 
-def _config(path):
+def _config_closure(path):
     try:
-        return _ConfigClosure(path).fingerprint
+        return _ConfigClosure(path)
     except (OSError, UnicodeError, ValueError):
         raise Denied(4, 'SSH_CONFIG_UNVERIFIED') from None
+
+
+def _config(path):
+    return _config_closure(path).fingerprint
+
+
+def _transport_proxy_gate(closure, options):
+    # All admitted sources, including unselected blocks, are checked. Do not
+    # try to emulate native first-set or infer hop semantics for SSSD.
+    declared = (*closure.proxy_options, *options)
+    commands = {v for k, v in declared if k == 'proxycommand'}
+    jumps = [v for k, v in declared if k == 'proxyjump']
+    require(len(commands) <= 1 and not (commands and jumps and
+            (commands != {'none'} or any(v.lower() != 'none' for v in jumps))),
+            4, 'SSH_PROXY_CONFLICT')
+    if _SSSD_PROXY_SHAPE in commands:
+        _sssd_proxy_identity()
+        require(_config(closure.path) == closure.fingerprint, 4, 'CONNECTION_CONTEXT_DRIFT')
+        # Metadata-qualified shape is recognized, NOT transport-qualified.
+        raise Denied(4, 'SSSD_PROXY_UNQUALIFIED')
 
 
 @contextlib.contextmanager
@@ -965,8 +1040,10 @@ def _native_raw(conn):
         tokens = [shlex.split(_literal(v or '')) for v in raw[:3]]
     except ValueError:
         raise Denied(4, 'UNSUPPORTED_SSH_OPTION') from None
-    for group in tokens:
-        _args(group)
+    for raw_group, group in zip(raw[:3], tokens):
+        _, options = _args(group)
+        if any(k == 'proxycommand' for k, _ in options):
+            require('\\' not in raw_group, 4, 'UNSUPPORTED_SSH_OPTION')
     path, _ = _args([x for group in tokens for x in group])
     for v in raw[3:]:
         if v:
@@ -1024,14 +1101,23 @@ def _native_argv(conn):
             4, 'CONNECTION_POLICY_DENIED')
     binary = conn.get_option('ssh_executable')
     require(binary in ('ssh', '/usr/bin/ssh'), 4, 'UNSUPPORTED_SSH_EXECUTABLE')
-    _, _, path = _native_raw(conn)  # reject before builder side effects
-    fingerprint = _config(path)
+    _, groups, path = _native_raw(conn)  # reject before builder side effects
     host = _address(conn.get_option('host') or conn._play_context.remote_addr)
+    port = conn.get_option('port')
+    if port is not None:
+        _option('port', str(port))
+    closure = _config_closure(path)
+    _, options = _args([x for group in groups for x in group])
+    _transport_proxy_gate(closure, options)
+    fingerprint = closure.fingerprint
     conn.host = host
     with _no_mux(conn):
         argv = tuple(conn._build_command(binary, 'ssh', host, COMMAND))
-    actual_path, _ = _args([x.decode('utf-8') for x in argv[1:-2]])
+    actual_path, actual_options = _args([x.decode('utf-8') for x in argv[1:-2]])
     require(actual_path == path and argv[-2:] == (host.encode(), COMMAND.encode()), 4, 'CONNECTION_POLICY_DENIED')
+    _transport_proxy_gate(closure, actual_options)
+    require([v for k, v in options if k == 'proxycommand'] ==
+            [v for k, v in actual_options if k == 'proxycommand'], 4, 'CONNECTION_CONTEXT_DRIFT')
     return argv, fingerprint
 
 
@@ -1053,8 +1139,12 @@ def _effective_ssh(argv, fingerprint):
 
 
 def _effective_ssh_proof(argv, fingerprint):
-    path, _ = _args([x.decode('utf-8') for x in argv[1:-2]])
-    require(_config(path) == fingerprint, 4, 'CONNECTION_CONTEXT_DRIFT')
+    require(len(argv) >= 3 and argv[-1] == COMMAND.encode(), 4, 'CONNECTION_POLICY_DENIED')
+    _address(argv[-2].decode('utf-8'))
+    path, options = _args([x.decode('utf-8') for x in argv[1:-2]])
+    closure = _config_closure(path)
+    require(closure.fingerprint == fingerprint, 4, 'CONNECTION_CONTEXT_DRIFT')
+    _transport_proxy_gate(closure, options)
     binary = _fixed_ssh(argv)
     # -G evaluates only the validated private closure, never a live transport.
     def dump(args):
@@ -1087,7 +1177,9 @@ def _effective_ssh_proof(argv, fingerprint):
         one('hashknownhosts', ('yes', 'no'))
         for pattern in entries.get('sendenv', []):
             require(pattern in _SENDENV_NAMES, 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
-        for key in ('forwardagent', 'forwardx11', 'permitlocalcommand'):
+        one('gssapiauthentication', ('yes', 'no', 'true', 'false'))
+        for key in ('forwardagent', 'forwardx11', 'permitlocalcommand',
+                    'gssapidelegatecredentials', 'updatehostkeys'):
             one(key, ('no', 'false'))
         for key in ('identityfile', 'userknownhostsfile', 'globalknownhostsfile'):
             require(entries.get(key), 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
@@ -1096,8 +1188,11 @@ def _effective_ssh_proof(argv, fingerprint):
                     p = (_passwd_ssh_dir().parent / value[2:] if value.startswith('~/') else Path(value))
                     require(p.is_absolute() and p.resolve() != Path('/dev/null')
                             and value.lower() != 'none', 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
-        require(not entries.get('proxycommand') or entries['proxycommand'] == ['none'],
+        require(entries.get('proxycommand', ['none']) == ['none'],
                 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
+        if any(k == 'proxycommand' for k, _ in (*closure.proxy_options, *options)):
+            require(entries.get('proxyjump', ['none']) == ['none'],
+                    4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
         require(not entries.get('localcommand') and not entries.get('remoteforward')
                 and not entries.get('localforward') and not entries.get('dynamicforward'),
                 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
@@ -1155,12 +1250,15 @@ class _Context:
         self._bound, self._proofs = {}, {}
         with _quiet():
             require(_source_identity(self._source) == self._source_id, 4, 'CONNECTION_CONTEXT_DRIFT')
-            bindings, proofs = {}, {}
+            bindings, proofs, candidates = {}, {}, {}
+            # Validate the complete batch before starting any native proof.
             for name in self._targets:
                 conn = _native_binding(self, name)
                 argv, fingerprint = _native_argv(conn)
-                proofs[name] = (argv, fingerprint, _effective_ssh(argv, fingerprint), _native_raw(conn)[0])
+                candidates[name] = (argv, fingerprint, _native_raw(conn)[0])
                 bindings[name] = conn
+            for name, (argv, fingerprint, raw) in candidates.items():
+                proofs[name] = (argv, fingerprint, _effective_ssh(argv, fingerprint), raw)
             self._bound, self._proofs = bindings, proofs
 
     def _boundary(self, name):
@@ -1179,9 +1277,13 @@ class _Context:
                 expected = self._proofs[target]
                 require((argv, fingerprint) == expected[:2] and _native_raw(current)[0] == expected[3],
                         4, 'CONNECTION_CONTEXT_DRIFT')
-                require(_effective_ssh(argv, fingerprint) == expected[2], 4, 'CONNECTION_CONTEXT_DRIFT')
             conn = self._bound[name]
             expected = self._proofs[name]
+            require(_native_raw(conn)[0] == expected[3] and _native_argv(conn) == expected[:2],
+                    4, 'CONNECTION_CONTEXT_DRIFT')
+            for target in self._targets:
+                av, fp, proof, _ = self._proofs[target]
+                require(_effective_ssh(av, fp) == proof, 4, 'CONNECTION_CONTEXT_DRIFT')
             original = conn._run
 
             def guarded(argv, in_data, sudoable=True, checkrc=True):
@@ -1192,8 +1294,6 @@ class _Context:
                 return _stop_s1()
 
             try:
-                require(_native_raw(conn)[0] == expected[3] and _native_argv(conn) == expected[:2],
-                        4, 'CONNECTION_CONTEXT_DRIFT')
                 conn._run = guarded
                 with _consume_builder(conn, expected[3]):
                     return conn.exec_command(COMMAND, sudoable=False)
@@ -2094,19 +2194,23 @@ def _worker_boundary(ctx, name, registry, collect=None, staged=None):
                     current = _native_binding(ctx, target)
                     proof = ctx._proofs[target]
                     av, fingerprint = _native_argv(current)
-                    require((av, fingerprint) == proof[:2] and _native_raw(current)[0] == proof[3]
-                            and _effective_ssh(av, fingerprint) == proof[2], 4, 'CONNECTION_CONTEXT_DRIFT')
+                    require((av, fingerprint) == proof[:2] and _native_raw(current)[0] == proof[3],
+                            4, 'CONNECTION_CONTEXT_DRIFT')
                 # _consume_builder is still on the original witness stack;
                 # use its original native builder for this guarded rebuild,
                 # not the expired initial guard timer. Never call _run.
                 builder = conn._build_command
                 try:
                     conn._build_command = native_builder
-                    require(_native_raw(conn)[0] == expected[3] and _native_argv(conn) == expected[:2]
-                            and _effective_ssh(tuple(argv), expected[1]) == expected[2],
+                    require(_native_raw(conn)[0] == expected[3] and _native_argv(conn) == expected[:2],
                             4, 'CONNECTION_CONTEXT_DRIFT')
                 finally:
                     conn._build_command = builder
+                for target in ctx._targets:
+                    av, fp, proof, _ = ctx._proofs[target]
+                    require(_effective_ssh(av, fp) == proof, 4, 'CONNECTION_CONTEXT_DRIFT')
+                require(_effective_ssh(tuple(argv), expected[1]) == expected[2],
+                        4, 'CONNECTION_CONTEXT_DRIFT')
 
             token = _PLATFORM_WORKER.set(_PlatformWorker(name, task_uuid, host_end, lease, verify, flags))
             try:

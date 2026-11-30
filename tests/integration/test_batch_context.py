@@ -21,7 +21,7 @@ TLS = 'pqc_collect_tls_services'
 @pytest.fixture
 def native(tmp_path):
     cfg = tmp_path / 'ssh_config'
-    cfg.write_text('Host *\n StrictHostKeyChecking yes\n ControlMaster no\n ConnectTimeout 10\n BatchMode yes\n')
+    cfg.write_text('Host *\n StrictHostKeyChecking yes\n ControlMaster no\n ConnectTimeout 10\n BatchMode yes\n UpdateHostKeys no\n')
     path = tmp_path / 'provider'
     trace = tmp_path / 'trace'
     marker = tmp_path / 'dispatch'
@@ -324,7 +324,7 @@ def snapshot_source(tmp_path):
                        b'Host jump-one.example.invalid\n User dummy-jump\n'
                        b' IdentityFile /dummy/jump-one-id\nHost *\n'
                        b' StrictHostKeyChecking yes\n ControlMaster no\n'
-                       b' ConnectTimeout 10\n BatchMode yes\n')
+                       b' ConnectTimeout 10\n BatchMode yes\n UpdateHostKeys no\n')
     argv = (b'ssh', b'-C', b'-o', b'User="dummy-cli"', b'-F', os.fsencode(source),
             b'-o', b'Port=2222', b'-o',
             b'ProxyJump=jumpuser@jump-one.example.invalid:2201,jump-two.example.invalid:2202',
@@ -377,6 +377,7 @@ def snapshot_consumer(monkeypatch):
                       'stricthostkeychecking': 'yes', 'controlmaster': 'no',
                       'controlpersist': 'no', 'canonicalizehostname': 'no',
                       'batchmode': 'yes', 'hashknownhosts': 'no', 'forwardagent': 'no', 'forwardx11': 'no',
+                      'gssapiauthentication': 'no', 'gssapidelegatecredentials': 'no', 'updatehostkeys': 'no',
                       'permitlocalcommand': 'no', 'identityfile': '/dummy/identity',
                       'userknownhostsfile': '/dummy/known_hosts',
                       'globalknownhostsfile': '/dummy/system_known_hosts',
@@ -664,7 +665,7 @@ def test_b_native_explicit_closure_and_no_mux(native, native_client, tmp_path, m
     (parts / '10.conf').write_text(f'Include {inner}/*.conf\nHost *\nPort 2233\n')
     (parts / '20.conf').write_text('Host *\nPort 2244\n')
     cfg.write_text(f'Include {parts}/*.conf {parts}/empty-*.conf\n'
-                   'Host *\nBatchMode yes\nStrictHostKeyChecking yes\nConnectTimeout 10\n'
+                   'Host *\nBatchMode yes\nUpdateHostKeys no\nStrictHostKeyChecking yes\nConnectTimeout 10\n'
                    'ControlMaster auto\nControlPersist 60s\n'
                    f'ControlPath {mux}/%C\nMatch final all\nIdentityFile /dummy/identity\n')
     raw = f'-C -o ControlMaster=auto -o ControlPersist=60s -F {cfg}'
@@ -717,7 +718,7 @@ def test_b_native_synthetic_implicit_source_selection(native, native_client, tmp
     user.mkdir(mode=0o700); system.mkdir(mode=0o700)
     monkeypatch.setattr(batch, '_implicit_roots', lambda: (user, system, ('synthetic-selection-only',)))
     (user/'10.conf').write_text('Host *\n Port 2233\n Ciphers aes256-ctr\n')
-    (system/'10.conf').write_text('Host *\n Port 2244\n BatchMode yes\n StrictHostKeyChecking yes\n')
+    (system/'10.conf').write_text('Host *\n Port 2244\n BatchMode yes\n UpdateHostKeys no\n StrictHostKeyChecking yes\n')
     (user/'config').write_text('Include 10.conf empty-*.conf\nHost *\n ControlMaster auto\n ControlPersist 60s\n')
     (system/'ssh_config').write_text('Include 10.conf\nHost *\nConnectTimeout 10\n')
     raw = '-C -o ControlMaster=auto -o ControlPersist=60s'
@@ -744,7 +745,7 @@ def test_b_native_synthetic_implicit_source_selection(native, native_client, tmp
 @pytest.mark.parametrize('case', ['cycle','depth','files','bytes','aggregate','enumeration','symlink','secret','exec','foreign'])
 def test_b_closure_rejects_unsafe_or_unbounded(tmp_path, case):
     root = tmp_path/'config'
-    root.write_text('Host *\nBatchMode yes\n')
+    root.write_text('Host *\nBatchMode yes\nUpdateHostKeys no\n')
     if case == 'cycle':
         root.write_text(f'Include {root}\n')
     elif case == 'depth':
@@ -914,7 +915,7 @@ def test_b_native_qualified_implicit_absence_and_binary_drift(native, qualified_
     monkeypatch.setattr(batch, '_fixed_ssh', lambda argv: client)
     _qualified_test_roots(monkeypatch, user, system)
     baseline = batch._config(None)
-    (system/'ssh_config').write_text('Host *\nBatchMode yes\nStrictHostKeyChecking yes\nConnectTimeout 10\n')
+    (system/'ssh_config').write_text('Host *\nBatchMode yes\nUpdateHostKeys no\nStrictHostKeyChecking yes\nConnectTimeout 10\n')
     assert batch._config(None) != baseline
     root_state = batch._config(None)
     # The fixture's observation follows the exact copied binary as well.
@@ -963,7 +964,7 @@ def test_b_native_qualified_implicit_os_link_worker(native, qualified_native_cli
     target.write_text('Host *\nCiphers aes256-ctr\nMatch final all\nMACs hmac-sha2-256\n')
     bridge.symlink_to(target)
     link.symlink_to('../bridge/openssh.config')
-    (system/'10.conf').write_text(f'Include {link}\nHost *\nPort 2244\nBatchMode yes\nStrictHostKeyChecking yes\n')
+    (system/'10.conf').write_text(f'Include {link}\nHost *\nPort 2244\nBatchMode yes\nUpdateHostKeys no\nStrictHostKeyChecking yes\n')
     (system/'ssh_config').write_text('Include 10.conf\nHost *\nConnectTimeout 10\n')
     graph = batch._ConfigClosure(None)
     assert len([e for e in graph.events if e[0]=='os-link']) == 2
@@ -1139,7 +1140,7 @@ def test_b_native_stock_config_and_consumed_argv(native, native_client, tmp_path
     kh_before = (kh.read_bytes(), kh.stat().st_mtime_ns, kh.stat().st_ctime_ns)
     part.write_text('Host *\nSendEnv LANG LC_* COLORTERM NO_COLOR\nHashKnownHosts YES\n'
                     'SendEnv -LC_*\nSendEnv LC_TIME\n')
-    cfg.write_text(f'Include {part}\nHost *\nBatchMode yes\nStrictHostKeyChecking yes\n'
+    cfg.write_text(f'Include {part}\nHost *\nBatchMode yes\nUpdateHostKeys no\nStrictHostKeyChecking yes\n'
                    f'ConnectTimeout 10\nUserKnownHostsFile {kh}\nControlMaster auto\n'
                    'ControlPersist 60s\nMatch final all\nSendEnv XMODIFIERS\n')
     # Explicit synthetic value must never be inherited by the proof child.
@@ -1198,9 +1199,9 @@ def test_b_stock_syntax_rejects_both_sources(tmp_path,key,value):
 @pytest.mark.parametrize('key', ['GSSAPIAuthentication', 'gssapiauthentication', 'gSsApIaUtHeNtIcAtIoN'])
 @pytest.mark.parametrize('value', ['yes', 'no', 'nonsense'])
 @pytest.mark.parametrize('entry', ['config', 'argv', 'include-inactive-host'])
-def test_b_gssapi_authentication_denied(tmp_path, key, value, entry):
-    # Reject every value before native parsing, even in an inactive Host
-    # block of an included source. Do not ignore or normalize to "no".
+def test_transport_t1_gssapi_authentication_syntax(tmp_path, key, value, entry):
+    # T1 supersedes the former B-only blanket rejection. Keep the same
+    # inputs and inactive-Host negative; legal yes/no must retain intent.
     cfg = tmp_path / 'config'
     if entry == 'config':
         cfg.write_text(f'Host *\n{key} {value}\n')
@@ -1208,13 +1209,22 @@ def test_b_gssapi_authentication_denied(tmp_path, key, value, entry):
         part = tmp_path / 'included.conf'
         part.write_text(f'Host unselected.example.invalid\n{key} {value}\n')
         cfg.write_text(f'Host *\nInclude {part}\n')
-    with pytest.raises(batch.Denied) as exc:
+    def parse():
         if entry == 'argv':
-            batch._args(['-o', key + '=' + value])
+            return batch._args(['-o', key + '=' + value])
+        return batch._config(str(cfg))
+    if value in ('yes', 'no'):
+        result = parse()
+        if entry == 'argv':
+            assert result == (None, (('gssapiauthentication', value),))
         else:
-            batch._config(str(cfg))
+            assert len(result) == 64
+        return
+    with pytest.raises(batch.Denied) as exc:
+        parse()
     assert exc.value.code == 4
     assert exc.value.reason == 'UNSUPPORTED_SSH_OPTION'
+
 
 def test_b_stock_sendenv_aggregate_limit(tmp_path):
     cfg=tmp_path/'config'; part=tmp_path/'part.conf'
@@ -1378,7 +1388,7 @@ def test_b_native_ol9_stock_worker_and_late_drift(native,native_client,ol9_local
     _qualified_test_roots(monkeypatch,user,system)
     (user/'config').write_text('Host *\nSendEnv LANG LC_*\nControlMaster auto\nControlPersist 60s\n')
     kh=tmp_path/'known-hosts-test';kh.write_text('SYNTHETIC_ONLY\n');kh_before=(kh.read_bytes(),kh.stat().st_mtime_ns,kh.stat().st_ctime_ns)
-    (system/'ssh_config').write_text(f'Host *\nBatchMode yes\nStrictHostKeyChecking yes\nConnectTimeout 10\n'
+    (system/'ssh_config').write_text(f'Host *\nBatchMode yes\nUpdateHostKeys no\nStrictHostKeyChecking yes\nConnectTimeout 10\n'
                                      f'UserKnownHostsFile {kh}\nHashKnownHosts yes\nSendEnv -LC_* LC_TIME\n')
     raw='-C -o ControlMaster=auto -o ControlPersist=60s -o "SendEnv=LANGUAGE LC_ALL"'
     mux=tmp_path/'must-not-exist'
@@ -1446,7 +1456,7 @@ def test_b_native_ol9_stock_in_proof_db_drift(native,native_client,ol9_local_pac
     f['emit']('8.7p1','46.0.2.el9');client=f['client']
     user=tmp_path/'user';system=tmp_path/'system';user.mkdir(mode=0o700);system.mkdir(mode=0o700)
     _qualified_test_roots(monkeypatch,user,system)
-    (system/'ssh_config').write_text('Host *\nBatchMode yes\nStrictHostKeyChecking yes\nConnectTimeout 10\n'
+    (system/'ssh_config').write_text('Host *\nBatchMode yes\nUpdateHostKeys no\nStrictHostKeyChecking yes\nConnectTimeout 10\n'
                                     'SendEnv LANG LC_*\nHashKnownHosts yes\n')
     raw='-C -o ControlMaster=auto -o ControlPersist=60s'
     ctx=batch._Context(source(overrides={h:{'ansible_ssh_args':raw} for h in (A,B)}),request())
@@ -1468,3 +1478,269 @@ def test_b_native_ol9_stock_in_proof_db_drift(native,native_client,ol9_local_pac
     assert len(consumed)==1 and not consumed[0].parent.exists() and f['dbfile'].read_bytes()==original
     assert len(f['calls'].read_text().splitlines())==2 and provider_calls()==[['--list']]
     assert not marker.exists() and batch._RPM_PROOF.get() is None
+
+
+@pytest.mark.parametrize('key,value,accepted', [
+    ('GSSAPIDelegateCredentials', 'no', True), ('GSSAPIDelegateCredentials', 'yes', False),
+    ('ForwardAgent', 'NO', True), ('ForwardAgent', 'yes', False), ('ForwardAgent', '/dummy/socket', False),
+    ('UpdateHostKeys', 'no', True), ('UpdateHostKeys', 'yes', False), ('UpdateHostKeys', 'ask', False),
+    ('GSSAPIAuthentication', 'true', False), ('UpdateHostKeys', 'false', False),
+])
+def test_transport_t1_flags_all_sources(tmp_path, key, value, accepted):
+    cfg = tmp_path / 'config'; included = tmp_path / 'included.conf'
+    included.write_text(f'Host *\n{key} {value}\n')
+    cfg.write_text(f'Include {included}\n')
+    for parse in (lambda: batch._args(['-o', key + '=' + value]), lambda: batch._config(str(cfg))):
+        if accepted:
+            assert parse()
+        else:
+            with pytest.raises(batch.Denied) as exc:
+                parse()
+            assert exc.value.code == 4 and exc.value.reason == 'UNSUPPORTED_SSH_OPTION'
+
+
+@pytest.mark.parametrize('key', ['gssapiauthentication', 'gssapidelegatecredentials', 'forwardagent', 'updatehostkeys'])
+@pytest.mark.parametrize('case', ['missing', 'duplicate', 'conflict', 'unknown', 'unsafe', 'safe-equivalent'])
+def test_transport_t1_effective_flags(snapshot_source, snapshot_consumer, monkeypatch, key, case):
+    source, argv = snapshot_source; calls, _ = snapshot_consumer
+    original = batch._scope.bounded_command
+    def changed(*args, **kwargs):
+        rc, out, err = original(*args, **kwargs)
+        if len(calls) != 1:
+            return rc, out, err
+        line = (key + ' no\n').encode()
+        assert line in out
+        values = {'missing': b'', 'duplicate': line * 2, 'conflict': line + (key + ' yes\n').encode(),
+                  'unknown': (key + ' maybe\n').encode(), 'unsafe': (key + ' true\n').encode(),
+                  'safe-equivalent': (key + ' false\n').encode()}
+        return rc, out.replace(line, values[case], 1), err
+    monkeypatch.setattr(batch._scope, 'bounded_command', changed)
+    if case == 'safe-equivalent' or (key == 'gssapiauthentication' and case == 'unsafe'):
+        assert len(batch._effective_ssh(argv, batch._config(str(source)))) == len(calls) == 3
+    else:
+        with pytest.raises(batch.Denied) as exc:
+            batch._effective_ssh(argv, batch._config(str(source)))
+        assert exc.value.reason == 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG' and len(calls) == 1
+    assert all(not c[1].parent.exists() for c in calls)
+
+
+@pytest.mark.parametrize('setting', ['yes', 'no'])
+@pytest.mark.parametrize('group', ['ansible_ssh_args', 'ansible_ssh_common_args', 'ansible_ssh_extra_args'])
+def test_transport_t1_native_first_set(native, native_client, monkeypatch, setting, group):
+    import shlex
+    from ansible.plugins.connection import ssh
+    source, provider_calls, request, cfg, marker, _ = native
+    _, consumers = native_client
+    other = 'no' if setting == 'yes' else 'yes'
+    cfg.write_text(cfg.read_text() + f'GSSAPIAuthentication {other}\nGSSAPIAuthentication {setting}\n'
+                   'GSSAPIDelegateCredentials no\nForwardAgent no\nProxyCommand none\n')
+    before = cfg.read_bytes()
+    argv = ['-o', f'GSSAPIAuthentication={setting}', '-o', 'UpdateHostKeys=no', '-o', 'ForwardAgent=no',
+            '-o', 'GSSAPIDelegateCredentials=no']
+    overrides = {h: {'ansible_ssh_args': f'-F {cfg}', 'ansible_ssh_common_args': '',
+                     'ansible_ssh_extra_args': ''} for h in (A, B)}
+    for h in (A, B):
+        overrides[h][group] += ' ' + shlex.join(argv)
+    ctx = batch._Context(source(overrides=overrides), request())
+    monkeypatch.setattr(ssh.Connection, '_run', lambda *a, **k: pytest.fail('original _run'))
+    ctx._preflight()
+    assert len(consumers) == 2 and provider_calls() == [['--list']]
+    for _, _, fields in consumers:
+        assert fields['gssapiauthentication'][0] in (('yes', 'true') if setting == 'yes' else ('no', 'false'))
+        for key in ('gssapidelegatecredentials', 'forwardagent', 'updatehostkeys'):
+            assert fields[key][0] in ('no', 'false')
+        assert fields.get('proxycommand', ['none']) == ['none']
+        _assert_no_mux(fields)
+    with pytest.raises(batch.Denied) as exc:
+        ctx._boundary(A)
+    assert exc.value.reason == 'LIVE_NOT_AVAILABLE' and cfg.read_bytes() == before and not marker.exists()
+
+
+@pytest.mark.parametrize('value', ['/usr/bin/sss_ssh_knownhostsproxy -p %p %h',
+    ' /usr/bin/sss_ssh_knownhostsproxy  -p %p  %h ', 'none'])
+def test_transport_t1_proxy_shape(tmp_path, value):
+    expected = 'none' if value == 'none' else batch._SSSD_PROXY_SHAPE
+    cfg = tmp_path / 'config'; cfg.write_text(f'Host *\nProxyCommand {value}\n')
+    assert batch._ConfigClosure(str(cfg)).proxy_options == [('proxycommand', expected)]
+    assert batch._args(['-o', 'ProxyCommand=' + value])[1] == (('proxycommand', expected),)
+
+
+@pytest.mark.parametrize('value', ['/bin/false', 'sss_ssh_knownhostsproxy -p %p %h',
+    '/usr/bin/sss_ssh_knownhostsproxy -p %p %h -d dummy', '/usr/bin/sss_ssh_knownhostsproxy -p %h %p',
+    '/usr/bin/sss_ssh_knownhostsproxy -p 22 %h', '/usr/bin/sss_ssh_knownhostsproxy -p %p %h;false',
+    '/usr/bin/sss_ssh_knownhostsproxy -p %p %h > /dummy', '/usr/bin/sss_ssh_knownhostsproxy -p %p "$HOST"',
+    '"/usr/bin/sss_ssh_knownhostsproxy" -p %p %h', '/usr/bin/sss_ssh_knownhostsproxy -p %p %h # extra',
+    '/usr/bin/sss_ssh_knownhostsproxy -p %p %h $(false)', '/usr/bin/sss_ssh_knownhostsproxy -p %p \u00a0%h'])
+def test_transport_t1_proxy_reject_syntax(tmp_path, value):
+    cfg = tmp_path / 'config'; cfg.write_text(f'Host *\nProxyCommand {value}\n')
+    for parse in (lambda: batch._args(['-o', 'ProxyCommand=' + value]), lambda: batch._config(str(cfg))):
+        with pytest.raises(batch.Denied) as exc:
+            parse()
+        assert exc.value.code == 4
+
+
+@pytest.fixture
+def t1_sssd(ol9_local_package, monkeypatch):
+    import hashlib
+    f = ol9_local_package; helper = f['root'] / 'bin' / 'sss_ssh_knownhostsproxy'
+    helper.write_bytes(b'SYNTHETIC NONEXECUTED HELPER'); helper.chmod(0o755)
+    monkeypatch.setattr(batch, '_SSSD_PROXY', helper)
+    def emit(case='valid', config=None):
+        release = '3.0.1.el9'; version = '2.9.7'
+        header = ['sssd-common', '0', version, release, os.uname().machine, 'Oracle America',
+                  f'sssd-{version}-{release}.src.rpm', '8']
+        for field, index, replacement in [('package', 0, 'other'), ('vendor', 5, 'Other'),
+                ('source', 6, 'other.src.rpm'), ('arch', 4, 'i686'), ('algo', 7, '1')]:
+            if case == field:
+                header[index] = replacement
+        raw = helper.read_bytes(); digest = hashlib.sha256(raw).hexdigest()
+        row = f'PQC_FILE\t{batch._SSSD_PROXY_PATH}\t{len(raw)}\t{digest}\n'
+        if case == 'digest': row = row.replace(digest, '0' * 64)
+        if case == 'path': row = row.replace(batch._SSSD_PROXY_PATH, '/usr/bin/other')
+        metadata = 'PQC_PACKAGE\t' + '\t'.join(header) + '\n' + row
+        if case == 'duplicate': metadata += row
+        args = ['--noplugins', '--rcfile', str(f['rc']), '--macros', str(f['macros']), '--dbpath', str(f['db']),
+                '--define', '_db_backend sqlite', '-qf', '--queryformat', batch._OL9_QF, batch._SSSD_PROXY_PATH]
+        drift = {'binary-drift': helper, 'db-drift': f['dbfile'], 'config-drift': config}.get(case)
+        script = f"#!{sys.executable}\nimport os,sys,pathlib\nassert sys.argv[1:]=={args!r}\n"
+        script += "assert os.environ.get('HOME')=='/' and os.environ.get('LC_ALL')=='C'\n"
+        script += f"pathlib.Path({str(f['calls'])!r}).write_text('metadata')\n"
+        if drift is not None:
+            script += f"p=pathlib.Path({str(drift)!r}); b=p.read_bytes(); p.write_bytes(b+b'X'); p.write_bytes(b)\n"
+        script += f"sys.stdout.write({metadata!r})\n"
+        f['rpm'].write_text(script); f['rpm'].chmod(0o700)
+    return f, helper, emit
+
+
+@pytest.mark.parametrize('case', ['valid', 'package', 'vendor', 'source', 'arch', 'algo', 'digest', 'path',
+    'duplicate', 'mode', 'link', 'hardlink', 'capability', 'binary-drift', 'db-drift', 'config-drift'])
+def test_transport_t1_sssd_metadata_no_proof(t1_sssd, native, monkeypatch, case):
+    f, helper, emit = t1_sssd
+    source, provider_calls, request, cfg, marker, _ = native
+    cfg.write_text(cfg.read_text() + 'ProxyCommand ' + batch._SSSD_PROXY_SHAPE + '\n')
+    emit(case, config=cfg)
+    if case == 'mode': helper.chmod(0o775)
+    if case == 'link':
+        helper.unlink(); helper.symlink_to(f['client'])
+    if case == 'hardlink': os.link(helper, helper.with_name('alias'))
+    if case == 'capability': monkeypatch.setattr(batch.os, 'getxattr', lambda *a: b'fake-capability')
+    # No real SSH or helper executable may start; allow only the existing
+    # provider and actual bounded synthetic RPM metadata query.
+    original = batch._scope.bounded_command
+    def only_metadata(argv, env, **kwargs):
+        assert '-G' not in argv and str(helper) != argv[0]
+        assert argv[0] in (str(f['rpm']), str(source_path))
+        return original(argv, env, **kwargs)
+    source_path = source(overrides={h: {'ansible_ssh_common_args': ''} for h in (A, B)})
+    monkeypatch.setattr(batch._scope, 'bounded_command', only_metadata)
+    monkeypatch.setattr(batch, '_effective_ssh', lambda *a: pytest.fail('native proof before denial'))
+    ctx = batch._Context(source_path, request())
+    with pytest.raises(batch.Denied) as exc: ctx._preflight()
+    reason = ('SSSD_PROXY_UNQUALIFIED' if case == 'valid' else 'CONNECTION_CONTEXT_DRIFT'
+              if case == 'config-drift' else 'SSSD_PROXY_UNVERIFIED')
+    assert exc.value.code == 4 and exc.value.reason == reason
+    assert f['calls'].exists() == (case not in ('mode', 'link', 'hardlink', 'capability'))
+    assert ctx._bound == ctx._proofs == {} and provider_calls() == [['--list']] and not marker.exists()
+
+
+@pytest.mark.parametrize('case', ['mixed', 'none-first', 'none-last', 'bad-hop', 'bad-host', 'bad-port',
+    'late-bad-host', 'escape', 'unsafe-flag'])
+def test_transport_t1_static_denial_zero_proof(native, monkeypatch, case):
+    import shlex
+    source, provider_calls, request, cfg, marker, _ = native
+    proxy = shlex.join(['-o', 'ProxyCommand=' + batch._SSSD_PROXY_SHAPE])
+    bad = {'ansible_ssh_common_args': proxy}
+    if case == 'mixed': bad['ansible_ssh_extra_args'] = '-o ProxyJump=jump.example.invalid'
+    if case in ('none-first', 'none-last'):
+        bad['ansible_ssh_common_args'] = (('-o ProxyCommand=none ' + proxy) if case == 'none-first'
+                                          else (proxy + ' -o ProxyCommand=none'))
+    if case == 'bad-hop': bad['ansible_ssh_extra_args'] = '-o ProxyJump=localhost'
+    if case in ('bad-host', 'late-bad-host'): bad['ansible_host'] = 'localhost'
+    if case == 'bad-port': bad['ansible_port'] = 65536
+    if case == 'escape': bad['ansible_ssh_common_args'] = proxy.replace(' -p ', ' -\\p ')
+    if case == 'unsafe-flag': bad['ansible_ssh_extra_args'] = '-o ForwardAgent=yes'
+    monkeypatch.setattr(batch, '_sssd_proxy_identity', lambda: pytest.fail('metadata before static denial'))
+    monkeypatch.setattr(batch, '_effective_ssh', lambda *a: pytest.fail('native proof before denial'))
+    with pytest.raises(batch.Denied) as exc:
+        ctx = batch._Context(source(overrides={(B if case == 'late-bad-host' else A): bad}), request())
+        ctx._preflight()
+    assert exc.value.code == 4 and not marker.exists() and provider_calls() == [['--list']]
+
+
+@pytest.mark.parametrize('value', ['/bin/false', '/usr/bin/sss_ssh_knownhostsproxy -p %p %h', 'none\nproxycommand none'])
+def test_transport_t1_effective_proxy_denied(snapshot_source, snapshot_consumer, monkeypatch, value):
+    source, argv = snapshot_source; calls, _ = snapshot_consumer
+    original = batch._scope.bounded_command
+    def changed(*args, **kwargs):
+        rc, out, err = original(*args, **kwargs)
+        return rc, out + ('proxycommand ' + value + '\n').encode(), err
+    monkeypatch.setattr(batch._scope, 'bounded_command', changed)
+    with pytest.raises(batch.Denied) as exc:
+        batch._effective_ssh(argv, batch._config(str(source)))
+    assert exc.value.reason == 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG' and len(calls) == 1
+    assert not calls[0][1].parent.exists()
+
+
+@pytest.mark.parametrize('setting', ['yes', 'no'])
+def test_transport_t1_implicit_first_set(native, qualified_native_client, tmp_path, monkeypatch, setting):
+    source, provider_calls, request, _, marker, _ = native
+    _, consumers = qualified_native_client
+    user, system = tmp_path/'user-ssh', tmp_path/'system-ssh'
+    user.mkdir(mode=0o700); system.mkdir(mode=0o700)
+    _qualified_test_roots(monkeypatch, user, system)
+    other = 'no' if setting == 'yes' else 'yes'
+    user_conf = user/'config'; part = user/'01.conf'; system_conf = system/'ssh_config'
+    user_conf.write_text('Include 01.conf\nHost *\nControlMaster auto\n')
+    part.write_text(f'Host *\nGSSAPIAuthentication {setting}\n')
+    system_conf.write_text(f'Host *\nGSSAPIAuthentication {other}\nGSSAPIDelegateCredentials no\n'
+                           'ForwardAgent no\nUpdateHostKeys no\nBatchMode yes\nStrictHostKeyChecking yes\n'
+                           'ConnectTimeout 10\nMatch final all\nSendEnv LANG\n')
+    before = [p.read_bytes() for p in (user_conf, part, system_conf)]
+    raw = '-C -o ControlMaster=auto -o ControlPersist=60s'
+    ctx = batch._Context(source(overrides={h: {'ansible_ssh_args': raw} for h in (A,B)}), request())
+    ctx._preflight()
+    assert len(consumers) == 4 and provider_calls() == [['--list']]
+    for _, _, fields in consumers:
+        assert fields['gssapiauthentication'][0] in (('yes', 'true') if setting == 'yes' else ('no', 'false'))
+        for key in ('gssapidelegatecredentials', 'forwardagent', 'updatehostkeys'):
+            assert fields[key][0] in ('no', 'false')
+        _assert_no_mux(fields)
+    assert [p.read_bytes() for p in (user_conf, part, system_conf)] == before and not marker.exists()
+    # An unsafe, overridden system declaration is still forbidden before
+    # the native consumer, not silently hidden by a valid user source.
+    system_conf.write_text(system_conf.read_text() + 'GSSAPIDelegateCredentials yes\n')
+    with pytest.raises(batch.Denied) as exc: ctx._boundary(A)
+    assert exc.value.code == 4 and len(consumers) == 4 and not marker.exists()
+
+
+@pytest.mark.parametrize('entry', ['ssh_args', 'ssh_common_args', 'ssh_extra_args', 'inactive-include'])
+def test_transport_t1_sssd_all_entrypoints(native, t1_sssd, monkeypatch, tmp_path, entry):
+    import shlex
+    source, provider_calls, request, cfg, marker, _ = native
+    f, helper, emit = t1_sssd; emit()
+    override = {'ansible_ssh_args': f'-F {cfg}', 'ansible_ssh_common_args': '', 'ansible_ssh_extra_args': '',
+                'pqc_sssd_proxy_qualified': True, 'pqc_sssd_proxy_path': str(helper)}
+    if entry == 'inactive-include':
+        part = tmp_path/'inactive.conf'; part.write_text('Host never.example.invalid\nProxyCommand ' + batch._SSSD_PROXY_SHAPE + '\n')
+        cfg.write_text(cfg.read_text() + f'Include {part}\n')
+    else:
+        override['ansible_' + entry] += ' ' + shlex.join(['-o', 'ProxyCommand=' + batch._SSSD_PROXY_SHAPE])
+    monkeypatch.setattr(batch, '_effective_ssh', lambda *a: pytest.fail('native proof before denial'))
+    overrides = {B: override}
+    if entry == 'inactive-include':
+        overrides[A] = {'ansible_ssh_common_args': ''}
+    ctx = batch._Context(source(overrides=overrides), request())
+    with pytest.raises(batch.Denied) as exc: ctx._preflight()
+    assert exc.value.code == 4 and exc.value.reason == 'SSSD_PROXY_UNQUALIFIED'
+    assert ctx._bound == ctx._proofs == {} and not marker.exists() and provider_calls() == [['--list']]
+    assert f['calls'].read_text() == 'metadata'
+
+
+def test_transport_t1_late_raw_policy_denial(native, snapshot_consumer, monkeypatch):
+    source, provider_calls, request, _, marker, _ = native
+    calls, _ = snapshot_consumer
+    ctx = batch._Context(source(), request()); ctx._preflight()
+    assert len(calls) == 4
+    conn = ctx._bound[A]; conn.set_option('ssh_extra_args', '-o UpdateHostKeys=yes')
+    with pytest.raises(batch.Denied) as exc: ctx._boundary(A)
+    assert exc.value.code == 4 and len(calls) == 4 and not marker.exists()
