@@ -439,3 +439,42 @@ and links only exact available V7. Ordinary corruption remains unlinked;
 proven capacity excess refuses the entire catalog build. Existing V1-V6 and
 legacy contracts remain unchanged. Browser and persistent filesystem/load
 qualification are separate release QA.
+
+### V7 historical admission: versionless snapshot protection (Option A)
+
+The catalog retains its existing version 1 / render format 1 wire format,
+row keys, receipts and public API. For an ordinary rebuild or catalog-pair
+recovery without `with_v3`, inspect only the verified immutable snapshots
+referenced by the current stable slots (both sides of a valid mixed pair).
+An admitted `portal-v7` row requires explicit V3 opt-in. For every prior
+PUBLISHED / SYNTHETIC row with no portal generation, preserve its exact
+run ID and manifest SHA-256 independently of all other rows and digests.
+
+A historical 1.0.0 manifest can discharge this protection only if its
+canonical bytes match the prior digest and its original typed manifest
+header and run identity validate. A safe canonical marker or original
+sealed prepared plan may provide this evidence. Prepared-plan validation
+uses the original sealed shape; V3 prepared evidence uses the existing
+sealed journal and plan validators. These checks classify historical type,
+not current publication. A proven V3 digest and an unresolved digest both
+require `CATALOG_V3_OPT_IN_REQUIRED`. Another run or a different digest
+(even a valid old manifest for the same run ID) cannot discharge the
+protection. Missing, unsafe, colliding or busy entries cannot bypass it.
+
+This is the approved narrow old-version compatibility exception: an
+ambiguous prior synthetic unlinked publication with insufficient historical
+version evidence requires explicit opt-in even if it originally was 1.0.0.
+Proven old generations, non-synthetic rows, previously unadmitted V3 runs
+and provable old historical types retain their previous semantics. The
+protection probe uses fixed safe private metadata, original metadata caps,
+logical-slot admission charged once, and pinned identity/signature checks;
+it does not replay core, read receipt-selected paths or repair a run.
+Refusal preserves the current stable slots and immutable generation set,
+including a missing stable slot during pair recovery.
+
+Explicit `with_v3=True` authorizes current actual mixed-run revalidation,
+not reuse of a historical proof as current evidence. Invalid, busy or
+incomplete runs remain unlinked, removed runs follow ordinary enumeration,
+and successful explicit rebuilding may retire obsolete rows without deleting
+immutable snapshots. `check_catalog` remains a snapshot-consistency check.
+No new durable admission metadata, schema, wire field or live scan is added.

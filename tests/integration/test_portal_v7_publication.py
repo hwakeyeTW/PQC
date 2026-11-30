@@ -471,3 +471,377 @@ def test_v7_catalog_explicit_recovery_preserves_v7_opt_in(root,small):
     assert not (root/catalog.JSON).exists() and (root/catalog.HTML).read_bytes()==html
     catalog.build_catalog(root,recover=True,with_v3=True)
     assert catalog.check_catalog(root) and row(root,rid)['portal_status']=='AVAILABLE' and f.disk(run)==original
+
+
+@pytest.fixture
+def admitted_pre_v7(root, monkeypatch):
+    with store.RunStore(root) as s:
+        with native.start(s, [native.blank(0, 'disabled')], monkeypatch):
+            pass
+        pub = s.recover_v3(native.RID)
+        assert s.open_v3(native.RID) == pub
+    rid = pub.manifest['run_id']
+    run = root / rid
+    catalog.build_catalog(root, with_v3=True)
+    admitted = row(root, rid)
+    assert admitted['publication_status'] == 'PUBLISHED'
+    assert admitted['portal_status'] == 'NOT_GENERATED'
+    assert admitted['portal_generation'] is admitted['href'] is None
+    assert admitted['manifest_sha256'] == f.digest((run / 'run_manifest.json').read_bytes())
+    assert not (run / portal._V7_GENERATION).exists()
+    return pub, rid, run
+
+
+def _catalog_files(root):
+    # Also works with exactly one stable slot missing during pair recovery.
+    from test_run_catalog import stable, tree_bytes
+    return stable(root), tree_bytes(root / catalog.GENERATIONS), sorted(
+        p.name for p in (root / catalog.GENERATIONS).iterdir())
+
+
+@pytest.mark.parametrize('fault', ['missing', 'invalid', 'busy-missing'])
+def test_v7_catalog_prepublication_opt_in_original_counterexamples(root, admitted_pre_v7, fault, capsys):
+    _, rid, run = admitted_pre_v7
+    before = _catalog_files(root)
+    if fault == 'invalid':
+        write(run / 'run_manifest.json', b'{}')
+    else:
+        (run / 'run_manifest.json').unlink()
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        if fault == 'busy-missing':
+            s = stack.enter_context(store.RunStore(root))
+            stack.enter_context(s._locked_run(rid, shared=False))
+        damaged = f.disk(run)
+        with pytest.raises(store.StoreError, match='^CATALOG_V3_OPT_IN_REQUIRED$'):
+            catalog.build_catalog(root)
+        assert catalog.main(['--report-root', str(root)]) == 1
+        out = capsys.readouterr()
+        assert out.out == '' and out.err == 'CATALOG_V3_OPT_IN_REQUIRED\n'
+        assert _catalog_files(root) == before and f.disk(run) == damaged
+        assert catalog.check_catalog(root)
+        catalog.build_catalog(root, with_v3=True)
+        actual = row(root, rid)
+        expected = {'missing': 'UNPUBLISHED_OR_INCOMPLETE', 'invalid': 'INVALID', 'busy-missing': 'BUSY'}[fault]
+        assert actual['publication_status'] == expected
+        assert actual['portal_status'] == 'NOT_VERIFIED' and actual['href'] is None
+        assert actual['manifest_sha256'] is None and f.disk(run) == damaged
+        assert catalog.check_catalog(root)
+
+
+@pytest.mark.parametrize('slot', [catalog.JSON, catalog.HTML])
+@pytest.mark.parametrize('fault', ['missing', 'invalid'])
+def test_v7_catalog_prepublication_opt_in_half_pair(root, admitted_pre_v7, slot, fault, capsys):
+    _, rid, run = admitted_pre_v7
+    (root / slot).unlink()
+    if fault == 'missing':
+        (run / 'run_manifest.json').unlink()
+    else:
+        write(run / 'run_manifest.json', b'{}')
+    before, damaged = _catalog_files(root), f.disk(run)
+    with pytest.raises(store.StoreError, match='^CATALOG_V3_OPT_IN_REQUIRED$'):
+        catalog.build_catalog(root, recover=True)
+    assert catalog.main(['--report-root', str(root), '--recover']) == 1
+    assert capsys.readouterr().err == 'CATALOG_V3_OPT_IN_REQUIRED\n'
+    assert _catalog_files(root) == before and not (root / slot).exists()
+    assert f.disk(run) == damaged
+    catalog.build_catalog(root, recover=True, with_v3=True)
+    assert catalog.check_catalog(root)
+    current = row(root, rid)
+    assert current['publication_status'] == ('INVALID' if fault == 'invalid' else 'UNPUBLISHED_OR_INCOMPLETE')
+    assert current['portal_status'] == 'NOT_VERIFIED' and current['href'] is None
+    assert current['manifest_sha256'] is None and f.disk(run) == damaged
+
+
+def test_v7_catalog_prepublication_opt_in_mixed_pair(root, admitted_pre_v7, monkeypatch):
+    _, rid, run = admitted_pre_v7
+    (run / 'run_manifest.json').unlink()
+    replace = catalog._replace_slot
+    with monkeypatch.context() as mp:
+        def interrupt(fd, device, name, old, raw):
+            if name == catalog.HTML:
+                raise store.StoreError('STORE_IO')
+            return replace(fd, device, name, old, raw)
+        mp.setattr(catalog, '_replace_slot', interrupt)
+        with pytest.raises(store.StoreError, match='STORE_IO'):
+            catalog.build_catalog(root, with_v3=True)
+    assert row(root, rid)['publication_status'] == 'UNPUBLISHED_OR_INCOMPLETE'
+    with pytest.raises(store.StoreError, match='CATALOG_RECOVERY_REQUIRED'):
+        catalog.check_catalog(root)
+    before, damaged = _catalog_files(root), f.disk(run)
+    with pytest.raises(store.StoreError, match='^CATALOG_V3_OPT_IN_REQUIRED$'):
+        catalog.build_catalog(root, recover=True)
+    assert _catalog_files(root) == before and f.disk(run) == damaged
+    catalog.build_catalog(root, recover=True, with_v3=True)
+    assert catalog.check_catalog(root) and row(root, rid)['href'] is None
+    assert f.disk(run) == damaged
+
+
+@pytest.mark.parametrize('fault', ['missing', 'invalid', 'busy-missing'])
+def test_v7_catalog_prepublication_opt_in_legacy_history_not_v3(root, monkeypatch, fault):
+    from test_run_catalog import publish
+    rid = 'prior-old-synthetic'
+    pub = publish(root, monkeypatch, rid)
+    assert pub.manifest['manifest_version'] == '1.0.0' and pub.manifest['run_kind'] == 'SYNTHETIC'
+    catalog.build_catalog(root)
+    assert row(root, rid)['publication_status'] == 'PUBLISHED' and row(root, rid)['portal_generation'] is None
+    run = root / rid
+    if fault == 'invalid':
+        write(run / 'run_manifest.json', b'{}')
+    else:
+        (run / 'run_manifest.json').unlink()
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        if fault == 'busy-missing':
+            s = stack.enter_context(store.RunStore(root))
+            stack.enter_context(s._locked_run(rid, shared=False))
+        damaged = f.disk(run)
+        catalog.build_catalog(root)
+        assert catalog.check_catalog(root) and f.disk(run) == damaged
+    result = row(root, rid)
+    assert result['publication_status'] == {'missing':'UNPUBLISHED_OR_INCOMPLETE', 'invalid':'INVALID', 'busy-missing':'BUSY'}[fault]
+    assert result['portal_status'] == 'NOT_VERIFIED' and result['href'] is None
+
+
+@pytest.mark.parametrize('fault', ['wrong-hash', 'wrong-rid', 'wrong-version', 'unsafe-plan'])
+def test_v7_catalog_prepublication_opt_in_unrelated_plan_is_not_history(root, tmp_path, monkeypatch, fault):
+    # A real old admitted row plus a different real synthetic V3 plan, not a
+    # fabricated trusted row. Even a correctly sealed different manifest
+    # cannot authenticate that prior row's V3 identity.
+    from test_run_catalog import publish
+    prior = publish(root, monkeypatch, native.RID)
+    assert prior.manifest['run_kind'] == 'SYNTHETIC' and prior.manifest['manifest_version'] == '1.0.0'
+    catalog.build_catalog(root)
+    assert row(root, native.RID)['manifest_sha256'] == f.digest(store._json_bytes(prior.manifest))
+    other = tmp_path / 'other'; other.mkdir(mode=0o700)
+    vpub = old._noncomplete(other, monkeypatch, 'disabled')
+    source = other / vpub.manifest['run_id']; run = root / native.RID
+    assert vpub.manifest['run_id'] == native.RID
+    (run / 'run_manifest.json').unlink()
+    journal = (source / 'journal.json').read_bytes()
+    plan = store._unseal((source / 'prepared.json').read_bytes(), v3.MANIFEST_BYTES)
+    if fault == 'wrong-rid':
+        plan['manifest']['run_id'] = 'foreign-rid'
+    elif fault == 'wrong-version':
+        plan['manifest']['manifest_version'] = '1.0.0'
+    write(run / 'journal.json', journal)
+    write(run / 'prepared.json', store._seal(plan, v3.MANIFEST_BYTES))
+    if fault == 'unsafe-plan':
+        (run / 'prepared.json').chmod(0o644)
+    before, damaged = _catalog_files(root), f.disk(run)
+    # Option A: unrelated/unsafe metadata is unresolved, not proof of V3
+    # or proof of the old digest. Only explicit revalidation may replace it.
+    with pytest.raises(store.StoreError, match='^CATALOG_V3_OPT_IN_REQUIRED$'):
+        catalog.build_catalog(root)
+    assert _catalog_files(root) == before and f.disk(run) == damaged
+    assert catalog.check_catalog(root)
+    catalog.build_catalog(root, with_v3=True)
+    assert catalog.check_catalog(root) and f.disk(run) == damaged
+    assert row(root, native.RID)['publication_status'] == 'UNPUBLISHED_OR_INCOMPLETE'
+    assert row(root, native.RID)['href'] is None
+
+
+def test_v7_catalog_prepublication_opt_in_protection_budget(root, admitted_pre_v7, monkeypatch):
+    _, _, run = admitted_pre_v7
+    write(run / 'run_manifest.json', b'{}')
+    total = sum((run / n).stat().st_size for n in ('run_manifest.json', 'journal.json', 'prepared.json'))
+    before, damaged = _catalog_files(root), f.disk(run)
+    monkeypatch.setattr(v3.Writer, '_replay', lambda *a, **kw: pytest.fail('protection replayed core'))
+    monkeypatch.setattr(catalog, 'MAX_ADMITTED', total)
+    with pytest.raises(store.StoreError, match='^CATALOG_V3_OPT_IN_REQUIRED$'):
+        catalog.build_catalog(root)
+    assert _catalog_files(root) == before and f.disk(run) == damaged
+    monkeypatch.setattr(catalog, 'MAX_ADMITTED', total - 1)
+    read = store._read
+    def no_plan_read(parent, name, *a, **kw):
+        if name == 'prepared.json':
+            pytest.fail('protection read beyond aggregate admission budget')
+        return read(parent, name, *a, **kw)
+    monkeypatch.setattr(store, '_read', no_plan_read)
+    with pytest.raises(store.StoreError, match='^CATALOG_CAPACITY$'):
+        catalog.build_catalog(root)
+    assert _catalog_files(root) == before and f.disk(run) == damaged
+
+
+def test_v7_catalog_prepublication_opt_in_protection_drift(root, admitted_pre_v7, monkeypatch, tmp_path):
+    _, _, run = admitted_pre_v7
+    (run / 'run_manifest.json').unlink()
+    before = _catalog_files(root)
+    actual = store._read; hit = []
+    def drift(parent, name, *a, **kw):
+        raw = actual(parent, name, *a, **kw)
+        if name == 'prepared.json':
+            hit.append(name)
+            inode_replace(run / name, tmp_path / 'detached-plan')
+        return raw
+    monkeypatch.setattr(store, '_read', drift)
+    with pytest.raises(store.StoreError, match='^ARTIFACT_CHANGED$'):
+        catalog.build_catalog(root)
+    assert hit == ['prepared.json'] and _catalog_files(root) == before
+
+
+def _matched_history(root, monkeypatch, kind):
+    # Same real V1/V3 disabled-recovery fixture as the information-boundary
+    # witness. The catalog has no version field; only the digest differs.
+    import test_portal_overview as fixture
+    import test_run_store_v2_certificate as v2f
+    rid = v2f.RID
+    with monkeypatch.context() as mp, store.RunStore(root) as s:
+        if kind == 'V1':
+            args = fixture.options(('NOT_ATTEMPTED',), native=True, required=True)
+            args.update(run_id=rid, started_at=native.f.TIME, recorded_at=native.f.TIME)
+            args['requested_flags'] = {t: dict.fromkeys(flags, False)
+                                       for t, flags in args['requested_flags'].items()}
+            with s.begin(**args):
+                pass
+            pub = s.recover(rid)
+            assert s.open(rid) == pub
+        else:
+            mp.setattr(native, 'RID', rid)
+            with native.start(s, [native.blank(0, 'disabled')], mp):
+                pass
+            pub = s.recover_v3(rid)
+            assert s.open_v3(rid) == pub
+    catalog.build_catalog(root, with_v3=(kind == 'V3'))
+    admitted = row(root, rid)
+    assert admitted['publication_status'] == 'PUBLISHED'
+    assert admitted['run_kind'] == 'SYNTHETIC' and admitted['portal_status'] == 'NOT_GENERATED'
+    assert admitted['portal_generation'] is admitted['href'] is None
+    assert admitted['manifest_sha256'] == f.digest(store._json_bytes(pub.manifest))
+    assert pub.manifest['manifest_version'] == ('1.0.0' if kind == 'V1' else '1.1.0')
+    return rid, root / rid, admitted
+
+
+def _lose_history_witness(run):
+    for name in ('run_manifest.json', 'journal.json', 'prepared.json'):
+        (run / name).unlink()
+
+
+@pytest.mark.parametrize('missing_slot', [None, catalog.JSON, catalog.HTML])
+def test_v7_catalog_prepublication_opt_in_option_a_matched_loss(root, tmp_path, monkeypatch, missing_slot, capsys):
+    prior = []
+    for kind in ('V1', 'V3'):
+        reports = root if kind == 'V1' else tmp_path / 'v3-reports'
+        if kind == 'V3':
+            reports.mkdir(mode=0o700)
+        rid, run, admitted = _matched_history(reports, monkeypatch, kind)
+        prior.append(admitted)
+        _lose_history_witness(run)
+        if missing_slot:
+            (reports / missing_slot).unlink()
+        before, damaged = _catalog_files(reports), f.disk(run)
+        recover = missing_slot is not None
+        with monkeypatch.context() as mp:
+            mp.setattr(store.RunStore, 'open', lambda *a, **kw: pytest.fail('history guard opened core'))
+            mp.setattr(v3.Writer, '_replay', lambda *a, **kw: pytest.fail('history guard replayed core'))
+            with pytest.raises(store.StoreError, match='^CATALOG_V3_OPT_IN_REQUIRED$'):
+                catalog.build_catalog(reports, recover=recover)
+            args = ['--report-root', str(reports)] + (['--recover'] if recover else [])
+            assert catalog.main(args) == 1
+            assert capsys.readouterr().err == 'CATALOG_V3_OPT_IN_REQUIRED\n'
+        assert _catalog_files(reports) == before and f.disk(run) == damaged
+        if missing_slot:
+            assert not (reports / missing_slot).exists()
+        else:
+            assert catalog.check_catalog(reports)
+        catalog.build_catalog(reports, recover=recover, with_v3=True)
+        assert catalog.check_catalog(reports) and f.disk(run) == damaged
+        now = row(reports, rid)
+        assert now['publication_status'] == 'UNPUBLISHED_OR_INCOMPLETE'
+        assert now['portal_status'] == 'NOT_VERIFIED' and now['href'] is None
+        assert now['manifest_sha256'] is None
+        # Explicit revalidation may retire a prior row; no permanent marker.
+        catalog.build_catalog(reports)
+        assert catalog.check_catalog(reports)
+    assert {k for k in prior[0] if prior[0][k] != prior[1][k]} == {'manifest_sha256'}
+
+
+@pytest.mark.parametrize('fault', ['missing-run', 'unsafe-run', 'collision', 'busy-loss'])
+def test_v7_catalog_prepublication_opt_in_option_a_short_circuit(root, tmp_path, admitted_pre_v7, fault):
+    from contextlib import ExitStack
+    _, rid, run = admitted_pre_v7
+    detached = tmp_path / 'detached-run'
+    with ExitStack() as stack:
+        if fault in ('missing-run', 'unsafe-run'):
+            run.rename(detached)
+            if fault == 'unsafe-run':
+                run.symlink_to(detached, target_is_directory=True)
+        elif fault == 'collision':
+            (root / rid.upper()).mkdir(mode=0o700)
+        else:
+            _lose_history_witness(run)
+            s = stack.enter_context(store.RunStore(root))
+            stack.enter_context(s._locked_run(rid, shared=False))
+        before = _catalog_files(root)
+        actual_run = detached if fault in ('missing-run', 'unsafe-run') else run
+        damaged = f.disk(actual_run)
+        for recover in (False, True):
+            with pytest.raises(store.StoreError, match='^CATALOG_V3_OPT_IN_REQUIRED$'):
+                catalog.build_catalog(root, recover=recover)
+            assert _catalog_files(root) == before and f.disk(actual_run) == damaged
+        assert catalog.check_catalog(root)
+        catalog.build_catalog(root, with_v3=True)
+        assert catalog.check_catalog(root) and f.disk(actual_run) == damaged
+        if fault == 'missing-run':
+            assert not json.loads((root / catalog.JSON).read_bytes())['rows']
+        else:
+            now = row(root, rid)
+            assert now['publication_status'] == ('BUSY' if fault == 'busy-loss' else 'INVALID')
+            assert now['portal_status'] == 'NOT_VERIFIED' and now['href'] is None
+
+
+def test_v7_catalog_prepublication_opt_in_option_a_two_digests(root, tmp_path, admitted_pre_v7, monkeypatch):
+    from test_run_catalog import publish
+    _, rid, run = admitted_pre_v7
+    prior = row(root, rid)
+    run.rename(tmp_path / 'detached-prior')
+    old_pub = publish(root, monkeypatch, rid)
+    assert old_pub.manifest['manifest_version'] == '1.0.0'
+    replace = catalog._replace_slot
+    with monkeypatch.context() as mp:
+        def interrupt(fd, device, name, old, raw):
+            if name == catalog.HTML:
+                raise store.StoreError('STORE_IO')
+            return replace(fd, device, name, old, raw)
+        mp.setattr(catalog, '_replace_slot', interrupt)
+        with pytest.raises(store.StoreError, match='STORE_IO'):
+            catalog.build_catalog(root, with_v3=True)
+    current = row(root, rid)
+    assert current['publication_status'] == 'PUBLISHED' and current['manifest_sha256'] != prior['manifest_sha256']
+    assert current['manifest_sha256'] == f.digest((run / 'run_manifest.json').read_bytes())
+    assert current['portal_generation'] is current['href'] is None
+    before, damaged = _catalog_files(root), f.disk(run)
+    with monkeypatch.context() as mp:
+        mp.setattr(store.RunStore, 'open', lambda *a, **kw: pytest.fail('unresolved prior digest opened core'))
+        with pytest.raises(store.StoreError, match='^CATALOG_V3_OPT_IN_REQUIRED$'):
+            catalog.build_catalog(root, recover=True)
+    assert _catalog_files(root) == before and f.disk(run) == damaged
+    catalog.build_catalog(root, recover=True, with_v3=True)
+    assert catalog.check_catalog(root) and row(root, rid) == current
+    catalog.build_catalog(root)
+    assert catalog.check_catalog(root) and f.disk(run) == damaged
+
+
+@pytest.mark.parametrize('missing_slot', [catalog.JSON, catalog.HTML])
+def test_v7_catalog_prepublication_opt_in_option_a_proven_old_half_pair(root, monkeypatch, missing_slot):
+    _, run, _ = _matched_history(root, monkeypatch, 'V1')
+    (run / 'run_manifest.json').unlink()
+    (root / missing_slot).unlink()
+    damaged = f.disk(run)
+    catalog.build_catalog(root, recover=True)
+    assert catalog.check_catalog(root) and f.disk(run) == damaged
+    now = row(root, run.name)
+    assert now['publication_status'] == 'UNPUBLISHED_OR_INCOMPLETE'
+    assert now['portal_status'] == 'NOT_VERIFIED' and now['href'] is None
+
+
+def test_v7_catalog_prepublication_opt_in_option_a_proven_old_marker(root, monkeypatch):
+    rid, run, _ = _matched_history(root, monkeypatch, 'V1')
+    # Exact old marker proves historical type, not current core validity.
+    (run / 'journal.json').unlink()
+    (run / 'prepared.json').unlink()
+    damaged = f.disk(run)
+    catalog.build_catalog(root)
+    assert catalog.check_catalog(root) and f.disk(run) == damaged
+    now = row(root, rid)
+    assert now['publication_status'] == 'INVALID' and now['href'] is None

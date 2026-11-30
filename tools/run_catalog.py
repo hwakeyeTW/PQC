@@ -47,6 +47,10 @@ class CapacityError(rs.StoreError):
     """A whole-catalog limit, never converted to an individual invalid row."""
 
 
+class _HistoryChanged(rs.StoreError):
+    """Do not replace a prior snapshot on protection-probe identity drift."""
+
+
 class _Budget:
     def __init__(self):
         self.used = 0
@@ -556,12 +560,18 @@ def _row(pub, marker, state, generation):
             'reason_code': 'PUBLISHED' if state == 'AVAILABLE' else 'PORTAL_' + state}
 
 
-def _published_row(store, rid, fd, lock, budget, *, with_v3=False, prior_published=False, recheck=None):
+def _published_row(store, rid, fd, lock, budget, *, with_v3=False,
+                   prior_hashes=(), recheck=None, charged=None):
     device = store._device
     if not rs._exists(fd, 'run_manifest.json'):
         return _unknown(rid, 'UNPUBLISHED_OR_INCOMPLETE', 'UNPUBLISHED_OR_INCOMPLETE')
-    marker_size = budget.file(fd, 'run_manifest.json', device, rs.MAX_MANIFEST)
     marker_sig = portal._file_signature(fd, 'run_manifest.json', device)
+    marker_size = _metadata_admit(fd, 'run_manifest.json', device, rs.MAX_MANIFEST,
+                                  budget, charged, marker_sig)
+    if charged is not None:
+        if marker_size != marker_sig[5] or _signature(fd, 'run_manifest.json', device) != marker_sig:
+            raise _HistoryChanged('ARTIFACT_CHANGED')
+        charged['run_manifest.json'] = marker_sig
     marker = rs._read(fd, 'run_manifest.json', device, rs.MAX_MANIFEST, marker_size)
     header = rs._loads(marker)
     rs.require(marker == rs._json_bytes(header), 'NONCANONICAL_MANIFEST')
@@ -570,9 +580,8 @@ def _published_row(store, rid, fd, lock, budget, *, with_v3=False, prior_publish
         if not with_v3:
             # Preserve an already admitted V3 row or a fixed V7 generation;
             # never infer authority from receipt paths or contents.
-            if prior_published or (header.get('batch_contract') == v3.CONTRACT and
-                    header.get('capacity_profile') == v3.CAPACITY_PROFILE and
-                    header.get('source') == v2.SOURCE and rs._exists(fd, portal._V7_GENERATION)):
+            if (_v3_header(header, rid, v3, v2) and
+                    (rs._digest(marker) in prior_hashes or rs._exists(fd, portal._V7_GENERATION))):
                 raise rs.StoreError('CATALOG_V3_OPT_IN_REQUIRED')
             raise rs.StoreError('UNSUPPORTED_MANIFEST_VERSION')
         rs.require(recheck is not None, 'ARTIFACT_CHANGED')
@@ -583,7 +592,13 @@ def _published_row(store, rid, fd, lock, budget, *, with_v3=False, prior_publish
         return _row(pub, marker, state, generation)
     entries = _admitted_entries(header, rid)
     budget.add(sum(x['size'] for x in entries.values()))
-    journal_size = budget.file(fd, 'journal.json', device, rs.MAX_MANIFEST)
+    journal_sig = _signature(fd, 'journal.json', device) if charged is not None else None
+    journal_size = _metadata_admit(fd, 'journal.json', device, rs.MAX_MANIFEST,
+                                   budget, charged, journal_sig)
+    if charged is not None:
+        if journal_size != journal_sig[5] or _signature(fd, 'journal.json', device) != journal_sig:
+            raise _HistoryChanged('ARTIFACT_CHANGED')
+        charged['journal.json'] = journal_sig
     journal = rs._read(fd, 'journal.json', device, rs.MAX_MANIFEST, journal_size)
     _same_entry(store._fd, rid, fd)
     _same_entry(fd, '.writer.lock', lock)
@@ -605,29 +620,159 @@ def _published_row(store, rid, fd, lock, budget, *, with_v3=False, prior_publish
                'ARTIFACT_CHANGED')
     return _row(pub, marker, state, generation)
 
-def _v3_opt_in_hint(fd, device, rid, prior_published):
-    if not prior_published and not rs._exists(fd, portal._V7_GENERATION):
+def _v3_header(header, rid, v3, v2):
+    return (type(header) is dict and header.get('run_id') == rid and
+            header.get('manifest_version') == v3.VERSION and header.get('publication_state') == 'PUBLISHED' and
+            header.get('batch_contract') == v3.CONTRACT and header.get('capacity_profile') == v3.CAPACITY_PROFILE and
+            header.get('run_kind') == 'SYNTHETIC' and header.get('evidence_schema_version') == '1.1.0' and
+            header.get('source') == v2.SOURCE)
+
+
+def _metadata_admit(fd, name, device, limit, budget, charged, signature):
+    # The history guard and the actual reader share one logical-slot charge.
+    if charged is not None and name in charged:
+        if charged[name] != signature or _signature(fd, name, device) != signature:
+            raise _HistoryChanged('ARTIFACT_CHANGED')
+        _capacity_if(signature[5] > limit)
+        return signature[5]
+    return budget.file(fd, name, device, limit)
+
+
+def _v3_opt_in_hint(store, fd, rid, budget, prior_hashes, charged, *, lock=None):
+    """Require opt-in for a V3 or unresolved historical digest, not current proof.
+
+    Each prior digest must be proven old independently. A safe marker or
+    sealed plan can identify the historical type; neither validates current
+    core bytes. No run replay or arbitrary path reads, including when busy.
+    """
+    device = store._device
+    has_v7 = rs._exists(fd, portal._V7_GENERATION)
+    if not prior_hashes and not has_v7:
         return False
+    from tools import run_store_v3 as v3, run_store_v2 as v2
+    limit = min(rs.MAX_MANIFEST, v3.MANIFEST_BYTES)
+    observed = {}
+    old_hashes = set()
+    errors = (rs.StoreError, evidence.EvidenceError, v3.bridge.BridgeError,
+              KeyError, TypeError, IndexError, OverflowError, RecursionError)
+    lock_name = '.writer.lock'
+    lock_signature = None
+    if lock is None and rs._exists(fd, lock_name):
+        try:
+            lock_signature = _signature(fd, lock_name, device)
+        except (rs.StoreError, OSError):
+            # Unsafe lock metadata cannot authorize a historical classification.
+            return bool(prior_hashes)
+
+    def identities():
+        store._check()
+        rs._check_dir(fd, device)
+        _same_entry(store._fd, rid, fd)
+        if lock is not None:
+            rs._stat_file(lock, device)
+            _same_entry(fd, lock_name, lock)
+        elif lock_signature is not None:
+            rs.require(_signature(fd, lock_name, device) == lock_signature, 'ARTIFACT_CHANGED')
+
+    def read(name):
+        # Unknown/unsafe metadata is not typed capacity evidence. Bound the
+        # read before opening contents and charge each safe logical slot once.
+        try:
+            sig = _signature(fd, name, device)
+        except (rs.StoreError, OSError):
+            if name in charged:
+                raise _HistoryChanged('ARTIFACT_CHANGED') from None
+            return None
+        if name in charged and sig != charged[name]:
+            raise _HistoryChanged('ARTIFACT_CHANGED')
+        if not 0 < sig[5] <= limit:
+            return None
+        if name not in charged:
+            budget.add(sig[5])
+            charged[name] = sig
+        try:
+            raw = rs._read(fd, name, device, limit, sig[5])
+            rs.require(_signature(fd, name, device) == sig, 'ARTIFACT_CHANGED')
+        except (rs.StoreError, OSError):
+            raise _HistoryChanged('ARTIFACT_CHANGED') from None
+        observed[name] = sig
+        return raw
+
+    def old_manifest(manifest, digest):
+        if digest not in prior_hashes:
+            return
+        scope, _, _ = rs._manifest_header(manifest, rid)
+        rs.require(scope['run_kind'] == 'SYNTHETIC', 'MANIFEST_IDENTITY')
+        old_hashes.add(digest)
+
     try:
-        raw = rs._read(fd, 'run_manifest.json', device, rs.MAX_MANIFEST)
-        header = rs._loads(raw)
-        from tools import run_store_v3 as v3, run_store_v2 as v2
-        return (type(header) is dict and header.get('run_id') == rid and
-                header.get('manifest_version') == v3.VERSION and header.get('publication_state') == 'PUBLISHED' and
-                header.get('batch_contract') == v3.CONTRACT and header.get('capacity_profile') == v3.CAPACITY_PROFILE and
-                header.get('source') == v2.SOURCE and raw == rs._json_bytes(header))
-    except (rs.StoreError, OSError):
-        return False
+        identities()
+        marker = read('run_manifest.json')
+        if marker is not None:
+            try:
+                header = rs._loads(marker, limit)
+                if marker == rs._json_bytes(header, limit):
+                    digest = rs._digest(marker)
+                    if (_v3_header(header, rid, v3, v2) and
+                            (digest in prior_hashes or has_v7)):
+                        # A V3-shaped header is enough to refuse, not to admit.
+                        return True
+                    old_manifest(header, digest)
+            except errors:
+                pass
+        if prior_hashes and not set(prior_hashes) <= old_hashes:
+            # Prefer the original prepared manifest when marker evidence is
+            # missing, malformed or belongs to a different historical digest.
+            journal_raw = read('journal.json')
+            plan_raw = read('prepared.json')
+            if plan_raw is not None:
+                try:
+                    plan = rs._unseal(plan_raw, limit)
+                    manifest = plan['manifest']
+                    digest = rs._digest(rs._json_bytes(manifest, limit))
+                    if digest in prior_hashes:
+                        if _v3_header(manifest, rid, v3, v2) and journal_raw is not None:
+                            journal = v3._journal(rs._unseal(journal_raw, limit), rid)
+                            v3._parse_plan(plan_raw, journal)
+                            return True
+                        # Historical 1.0.0 proof uses the exact prior digest
+                        # and original sealed plan grammar, not current core.
+                        rs._keys(plan, 'stage manifest')
+                        rs.require(rs._match(plan['stage'], r'\.stage-[0-9a-f]{32}'), 'INVALID_STAGE')
+                        old_manifest(manifest, digest)
+                except errors:
+                    pass
+        # Unknown is intentionally protected, just like proven V3. A second
+        # snapshot's digest cannot be discharged by a different old header.
+        return not set(prior_hashes) <= old_hashes
+    finally:
+        try:
+            identities()
+            rs.require(all(_signature(fd, name, device) == sig for name, sig in observed.items()),
+                       'ARTIFACT_CHANGED')
+        except (rs.StoreError, OSError):
+            raise _HistoryChanged('ARTIFACT_CHANGED') from None
 
 
-def _read_run(store, rid, budget, *, with_v3=False, prior_published=False):
+def _read_run(store, rid, budget, *, with_v3=False, prior_hashes=()):
     try:
         fd = rs._open_dir(store._fd, rid, store._device)
     except (rs.StoreError, OSError):
+        rs.require(with_v3 or not prior_hashes, 'CATALOG_V3_OPT_IN_REQUIRED')
         return _unknown(rid, 'INVALID', 'UNSAFE_RUN_ENTRY')
+    charged = {}
+    guarded = False
+
+    def protect(locked=fd, lock=None):
+        nonlocal guarded
+        guarded = True
+        if not with_v3 and _v3_opt_in_hint(store, locked, rid, budget, prior_hashes, charged, lock=lock):
+            raise rs.StoreError('CATALOG_V3_OPT_IN_REQUIRED')
+
     try:
         marker = rs._exists(fd, 'run_manifest.json')
         if not marker and not rs._exists(fd, '.writer.lock'):
+            protect()
             return _unknown(rid, 'UNPUBLISHED_OR_INCOMPLETE', 'UNPUBLISHED_OR_INCOMPLETE')
         if with_v3:
             with store._locked_v3_run(rid, shared=True) as (locked, lock, recheck):
@@ -635,20 +780,45 @@ def _read_run(store, rid, budget, *, with_v3=False, prior_published=False):
                 return _published_row(store, rid, locked, lock, budget, with_v3=True, recheck=recheck)
         with store._locked_run(rid, shared=True) as (locked, lock):
             rs.require(_identity(locked) == _identity(fd), 'ARTIFACT_CHANGED')
-            return _published_row(store, rid, locked, lock, budget, prior_published=prior_published)
-    except CapacityError:
+            if prior_hashes:
+                protect(locked, lock)
+            try:
+                row = _published_row(store, rid, locked, lock, budget, prior_hashes=prior_hashes,
+                                     charged=charged)
+            except (CapacityError, _HistoryChanged):
+                raise
+            except (rs.StoreError, OSError, evidence.EvidenceError) as exc:
+                if not guarded and getattr(exc, 'code', None) != 'CATALOG_V3_OPT_IN_REQUIRED':
+                    protect(locked, lock)
+                raise
+            finally:
+                if prior_hashes:
+                    try:
+                        _same_entry(store._fd, rid, locked)
+                        rs._stat_file(lock, store._device)
+                        _same_entry(locked, '.writer.lock', lock)
+                        rs.require(all(_signature(locked, n, store._device) == sig
+                                       for n, sig in charged.items()), 'ARTIFACT_CHANGED')
+                    except (rs.StoreError, OSError):
+                        raise _HistoryChanged('ARTIFACT_CHANGED') from None
+            if not guarded and row['publication_status'] != 'PUBLISHED':
+                protect(locked, lock)
+            return row
+    except (CapacityError, _HistoryChanged):
         raise
     except rs.StoreError as exc:
         if exc.code in ('V3_ADMISSION_CAPACITY', 'V3_CAPACITY_LIMIT'):
             raise CapacityError('CATALOG_CAPACITY') from None
         if exc.code == 'CATALOG_V3_OPT_IN_REQUIRED':
             raise
+        if not guarded:
+            protect()
         if exc.code == 'RUN_BUSY':
-            if not with_v3 and _v3_opt_in_hint(fd, store._device, rid, prior_published):
-                raise rs.StoreError('CATALOG_V3_OPT_IN_REQUIRED') from None
             return _unknown(rid, 'BUSY', 'RUN_BUSY')
         return _unknown(rid, 'INVALID', 'RUN_UNVERIFIED')
     except (OSError, evidence.EvidenceError):
+        if not guarded:
+            protect()
         return _unknown(rid, 'INVALID', 'RUN_UNVERIFIED')
     finally:
         os.close(fd)
@@ -674,7 +844,7 @@ def _payload(rows, ignored):
             'row_reasons': dict(sorted(Counter(r['reason_code'] for r in rows).items()))}}
 
 
-def _scan(store, *, with_v3=False, prior_published=()):
+def _scan(store, *, with_v3=False, prior_hashes=None):
     candidates = []
     ignored = 0
     for name in rs._entries(store._fd, rs.MAX_ROOT_ENTRIES):
@@ -689,10 +859,16 @@ def _scan(store, *, with_v3=False, prior_published=()):
         if len(candidates) > MAX_ROWS:
             raise CapacityError('CATALOG_CAPACITY')
     collisions = Counter(x.casefold() for x in candidates)
+    # Prior ambiguity is independent of whether a run is still enumerable.
+    # Never let deletion, case collision or an unsafe entry bypass the guard.
+    if not with_v3 and prior_hashes:
+        names = set(candidates)
+        rs.require(all(rid in names and collisions[rid.casefold()] == 1
+                       for rid in prior_hashes), 'CATALOG_V3_OPT_IN_REQUIRED')
     budget = _Budget()
     rows = [_unknown(rid, 'INVALID', 'RUN_ID_COLLISION') if collisions[rid.casefold()] > 1
             else _read_run(store, rid, budget, with_v3=with_v3,
-                           prior_published=rid in prior_published) for rid in sorted(candidates)]
+                           prior_hashes=(prior_hashes or {}).get(rid, ())) for rid in sorted(candidates)]
     return _payload(rows, ignored)
 
 
@@ -957,19 +1133,29 @@ def build_catalog(report_root, *, recover=False, with_v3=False):
             slots = _slots(root, device, existing)
             rs.require(_coherent(slots) or not any(slots.values()) or recover,
                        'CATALOG_RECOVERY_REQUIRED')
-            prior_published = set()
+            prior_hashes = {}
             if not with_v3:
-                # Both valid snapshot slots are read even in explicit catalog
-                # pair recovery. Do not silently overwrite an admitted V7.
-                for slot in slots.values():
-                    if slot is None: continue
+                # Both proven snapshot generations matter in pair recovery.
+                # Pre-V7 rows have no version field: retain exact manifest
+                # digests only for the ambiguous synthetic unlinked rows.
+                seen = set()
+                for name, slot in slots.items():
+                    if slot is None or slot[0] in seen:
+                        continue
                     with rs._directory(existing, (slot[0],), device) as snapshot:
-                        old = rs._loads(rs._read(snapshot, JSON, device, MAX_OUTPUT), MAX_OUTPUT)
+                        value = _snapshot(snapshot, device)
+                        rs.require(value[0] == slot[0] and value[1 if name == JSON else 2] == slot[1],
+                                   'ARTIFACT_CHANGED')
+                        _same_entry(existing, slot[0], snapshot)
+                    seen.add(slot[0])
+                    old = rs._loads(value[1], MAX_OUTPUT)
                     for row in old['rows']:
                         rs.require(row['portal_generation'] != portal._V7_GENERATION,
                                    'CATALOG_V3_OPT_IN_REQUIRED')
-                        if row['publication_status'] == 'PUBLISHED': prior_published.add(row['run_id'])
-            value = _encoded(_scan(store, with_v3=with_v3, prior_published=prior_published))
+                        if (row['publication_status'] == 'PUBLISHED' and row['run_kind'] == 'SYNTHETIC' and
+                                row['portal_generation'] is None):
+                            prior_hashes.setdefault(row['run_id'], set()).add(row['manifest_sha256'])
+            value = _encoded(_scan(store, with_v3=with_v3, prior_hashes=prior_hashes))
             # Validate our complete payload using exactly the snapshot reader.
             rs.require(_decode(value[1]) == value, 'INVALID_CATALOG')
             check()

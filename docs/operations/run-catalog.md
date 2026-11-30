@@ -409,3 +409,40 @@ sync is not success. Explicit catalog recovery repairs the catalog pair,
 not the V3 Store. Real native producer qualification, deployment, persistent
 filesystem durability, maximum load and browser `file://` acceptance remain
 separate release QA; this offline synthetic source is not live authorization.
+
+### V7 admission protection when historical version evidence is missing
+
+A catalog built with `--with-v3` may contain an admitted synthetic run
+whose portal has not yet been generated. The existing version 1 catalog row
+contains the manifest digest but not the Store manifest version. Without
+`--with-v3`, a rebuild or `--recover` refuses with
+`CATALOG_V3_OPT_IN_REQUIRED` if a currently referenced verified snapshot
+contains V7 or an unlinked PUBLISHED synthetic history row whose original
+1.0.0 manifest cannot be safely proven. Both valid stable slot snapshots
+are considered during mixed-pair recovery. Removing a run, losing its
+marker/plan, an unsafe entry, collision or unavailable version evidence
+while busy cannot silently erase this protection. The prior stable slots
+and their immutable snapshots remain unchanged; a missing slot is not filled.
+
+This narrow compatibility exception can also affect an old synthetic
+unlinked run if its historical version evidence was lost. A matching
+canonical old manifest or original sealed prepared manifest still permits
+the existing old-version behavior, including normal unlinked failure
+statuses. Healthy old runs and verified V1-V6 generations retain their
+original behavior. The digest is not a recoverable version number.
+
+After confirming the approved private report root and intentionally
+accepting current revalidation of mixed history, use the appropriate
+explicit command (choose normal rebuild or pair recovery):
+
+```sh
+python -B -m tools.run_catalog --report-root APPROVED_ROOT --with-v3
+python -B -m tools.run_catalog --report-root APPROVED_ROOT --recover --with-v3
+python -B -m tools.run_catalog --report-root APPROVED_ROOT --check
+```
+
+An explicit rebuild verifies current Store data; a damaged or busy run
+is not made available by old metadata, and a removed run may disappear
+from the new catalog. Old immutable snapshots are retained. No command
+repairs the Store, starts a scan, or revives a historical link. The check
+command validates only the existing catalog pair, not current run freshness.
