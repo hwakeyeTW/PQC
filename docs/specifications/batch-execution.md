@@ -189,10 +189,9 @@ jump effective proof and raw/source drift detection. The `-G` proof child
 has a fixed minimal environment, does not inherit the caller's environment,
 does not send any variables and does not read or write known_hosts contents.
 HashKnownHosts does not authorize a host-key policy downgrade or any write.
-Unapproved `GSSAPIAuthentication` is rejected for all values and keyword
-case variants, including in `-o`, Includes and inactive Host blocks; it is
-not ignored or normalized to `no`. Configurations containing it, including
-otherwise valid stock configurations, remain outside the admitted syntax.
+The earlier B blanket rejection of `GSSAPIAuthentication` is superseded
+only by the restricted T1 contract below; unsupported values and all
+unqualified transport modes remain denied.
 The two prior same-package stock defects are covered by real `-G` comparison
 with the validated snapshot. The OL9 engineering route is tested using
 synthetic typed RPM metadata through a real bounded local process and the
@@ -828,3 +827,64 @@ This restricted private synthetic workflow changes no legacy V1/V2/default
 entry or public API, transport or CLI, and does not qualify live dispatch.
 Actual Controller, OL versions, real transport/FS/load and offline deployment
 verification remain in #28.
+
+## T1: restricted enterprise SSH configuration compatibility (#8)
+
+Owner-approved specification: Issue #8, comment 7273445382, sections 2-6
+(AC-T1-1 through AC-T1-3). This is recognition and effective-configuration
+validation only, not a transport or authentication qualification.
+
+- For all existing raw SSH argument groups and validated explicit/implicit
+  configuration sources (including Includes and inactive Host blocks),
+  `GSSAPIAuthentication` admits only native yes/no;
+  `GSSAPIDelegateCredentials`, `ForwardAgent` and `UpdateHostKeys` admit
+  only no. The native destination and each jump dump must contain exactly
+  one value for each of these four fields; yes/true and no/false are the
+  admitted effective boolean forms, with the last three required false.
+  Missing, unknown, duplicate or unsafe fields deny. No directive is
+  stripped or overridden to obtain a successful proof; native first-set,
+  Host and Match final semantics, original limits and scan-only no-mux
+  normalization are retained. No tickets or authentication data are read.
+- `ProxyCommand` admits only literal `none` or the exact ASCII tokens
+  `/usr/bin/sss_ssh_knownhostsproxy -p %p %h` (space normalization only;
+  the existing config token whitespace handling is retained). No shell,
+  expansion, quoting within the command, escaping, alternative binary,
+  extra arguments or caller-supplied qualification. Raw outer argument
+  grouping is not part of the command value. Source and raw/consumed argv
+  declarations are checked before proof. Conflicting proxy declarations,
+  or a ProxyCommand/ProxyJump mixture other than all-none, deny even in
+  inactive blocks; this conservative rule makes no unproved first-set or
+  hop inference. Existing standalone ProxyJump proof is unchanged.
+- A matching SSSD shape is inspected only at the fixed binary path, with
+  trusted OL9 directory/file ownership, no symlink or additional hardlink,
+  exact 0755 mode, no file capability, and a nonempty file of at most
+  16 MiB. Reuse the fixed read-only RPM owner query and trusted OS/RPM/DB
+  identity checks; for this helper alone admit `sssd-common`, Oracle
+  America, matching architecture, bounded numeric version, EL9 release,
+  matching SSSD source RPM and supported SHA-256/384/512 file digest and
+  exact size. Bound metadata to 128 KiB/1025 lines and the existing five
+  second/remaining guard budget. Verify binary, RPM/DB and config source
+  identities again; there is no cached SSSD qualification. These are local
+  metadata checks, not package-signature/remote attestation or runtime
+  safety evidence. Untrusted inputs deny `SSSD_PROXY_UNVERIFIED`; matched
+  and metadata-verified shapes still deny `SSSD_PROXY_UNQUALIFIED` (rc4)
+  before native SSH proof or helper execution. Drift denies. No direct
+  fallback, known_hosts/cache/ticket acquisition, SSSD invocation or IPC
+  qualification. See the upstream [SSSD helper manual](https://manpages.debian.org/testing/sssd-common/sss_ssh_knownhostsproxy.1.en.html)
+  for possible connection and known-host cache side effects.
+- Static validation of the entire batch precedes native proof; retained
+  bindings and source drift are checked before proof at the S1 and staged
+  worker recheck boundaries. Effective output may not admit any proxy
+  command other than none, or a conflicting jump when none is declared.
+  A failed effective proof forbids subsequent proof/transport; it is not
+  claimed to be a zero-child preflight rejection. Independent bounded
+  trusted metadata acquisition is not a native proof or transport child.
+  Scope, host/port/hop validation, host-key checks, Include and no-mux
+  safeguards, public --execute and all original live hard-denial gates
+  remain. Error reasons do not disclose source or raw command data.
+
+Engineering tests use synthetic sources/RPM records and the approved
+isolated native client `-G` only. No actual OL9 helper execution, installed
+Controller configuration, GSSAPI authentication, NSS/SSSD IPC, transport,
+known-host write safety or remote cleanup is qualified. T2 and Q2-B remain
+separately authorized work; real transport and #28 remain HOLD/NOT_READY.
