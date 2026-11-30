@@ -217,7 +217,7 @@ def test_no_public_live_contract(native):
     assert len(batch._scope.PUBLIC_FIELDS) == 12
 
 
-def test_native_boundary_instrumentation_without_openssh_proof(native, monkeypatch):
+def test_native_boundary_instrumentation_without_openssh_proof(native, snapshot_consumer, monkeypatch):
     source, calls, request, _, marker, trap = native
     exe = trap()
     monkeypatch.setenv('PATH', str(Path(exe).parent) + ':' + os.environ['PATH'])
@@ -231,10 +231,9 @@ def test_native_boundary_instrumentation_without_openssh_proof(native, monkeypat
         pass
     assert marker.read_text() == 'TRIGGERED'
     marker.unlink()
-    # Only the unavailable OpenSSH effective-config proof is substituted in
-    # this structural witness. Native connection option consumption, argv
-    # construction, all-target guard and _run boundary are real.
-    monkeypatch.setattr(batch, '_effective_ssh', lambda argv, fingerprint: ('SYNTHETIC_ONLY',))
+    # The synthetic -G reader consumes the real private snapshot; a bare
+    # fabricated comparison digest can no longer authorize a final witness.
+    # Native option consumption, argv construction and _run guard are real.
     ctx._preflight()
     original = ctx._bound[A]
     seen = []
@@ -346,6 +345,7 @@ def snapshot_consumer(monkeypatch):
                         or original_access(p, *a, **kw))
     monkeypatch.setattr(batch.shutil, 'which', lambda exe, *a, **kw: '/usr/bin/ssh'
                         if exe in ('ssh', '/usr/bin/ssh') else original_which(exe, *a, **kw))
+    monkeypatch.setattr(batch, '_ssh_binary_identity', lambda binary: ('SYNTHETIC_BINARY_ONLY',))
     calls = []
     controls = {'before': lambda i: None, 'after': lambda i: None, 'error': None}
 
@@ -514,8 +514,9 @@ def test_snapshot_creation_failure_is_closed(snapshot_source, snapshot_consumer,
 
     def deny(path, flags, *args, **kwargs):
         p = Path(path)
-        if p.name == 'config' and p.parent.name.startswith('pqc-ssh-'):
-            paths.append(p.parent)
+        parent = Path(os.readlink(f'/proc/self/fd/{kwargs["dir_fd"]}')) if kwargs.get('dir_fd') is not None else p.parent
+        if p.name == 'config' and parent.name.startswith('pqc-ssh-'):
+            paths.append(parent)
             raise PermissionError('synthetic creation failure')
         return original(path, flags, *args, **kwargs)
 
@@ -529,6 +530,7 @@ def test_snapshot_creation_failure_is_closed(snapshot_source, snapshot_consumer,
 def test_snapshot_cleanup_failure_discards_completed_proof(snapshot_source, snapshot_consumer, monkeypatch):
     source, argv = snapshot_source
     calls, _ = snapshot_consumer
+    monkeypatch.setattr(batch, '_SNAPSHOT_POISONED', False)
     original = batch.tempfile.TemporaryDirectory.cleanup
 
     def fail_after_cleanup(directory):
@@ -1744,3 +1746,304 @@ def test_transport_t1_late_raw_policy_denial(native, snapshot_consumer, monkeypa
     conn = ctx._bound[A]; conn.set_option('ssh_extra_args', '-o UpdateHostKeys=yes')
     with pytest.raises(batch.Denied) as exc: ctx._boundary(A)
     assert exc.value.code == 4 and len(calls) == 4 and not marker.exists()
+
+
+@pytest.mark.parametrize('chain', ['none', 'jumpuser@jump.example.invalid:2201',
+    'jumpuser@jump-one.example.invalid:2201,jump-two.example.invalid:2202'])
+def test_transport_t2a_native_same_snapshot_terminal(native, native_client, monkeypatch, chain):
+    from ansible.plugins.connection import ssh
+    source, provider_calls, request, cfg, marker, _ = native
+    _, calls = native_client
+    part = cfg.parent / 'included.conf'
+    part.write_text('Host *\nGSSAPIAuthentication no\n')
+    cfg.write_text(f'Include {part}\n' + cfg.read_text())
+    original_bytes = cfg.read_bytes(), part.read_bytes()
+    overrides = {h: {'ansible_ssh_common_args': f'-o ProxyJump={chain}'} for h in (A,B)}
+    ctx = batch._Context(source(overrides=overrides), request())
+    witness = batch._terminal_snapshot_witness
+    seen, actual = [], []
+    command = batch._scope.bounded_command
+    def capture(argv, env, **limits):
+        if argv[:2] == [str(_TEST_NATIVE_CLIENT), '-G']:
+            path = Path(argv[argv.index('-F')+1])
+            actual.append((path, batch._node_id(path.stat(), True), path.read_bytes()))
+        return command(argv, env, **limits)
+    monkeypatch.setattr(batch._scope, 'bounded_command', capture)
+    def terminal(binding, expected):
+        n = 1 if chain == 'none' else len(chain.split(',')) + 1
+        last = calls[-n:]
+        path = Path(binding.snapshot)
+        assert binding.argv[0] == b'/usr/bin/ssh' and binding.argv.count(b'-F') == 1
+        assert binding.argv[1:-1] == tuple(os.fsencode(x) for x in last[0][0])
+        assert os.fsencode(cfg) not in binding.argv and all(c[1] == path for c in last)
+        assert binding.snapshot.active and path.is_file()
+        assert all((p, identity, raw) == (path, batch._node_id(path.stat(), True), path.read_bytes())
+                   for p, identity, raw in actual[-n:])
+        assert binding.hop_status == ('NOT_APPLICABLE' if n == 1 else 'SSH_PROXYJUMP_CONSUMPTION_UNQUALIFIED')
+        binding.snapshot.check()
+        for _, _, fields in last:
+            _assert_no_mux(fields)
+        witness(binding, expected)
+        with pytest.raises(batch.Denied):
+            witness(binding, expected)
+        seen.append(binding)
+    monkeypatch.setattr(batch, '_terminal_snapshot_witness', terminal)
+    monkeypatch.setattr(ssh.Connection, '_run', lambda *a, **k: pytest.fail('original _run'))
+    ctx._preflight()
+    with pytest.raises(batch.Denied) as exc:
+        ctx._boundary(A)
+    assert exc.value.reason == 'LIVE_NOT_AVAILABLE' and len(seen) == 1
+    assert not Path(seen[0].snapshot).parent.exists() and not seen[0].snapshot.active
+    with pytest.raises(batch.Denied):
+        seen[0].check()
+    assert (cfg.read_bytes(), part.read_bytes()) == original_bytes
+    assert provider_calls() == [['--list']] and not marker.exists()
+
+
+@pytest.mark.parametrize('mutation', ['content', 'restored-content', 'substitution', 'include-extra', 'argv', 'false-evidence'])
+def test_transport_t2a_snapshot_drift_before_witness(snapshot_source, snapshot_consumer, monkeypatch, mutation):
+    source, argv = snapshot_source
+    calls, _ = snapshot_consumer
+    with batch._proved_ssh(argv, batch._config(str(source))) as binding:
+        path = Path(binding.snapshot)
+        if mutation == 'content':
+            path.write_bytes(path.read_bytes() + b'# changed\n')
+        elif mutation == 'restored-content':
+            raw = path.read_bytes(); path.write_bytes(raw + b'# changed\n'); path.write_bytes(raw)
+        elif mutation == 'substitution':
+            raw = path.read_bytes(); path.unlink(); path.write_bytes(raw); path.chmod(0o600)
+        elif mutation == 'include-extra':
+            (path.parent / 'empty-unproved.conf').write_text('Host *\n')
+        elif mutation == 'argv':
+            binding.argv = (*binding.argv[:-2], b'drift.example.invalid', binding.argv[-1])
+        with pytest.raises(batch.Denied):
+            batch._terminal_snapshot_witness(binding, ('false',) if mutation == 'false-evidence' else binding.evidence)
+        assert not binding.used and len(calls) == 3
+    assert not path.parent.exists()
+
+
+def test_transport_t2a_sticky_cleanup(snapshot_source, snapshot_consumer, monkeypatch):
+    source, argv = snapshot_source
+    calls, _ = snapshot_consumer
+    original = batch.tempfile.TemporaryDirectory.cleanup
+    monkeypatch.setattr(batch, '_SNAPSHOT_POISONED', False)
+    def cleanup(directory):
+        original(directory)
+        raise OSError('synthetic failure')
+    monkeypatch.setattr(batch.tempfile.TemporaryDirectory, 'cleanup', cleanup)
+    fp = batch._config(str(source))
+    with pytest.raises(batch.Denied) as exc:
+        batch._effective_ssh(argv, fp)
+    assert exc.value.reason == 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED'
+    assert batch._SNAPSHOT_POISONED and len(calls) == 3
+    monkeypatch.setattr(batch.tempfile.TemporaryDirectory, 'cleanup', original)
+    with pytest.raises(batch.Denied) as exc:
+        batch._effective_ssh(argv, fp)
+    assert exc.value.reason == 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED' and len(calls) == 3
+    assert all(not c[1].parent.exists() for c in calls)
+
+
+def test_transport_t2a_worker_lifetime(native, native_client, tmp_path, monkeypatch):
+    from ansible.plugins.connection import ssh
+    source, provider_calls, request, cfg, marker, _ = native
+    _, calls = native_client
+    ctx = batch._Context(source(overrides={h: {PKG: True} for h in (A,B)}),
+                         request(**{f:f == PKG for f in batch._COLLECTORS}))
+    witness = batch._terminal_snapshot_witness
+    parent = os.getpid()
+    seen = []
+    def terminal(binding, expected):
+        witness(binding, expected)
+        if os.getpid() != parent:
+            assert binding.argv[0] == b'/usr/bin/ssh' and os.fsencode(cfg) not in binding.argv
+            assert tuple(os.fsencode(x) for x in calls[-2][0]) == binding.argv[1:-1]
+            assert all(c[1] == Path(binding.snapshot) for c in calls[-2:])
+            seen.append(binding)
+    monkeypatch.setattr(batch, '_terminal_snapshot_witness', terminal)
+    monkeypatch.setattr(ssh.Connection, '_run', lambda *a, **k: pytest.fail('original _run'))
+    monkeypatch.setattr(batch, '_restricted_connection', lambda name: 'CONNECTED')
+    def adapter(name):
+        assert len(seen) == 1 and seen[0].used
+        seen[0].snapshot.check()
+        (tmp_path / f'witness-{name}').write_text(str(seen[0].snapshot))
+        return {'state':'COLLECTED','reason_code':'COLLECTED','rc':0,'collection_ids':[]}
+    monkeypatch.setattr(batch, '_passive_adapters', lambda: {PKG: adapter})
+    rc, manifest = batch.execute_batch(ctx)
+    assert rc == 0 and batch.validate_terminal_manifest(manifest, rc) is None
+    assert [h['host_state'] for h in manifest['hosts']] == ['COMPLETE','COMPLETE']
+    for name in (A,B):
+        assert not Path((tmp_path / f'witness-{name}').read_text()).parent.exists()
+    assert not marker.exists() and provider_calls() == [['--list']]
+
+
+def test_transport_t2a_different_snapshot_substitution(snapshot_source, snapshot_consumer):
+    source, argv = snapshot_source
+    fp = batch._config(str(source))
+    with batch._proved_ssh(argv, fp) as first:
+        with batch._proved_ssh(argv, fp) as second:
+            assert first.evidence == second.evidence and first.snapshot != second.snapshot
+            with pytest.raises(batch.Denied):
+                batch._terminal_snapshot_witness(first, first.evidence)
+            original = second.snapshot
+            second.snapshot = first.snapshot
+            second.argv = tuple(os.fsencode(first.snapshot) if x == os.fsencode(original) else x
+                                for x in second.argv)
+            with pytest.raises(batch.Denied):
+                batch._terminal_snapshot_witness(second, second.evidence)
+            assert not second.used
+        assert not Path(original).parent.exists()
+        batch._terminal_snapshot_witness(first, first.evidence)
+    assert not Path(first.snapshot).parent.exists()
+
+
+def test_transport_t2a_implicit_final(native, native_client, tmp_path, monkeypatch):
+    from ansible.plugins.connection import ssh
+    source, provider_calls, request, _, marker, _ = native
+    _, calls = native_client
+    user, system = tmp_path/'user-ssh', tmp_path/'system-ssh'
+    user.mkdir(mode=0o700); system.mkdir(mode=0o700)
+    _qualified_test_roots(monkeypatch, user, system)
+    (user/'config').write_text('Include 10.conf\nHost *\nControlMaster auto\n')
+    (user/'10.conf').write_text('Host *\nPort 2233\nGSSAPIAuthentication no\n')
+    (system/'ssh_config').write_text('Host *\nPort 2244\nBatchMode yes\nUpdateHostKeys no\n'
+                                     'StrictHostKeyChecking yes\nConnectTimeout 10\nMatch final all\nSendEnv LANG\n')
+    overrides = {h: {'ansible_ssh_args': '-C -o ControlMaster=auto -o ControlPersist=60s',
+                     'ansible_ssh_common_args': ''} for h in (A,B)}
+    ctx = batch._Context(source(overrides=overrides), request())
+    original = batch._terminal_snapshot_witness
+    seen = []
+    def terminal(binding, expected):
+        assert b'-F' not in binding.raw and binding.argv[:2] == (b'/usr/bin/ssh', b'-F')
+        assert binding.argv[1:-1] == tuple(os.fsencode(x) for x in calls[-1][0])
+        assert Path(binding.snapshot) == calls[-1][1] and calls[-1][2]['port'] == ['2233']
+        binding.snapshot.check()
+        original(binding, expected); seen.append(binding)
+    monkeypatch.setattr(batch, '_terminal_snapshot_witness', terminal)
+    monkeypatch.setattr(ssh.Connection, '_run', lambda *a, **k: pytest.fail('original _run'))
+    ctx._preflight()
+    with pytest.raises(batch.Denied) as exc:
+        ctx._boundary(B)
+    assert exc.value.reason == 'LIVE_NOT_AVAILABLE' and len(seen) == 1
+    assert not Path(seen[0].snapshot).parent.exists() and not marker.exists()
+    assert provider_calls() == [['--list']]
+
+
+def test_transport_t2a_late_other_host_source_drift(native, snapshot_consumer, tmp_path, monkeypatch):
+    from ansible.plugins.connection import ssh
+    source, provider_calls, request, cfg, marker, _ = native
+    calls, controls = snapshot_consumer
+    later = tmp_path/'later.conf'; later.write_bytes(cfg.read_bytes())
+    ctx = batch._Context(source(overrides={B: {'ansible_ssh_args': f'-F {later}'}}), request())
+    monkeypatch.setattr(ssh.Connection, '_run', lambda *a, **k: pytest.fail('original _run'))
+    monkeypatch.setattr(batch, '_terminal_snapshot_witness', lambda *a: pytest.fail('late host bypass'))
+    ctx._preflight()
+    controls['after'] = lambda i: later.write_bytes(later.read_bytes() + b'# drift\n') if i == 9 else None
+    with pytest.raises(batch.Denied) as exc:
+        ctx._boundary(A)
+    assert exc.value.reason == 'CONNECTION_CONTEXT_DRIFT' and len(calls) == 10
+    assert not marker.exists() and all(not c[1].parent.exists() for c in calls)
+    assert provider_calls() == [['--list']]
+
+
+@pytest.mark.parametrize('failure', ['exception', 'timeout'])
+def test_transport_t2a_final_cleanup(snapshot_source, snapshot_consumer, failure):
+    source, argv = snapshot_source
+    calls, _ = snapshot_consumer
+    exc = RuntimeError('synthetic') if failure == 'exception' else batch._Deadline()
+    with pytest.raises(type(exc)) as error:
+        with batch._proved_ssh(argv, batch._config(str(source))) as binding:
+            batch._terminal_snapshot_witness(binding, binding.evidence)
+            raise exc
+    assert error.value is exc and len(calls) == 3
+    assert not Path(binding.snapshot).parent.exists() and not binding.snapshot.active
+    assert batch._FINAL_BINDING.get() is None
+
+
+def test_transport_t2a_staged_recheck_same_snapshot(native, native_client, monkeypatch):
+    # Exercise the actual native plugin's raw-command construction and
+    # worker verification closure, without a real stage or SSH transport.
+    from types import SimpleNamespace
+    from ansible.executor.task_executor import TaskExecutor
+    from ansible.plugins.connection import ssh
+    source, provider_calls, request, cfg, marker, _ = native
+    _, calls = native_client
+    ctx = batch._Context(source(), request()); ctx._preflight()
+    conn = ctx._bound[A]
+    task = SimpleNamespace(action='ansible.builtin.raw', delegate_to=None, loop=None,
+                           run_once=False, no_log=True, _uuid='dummy-stage')
+    executor = SimpleNamespace(_host=SimpleNamespace(name=A), _task=task)
+    monkeypatch.setattr(TaskExecutor, '_get_connection', lambda *a: conn)
+    monkeypatch.setattr(ssh.Connection, '_run', lambda *a, **k: pytest.fail('original _run'))
+    witness = batch._terminal_snapshot_witness
+    seen = []
+    def terminal(binding, expected):
+        witness(binding, expected); seen.append(binding)
+    monkeypatch.setattr(batch, '_terminal_snapshot_witness', terminal)
+    monkeypatch.setattr(batch, '_PlatformWorker', lambda name, uuid, end, lease, verify, flags:
+                        SimpleNamespace(verify=verify))
+    def collect(name, flags, registry):
+        binding, = seen
+        assert binding.used and Path(binding.snapshot).exists()
+        for _ in range(2):
+            with batch._deadline(batch._GUARD_SECONDS):
+                batch._PLATFORM_WORKER.get().verify()
+            assert calls[-1][1] == Path(binding.snapshot) == calls[-2][1]
+            binding.snapshot.check()
+        return {'synthetic': True}
+    with batch._worker_boundary(ctx, A, {}, collect=collect,
+                               staged=('dummy-stage', time.monotonic()+60, None)):
+        actual = TaskExecutor._get_connection(executor, {}, None, 'ssh')
+        rc, out, err = actual.exec_command(batch.COMMAND, sudoable=False)
+        assert rc == 0 and not err and json.loads(out) == {'synthetic': True}
+    assert len(seen) == 1 and not Path(seen[0].snapshot).parent.exists()
+    assert not marker.exists() and provider_calls() == [['--list']]
+
+
+def test_transport_t2a_late_binary_resolution_zero_proof(native, snapshot_consumer, monkeypatch):
+    source, provider_calls, request, _, marker, _ = native
+    calls, _ = snapshot_consumer
+    original = batch._fixed_ssh
+    def fixed(argv):
+        if argv[0] == b'ssh':
+            raise batch.Denied(3, 'OPENSSH_EFFECTIVE_CONFIG_UNAVAILABLE')
+        return original(argv)
+    monkeypatch.setattr(batch, '_fixed_ssh', fixed)
+    ctx = batch._Context(source(overrides={A: {'ansible_ssh_executable': '/usr/bin/ssh'},
+                                           B: {'ansible_ssh_executable': 'ssh'}}), request())
+    with pytest.raises(batch.Denied) as exc:
+        ctx._preflight()
+    assert exc.value.reason == 'OPENSSH_EFFECTIVE_CONFIG_UNAVAILABLE'
+    assert calls == [] and not ctx._bound and not ctx._proofs and not marker.exists()
+    assert provider_calls() == [['--list']]
+
+
+@pytest.mark.parametrize('drift', ['raw', 'actual'])
+def test_transport_t2a_worker_argv_drift(native, snapshot_consumer, monkeypatch, drift):
+    from types import SimpleNamespace
+    from ansible.executor.task_executor import TaskExecutor
+    from ansible.plugins.connection import ssh
+    source, provider_calls, request, _, marker, _ = native
+    calls, _ = snapshot_consumer
+    ctx = batch._Context(source(), request()); ctx._preflight()
+    conn = ctx._bound[A]
+    task = SimpleNamespace(action='ansible.builtin.raw', delegate_to=None, loop=None, run_once=False)
+    executor = SimpleNamespace(_host=SimpleNamespace(name=A), _task=task)
+    monkeypatch.setattr(TaskExecutor, '_get_connection', lambda *a: conn)
+    monkeypatch.setattr(ssh.Connection, '_run', lambda *a, **k: pytest.fail('original _run'))
+    monkeypatch.setattr(batch, '_terminal_snapshot_witness', lambda *a: pytest.fail('unexpected witness'))
+    if drift == 'raw':
+        conn.set_option('ssh_extra_args', '-o GSSAPIAuthentication=yes')
+    else:
+        build = conn._build_command
+        builds = []
+        def changed(*args, **kwargs):
+            argv = list(build(*args, **kwargs)); builds.append(True)
+            if len(builds) == 2:
+                argv[-2] = b'drift.example.invalid'
+            return argv
+        conn._build_command = changed
+    with batch._worker_boundary(ctx, A, {}, collect=lambda *a: pytest.fail('unexpected collector')):
+        actual = TaskExecutor._get_connection(executor, {}, None, 'ssh')
+        with pytest.raises(batch.Denied):
+            actual.exec_command(batch.COMMAND, sudoable=False)
+    assert len(calls) == 4 and not marker.exists() and provider_calls() == [['--list']]

@@ -979,55 +979,133 @@ def _transport_proxy_gate(closure, options):
         raise Denied(4, 'SSSD_PROXY_UNQUALIFIED')
 
 
+# Private process-local stop, including a failed or unconfirmed cleanup.
+# A new Context or proof must not clear it. Worker failure still goes through
+# the existing native result/ledger stop; no transport is enabled here.
+_SNAPSHOT_POISONED = False
+_FINAL_BINDING = contextvars.ContextVar('_pqc_final_snapshot_binding', default=None)
+
+
+class _SnapshotPath(str):
+    """Pinned private closure, valid only inside its owning context."""
+    def __new__(cls, path, fd, files, logical):
+        obj = super().__new__(cls, str(path))
+        obj.fd = fd
+        obj.directory = path.parent
+        obj.identity = _node_id(os.fstat(fd), True)
+        obj.files = files
+        obj.logical = logical
+        obj.active = True
+        return obj
+
+    def check(self):
+        require(self.active and not _SNAPSHOT_POISONED, 4, 'SSH_CONFIG_SNAPSHOT_UNAVAILABLE')
+        try:
+            require(_node_id(self.directory.lstat(), True) == self.identity
+                    == _node_id(os.fstat(self.fd), True)
+                    and set(os.listdir(self.fd)) == set(self.files),
+                    4, 'SSH_CONFIG_SNAPSHOT_DRIFT')
+            for name, (identity, raw) in self.files.items():
+                before = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+                require(_node_id(before, True) == identity, 4, 'SSH_CONFIG_SNAPSHOT_DRIFT')
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                with os.fdopen(os.open(name, flags, dir_fd=self.fd), 'rb') as stream:
+                    require(_node_id(os.fstat(stream.fileno()), True) == identity
+                            and stream.read(len(raw) + 1) == raw
+                            and _node_id(os.fstat(stream.fileno()), True) == identity
+                            and _node_id(os.stat(name, dir_fd=self.fd, follow_symlinks=False), True) == identity,
+                            4, 'SSH_CONFIG_SNAPSHOT_DRIFT')
+            require(_node_id(self.directory.lstat(), True) == self.identity
+                    == _node_id(os.fstat(self.fd), True), 4, 'SSH_CONFIG_SNAPSHOT_DRIFT')
+        except (OSError, ValueError):
+            raise Denied(4, 'SSH_CONFIG_SNAPSHOT_DRIFT') from None
+
+
 @contextlib.contextmanager
 def _validated_snapshot(path, fingerprint):
-    try:
-        closure = _ConfigClosure(path)
-    except (OSError, UnicodeError, ValueError):
-        raise Denied(4, 'SSH_CONFIG_UNVERIFIED') from None
+    global _SNAPSHOT_POISONED
+    require(not _SNAPSHOT_POISONED, 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
+    closure = _config_closure(path)
     require(closure.fingerprint == fingerprint, 4, 'CONNECTION_CONTEXT_DRIFT')
     try:
         temporary = tempfile.TemporaryDirectory(prefix='pqc-ssh-', dir='/tmp')
     except OSError:
         raise Denied(4, 'SSH_CONFIG_SNAPSHOT_ERROR') from None
+    fd = None
+    directory = Path(temporary.name)
+    original_dir = None
+    snapshot_binding = None
     try:
         try:
-            directory = Path(temporary.name); ds = directory.lstat()
+            ds = directory.lstat()
+            original_dir = _node_id(ds)
             require(directory.resolve(strict=True) == directory and stat.S_ISDIR(ds.st_mode)
                     and stat.S_IMODE(ds.st_mode) == 0o700 and ds.st_uid == os.geteuid(),
                     4, 'SSH_CONFIG_SNAPSHOT_ERROR')
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            require(_node_id(os.fstat(fd)) == original_dir, 4, 'SSH_CONFIG_SNAPSHOT_ERROR')
             snapshot = directory / 'config'
             names = {node: directory / ('source-%02d.conf' % i) for i, node in enumerate(closure.files)}
             if not closure.overlay and len(closure.roots) == 1 and closure.roots[0] is not None:
                 names[closure.roots[0]] = snapshot
-            def write(p, raw):
+            files, logical = {}, []
+            def write(p, raw, plan):
                 flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-                with os.fdopen(os.open(p, flags, 0o600), 'w+b') as f:
+                with os.fdopen(os.open(p.name, flags, 0o600, dir_fd=fd), 'w+b') as f:
                     fs = os.fstat(f.fileno())
                     require(stat.S_ISREG(fs.st_mode) and stat.S_IMODE(fs.st_mode) == 0o600
                             and fs.st_uid == os.geteuid() and fs.st_nlink == 1, 4, 'SSH_CONFIG_SNAPSHOT_ERROR')
                     require(f.write(raw) == len(raw), 4, 'SSH_CONFIG_SNAPSHOT_ERROR')
                     f.flush(); f.seek(0); require(f.read(len(raw)+1) == raw, 4, 'SSH_CONFIG_SNAPSHOT_ERROR')
+                    identity = _node_id(os.fstat(f.fileno()), True)
+                    require(identity == _node_id(os.stat(p.name, dir_fd=fd, follow_symlinks=False), True),
+                            4, 'SSH_CONFIG_SNAPSHOT_ERROR')
+                    files[p.name] = (identity, raw)
+                    logical.append((p.name, plan))
             for node, parts in closure.files.items():
-                data = []
+                data, plan = [], []
                 for part in parts:
                     if isinstance(part, bytes):
-                        data.append(part)
+                        data.append(part); plan.append(part)
                     else:
-                        children = [os.fsencode(names[x]) for x in part[1] if x is not None]
-                        data.append(b'Include ' + (b' '.join(children) if children else os.fsencode(directory/'empty-*')) + b'\n')
-                write(names[node], b''.join(data))
+                        children = [names[x] for x in part[1] if x is not None]
+                        data.append(b'Include ' + (b' '.join(os.fsencode(x) for x in children)
+                                    if children else os.fsencode(directory/'empty-*')) + b'\n')
+                        plan.append(('include', tuple(x.name for x in children)))
+                write(names[node], b''.join(data), tuple(plan))
             if snapshot not in names.values():
-                roots = [os.fsencode(names[x]) for x in closure.roots if x is not None]
-                write(snapshot, _NO_MUX_CONFIG + b''.join(b'Include ' + p + b'\n' for p in roots))
+                roots = [names[x] for x in closure.roots if x is not None]
+                write(snapshot, _NO_MUX_CONFIG + b''.join(b'Include ' + os.fsencode(p) + b'\n' for p in roots),
+                      (_NO_MUX_CONFIG, ('roots', tuple(p.name for p in roots))))
+            snapshot_binding = _SnapshotPath(snapshot, fd, files,
+                hashlib.sha256(repr((fingerprint, logical)).encode('ascii')).hexdigest())
+            snapshot_binding.check()
         except (OSError, ValueError):
             raise Denied(4, 'SSH_CONFIG_SNAPSHOT_ERROR') from None
-        yield str(snapshot)
+        yield snapshot_binding
     finally:
+        if snapshot_binding is not None:
+            snapshot_binding.active = False
         try:
+            # Do not recursively delete a substituted directory. TemporaryDirectory
+            # owns a finalizer too; detach it on identity failure to prevent a retry.
+            require(original_dir is not None and _node_id(directory.lstat()) == original_dir
+                    and (fd is None or _node_id(os.fstat(fd)) == original_dir)
+                    and shutil.rmtree.avoids_symlink_attacks, 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
             temporary.cleanup()
-        except OSError:
+            try:
+                directory.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise Denied(4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
+        except BaseException:
+            _SNAPSHOT_POISONED = True
+            temporary._finalizer.detach()
             raise Denied(4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED') from None
+        finally:
+            if fd is not None:
+                os.close(fd)
 
 
 _MUX_OPTIONS = ('ssh_args', 'ssh_common_args', 'ssh_extra_args', 'control_path', 'control_path_dir')
@@ -1129,26 +1207,111 @@ def _fixed_ssh(argv):
     return binary
 
 
-def _effective_ssh(argv, fingerprint):
-    """Verify actual native argv against the private validated closure."""
+def _ssh_binary_identity(binary):
+    # Pin the selected executable as well as the config closure. The existing
+    # implicit-source path additionally qualifies its OS/RPM package identity.
+    try:
+        owner = 0 if binary == Path('/usr/bin/ssh') else os.geteuid()
+        events = []
+        with _directory(binary.parent, events, owner=owner, managed_root=binary.parent) as fd:
+            st = os.stat(binary.name, dir_fd=fd, follow_symlinks=False)
+            _trusted_stat(st, owner=owner)
+            identity = _node_id(st, True)
+            require(0 < st.st_size <= 16 * 1024**2 and st.st_mode & 0o111 and not st.st_mode & 0o7000,
+                    4, 'CONNECTION_CONTEXT_DRIFT')
+            with os.fdopen(os.open(binary.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                  dir_fd=fd), 'rb') as stream:
+                require(_node_id(os.fstat(stream.fileno()), True) == identity, 4, 'CONNECTION_CONTEXT_DRIFT')
+                raw = stream.read(st.st_size + 1)
+                require(len(raw) == st.st_size and _node_id(os.fstat(stream.fileno()), True) == identity
+                        and _node_id(os.stat(binary.name, dir_fd=fd, follow_symlinks=False), True) == identity,
+                        4, 'CONNECTION_CONTEXT_DRIFT')
+            return identity, hashlib.sha256(raw).hexdigest(), tuple(events)
+    except (OSError, ValueError):
+        raise Denied(4, 'CONNECTION_CONTEXT_DRIFT') from None
+
+
+class _SnapshotBinding:
+    """Ephemeral final argv and proof, never a public/serialized grant."""
+    def __init__(self, argv, path, fingerprint, snapshot, binary):
+        self.raw = tuple(argv)
+        self.path, self.fingerprint, self.snapshot = path, fingerprint, snapshot
+        self.binary, self.binary_identity = binary, _ssh_binary_identity(binary)
+        args = list(argv[1:-2])
+        if b'-F' in args:
+            args[args.index(b'-F') + 1] = os.fsencode(snapshot)
+        else:
+            args = [b'-F', os.fsencode(snapshot), *args]
+        self.argv = (b'/usr/bin/ssh', *args, *argv[-2:])
+        self.evidence = None
+        self.used = False
+        self.hop_status = 'NOT_APPLICABLE'
+        self._origin = (snapshot, self.raw, path, fingerprint, binary, self.binary_identity, self.argv)
+        self._proved = None
+
+    def check(self):
+        require(self.snapshot is self._origin[0] and self._origin[1:] == (
+            self.raw, self.path, self.fingerprint, self.binary, self.binary_identity, self.argv),
+            4, 'BATCH_GUARD_DENIED')
+        self.snapshot.check()
+        require(_fixed_ssh(self.raw) == self.binary and _ssh_binary_identity(self.binary) == self.binary_identity
+                and _config(self.path) == self.fingerprint, 4, 'CONNECTION_CONTEXT_DRIFT')
+        args = list(self.raw[1:-2])
+        if b'-F' in args:
+            args[args.index(b'-F') + 1] = os.fsencode(self.snapshot)
+        else:
+            args = [b'-F', os.fsencode(self.snapshot), *args]
+        require(self.argv == (b'/usr/bin/ssh', *args, *self.raw[-2:]), 4, 'BATCH_GUARD_DENIED')
+        self.snapshot.check()
+
+
+@contextlib.contextmanager
+def _proved_ssh(argv, fingerprint):
+    require(not _SNAPSHOT_POISONED, 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
+    require(len(argv) >= 3 and argv[-1] == COMMAND.encode(), 4, 'CONNECTION_POLICY_DENIED')
+    _address(argv[-2].decode('utf-8'))
+    path, options = _args([x.decode('utf-8') for x in argv[1:-2]])
     token = _RPM_PROOF.set([])
     try:
-        return _effective_ssh_proof(argv, fingerprint)
+        closure = _config_closure(path)
+        require(closure.fingerprint == fingerprint, 4, 'CONNECTION_CONTEXT_DRIFT')
+        _transport_proxy_gate(closure, options)
+        binary = _fixed_ssh(argv)
+        with _validated_snapshot(path, fingerprint) as snapshot:
+            binding = _SnapshotBinding(argv, path, fingerprint, snapshot, binary)
+            binding.evidence = _effective_ssh_proof(binding, closure, options)
+            binding._proved = (binding.evidence, binding.hop_status)
+            active = _FINAL_BINDING.set(binding)
+            try:
+                yield binding
+            finally:
+                _FINAL_BINDING.reset(active)
     finally:
         _RPM_PROOF.reset(token)
 
 
-def _effective_ssh_proof(argv, fingerprint):
-    require(len(argv) >= 3 and argv[-1] == COMMAND.encode(), 4, 'CONNECTION_POLICY_DENIED')
-    _address(argv[-2].decode('utf-8'))
-    path, options = _args([x.decode('utf-8') for x in argv[1:-2]])
-    closure = _config_closure(path)
-    require(closure.fingerprint == fingerprint, 4, 'CONNECTION_CONTEXT_DRIFT')
-    _transport_proxy_gate(closure, options)
-    binary = _fixed_ssh(argv)
+def _effective_ssh(argv, fingerprint):
+    # Only comparison evidence survives cleanup, never the final argv/binding.
+    with _proved_ssh(argv, fingerprint) as binding:
+        return binding.evidence
+
+
+def _terminal_snapshot_witness(binding, expected):
+    # This is the only final synthetic consumer. No original _run and no
+    # transport callback. A comparison proof is not a reusable grant.
+    require(type(binding) is _SnapshotBinding and binding is _FINAL_BINDING.get()
+            and not binding.used and binding.evidence == expected
+            and binding._proved == (binding.evidence, binding.hop_status), 4, 'BATCH_GUARD_DENIED')
+    binding.check()
+    binding.used = True
+
+
+def _effective_ssh_proof(binding, closure, options):
+    path, fingerprint, binary = binding.path, binding.fingerprint, binding.binary
+    snapshot = binding.snapshot
     # -G evaluates only the validated private closure, never a live transport.
     def dump(args):
-        require(_config(path) == fingerprint, 4, 'CONNECTION_CONTEXT_DRIFT')
+        binding.check()
         left = signal.getitimer(signal.ITIMER_REAL)[0]
         budget = min(5, left) if left > 0 else 5
         rc, out, _ = _scope.bounded_command([str(binary), '-G', *args],
@@ -1164,6 +1327,14 @@ def _effective_ssh_proof(argv, fingerprint):
             require(len(entries.get(key, [])) == 1 and entries[key][0] in allowed,
                     4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
         one('hostname', [args[-1]])
+        selected, declared = _args(args[:-1])
+        require(selected == str(snapshot), 4, 'BATCH_GUARD_DENIED')
+        first = {}
+        for key, value in declared:
+            first.setdefault(key, value)
+        for key in ('user', 'port'):
+            if key in first:
+                one(key, [str(int(first[key])) if key == 'port' else first[key]])
         for key in ('user', 'port', 'connecttimeout'):
             require(len(entries.get(key, [])) == 1, 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
             _option(key, entries[key][0])
@@ -1196,38 +1367,36 @@ def _effective_ssh_proof(argv, fingerprint):
         require(not entries.get('localcommand') and not entries.get('remoteforward')
                 and not entries.get('localforward') and not entries.get('dynamicforward'),
                 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
-        return entries, hashlib.sha256(out).hexdigest()
-    with _validated_snapshot(path, fingerprint) as snapshot:
-        args = [x.decode('utf-8') for x in argv[1:-1]]
-        # Only the proof consumer uses the private closure. Native guarded
-        # argv retains its source selection and fixed scan-only mux policy.
-        if '-F' in args:
-            args[args.index('-F') + 1] = snapshot
-        else:
-            args = ['-F', snapshot, *args]
-        effective, digest = dump(args)
-        jumps = effective.get('proxyjump', ['none'])
-        require(len(jumps) == 1, 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
-        _option('proxyjump', jumps[0])
-        proofs = [digest]
-        if jumps[0] != 'none':
-            chain = jumps[0].split(',')
-            for i in reversed(range(len(chain))):
-                jump = chain[i]
-                userhost, port = (jump.rsplit(':', 1) if ':' in jump else (jump, None))
-                user, host = (userhost.split('@', 1) if '@' in userhost else (None, userhost))
-                ja = ['-F', snapshot]
-                if port:
-                    ja += ['-o', 'Port=' + port]
-                if user:
-                    ja += ['-o', 'User=' + user]
-                prefix = ','.join(chain[:i])
-                if prefix:
-                    ja += ['-o', 'ProxyJump=' + prefix]
-                j, proof = dump(ja + [host])
-                require(j.get('proxyjump', ['none']) == [prefix or 'none'], 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
-                proofs.append(proof)
-        require(_config(path) == fingerprint, 4, 'CONNECTION_CONTEXT_DRIFT')
+        # Full effective output remains significant; the stable logical
+        # render binds each generated Include to a specific closure node.
+        binding.snapshot.check()
+        return entries, hashlib.sha256(snapshot.logical.encode('ascii') + b'\0'
+                                      + repr(binding.binary_identity).encode('ascii') + b'\0' + out).hexdigest()
+    args = [x.decode('utf-8') for x in binding.argv[1:-1]]
+    effective, digest = dump(args)
+    jumps = effective.get('proxyjump', ['none'])
+    require(len(jumps) == 1, 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
+    _option('proxyjump', jumps[0])
+    proofs = [digest]
+    if jumps[0] != 'none':
+        chain = jumps[0].split(',')
+        for i in reversed(range(len(chain))):
+            jump = chain[i]
+            userhost, port = (jump.rsplit(':', 1) if ':' in jump else (jump, None))
+            user, host = (userhost.split('@', 1) if '@' in userhost else (None, userhost))
+            ja = ['-F', snapshot]
+            if port:
+                ja += ['-o', 'Port=' + port]
+            if user:
+                ja += ['-o', 'User=' + user]
+            prefix = ','.join(chain[:i])
+            if prefix:
+                ja += ['-o', 'ProxyJump=' + prefix]
+            j, proof = dump(ja + [host])
+            require(j.get('proxyjump', ['none']) == [prefix or 'none'], 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
+            proofs.append(proof)
+    binding.check()
+    binding.hop_status = 'SSH_PROXYJUMP_CONSUMPTION_UNQUALIFIED' if len(proofs) > 1 else 'NOT_APPLICABLE'
     return tuple(proofs)
 
 
@@ -1247,6 +1416,7 @@ class _Context:
         self._proofs = {}
 
     def _preflight(self):
+        require(not _SNAPSHOT_POISONED, 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
         self._bound, self._proofs = {}, {}
         with _quiet():
             require(_source_identity(self._source) == self._source_id, 4, 'CONNECTION_CONTEXT_DRIFT')
@@ -1257,13 +1427,23 @@ class _Context:
                 argv, fingerprint = _native_argv(conn)
                 candidates[name] = (argv, fingerprint, _native_raw(conn)[0])
                 bindings[name] = conn
+            # Even PATH resolution/selected binary identity must be checked
+            # for the whole batch before the first native parser invocation.
+            binaries = {name: (b, _ssh_binary_identity(b))
+                        for name, (argv, _, _) in candidates.items() for b in (_fixed_ssh(argv),)}
             for name, (argv, fingerprint, raw) in candidates.items():
+                b, identity = binaries[name]
+                require(_fixed_ssh(argv) == b and _ssh_binary_identity(b) == identity,
+                        4, 'CONNECTION_CONTEXT_DRIFT')
                 proofs[name] = (argv, fingerprint, _effective_ssh(argv, fingerprint), raw)
+                require(_ssh_binary_identity(b) == identity, 4, 'CONNECTION_CONTEXT_DRIFT')
             self._bound, self._proofs = bindings, proofs
 
     def _boundary(self, name):
         """S1 guarded native SSH argv boundary; deliberately no dispatch."""
-        with _quiet():
+        timer = signal.getitimer(signal.ITIMER_REAL)[0]
+        with (contextlib.nullcontext() if timer > 0 else _deadline(_GUARD_SECONDS)), _quiet():
+            require(not _SNAPSHOT_POISONED, 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
             require(name in self._targets and self._bound.keys() == set(self._targets)
                     and self._proofs.keys() == set(self._targets), 4, 'BATCH_GUARD_DENIED')
             require(_source_identity(self._source) == self._source_id
@@ -1275,6 +1455,7 @@ class _Context:
                 current = _native_binding(self, target)
                 argv, fingerprint = _native_argv(current)
                 expected = self._proofs[target]
+                _fixed_ssh(argv)
                 require((argv, fingerprint) == expected[:2] and _native_raw(current)[0] == expected[3],
                         4, 'CONNECTION_CONTEXT_DRIFT')
             conn = self._bound[name]
@@ -1285,13 +1466,30 @@ class _Context:
                 av, fp, proof, _ = self._proofs[target]
                 require(_effective_ssh(av, fp) == proof, 4, 'CONNECTION_CONTEXT_DRIFT')
             original = conn._run
+            native_builder = conn._build_command
 
             def guarded(argv, in_data, sudoable=True, checkrc=True):
                 require(in_data is None and sudoable is False and conn.become is None
-                        and tuple(argv) == expected[0]
-                        and _effective_ssh(tuple(argv), expected[1]) == expected[2],
-                        4, 'BATCH_GUARD_DENIED')
-                return _stop_s1()
+                        and tuple(argv) == expected[0], 4, 'BATCH_GUARD_DENIED')
+                with _proved_ssh(tuple(argv), expected[1]) as binding:
+                    require(_source_identity(self._source) == self._source_id
+                            and _project(self._inventory, self._variables, self._request)
+                            == (self._targets, self._flags, self._decisions)
+                            and _native_raw(conn)[0] == expected[3], 4, 'CONNECTION_CONTEXT_DRIFT')
+                    for target in self._targets:
+                        current = _native_binding(self, target)
+                        proof = self._proofs[target]
+                        _fixed_ssh(proof[0])
+                        require(_native_argv(current) == proof[:2] and _native_raw(current)[0] == proof[3],
+                                4, 'CONNECTION_CONTEXT_DRIFT')
+                    builder = conn._build_command
+                    try:
+                        conn._build_command = native_builder
+                        require(_native_argv(conn) == expected[:2], 4, 'CONNECTION_CONTEXT_DRIFT')
+                    finally:
+                        conn._build_command = builder
+                    _terminal_snapshot_witness(binding, expected[2])
+                    return _stop_s1()
 
             try:
                 conn._run = guarded
@@ -2167,59 +2365,95 @@ def _worker_boundary(ctx, name, registry, collect=None, staged=None):
                 and tuple(argv) == expected[0], 4, 'BATCH_GUARD_DENIED')
         used = True
         require(guard_end is not None and raw_proof == expected[3], 4, 'BATCH_GUARD_DENIED')
-        with _deadline(guard_end - time.monotonic()):
-            require(_source_identity(ctx._source) == ctx._source_id
-                    and _project(ctx._inventory, ctx._variables, ctx._request)
-                    == (ctx._targets, ctx._flags, ctx._decisions), 4, 'CONNECTION_CONTEXT_DRIFT')
-            # Verify the actual native option consumer and exact argv again,
-            # including the existing validated -F snapshot proof.
-            require(_native_raw(conn)[0] == expected[3]
-                    and _effective_ssh(tuple(argv), expected[1]) == expected[2],
-                    4, 'BATCH_GUARD_DENIED')
-        if staged is None:
-            result = _collect(name, flags, registry) if collect is None else collect(name, flags, registry)
-        else:
-            task_uuid, host_end, lease = staged
-
-            def verify():
-                require(actual_executor._host.name == name and actual_executor._task._uuid == task_uuid
-                        and actual_executor._task.no_log is True and conn.become is None
-                        and _source_identity(ctx._source) == ctx._source_id
+        with contextlib.ExitStack() as lifetime:
+            with _deadline(guard_end - time.monotonic()):
+                require(_source_identity(ctx._source) == ctx._source_id
                         and _project(ctx._inventory, ctx._variables, ctx._request)
                         == (ctx._targets, ctx._flags, ctx._decisions), 4, 'CONNECTION_CONTEXT_DRIFT')
-                # Recheck the whole existing preflight closure, including
-                # effective proof and the actual native connection consumer.
-                # Do not execute a second raw witness or original SSH _run.
+                # Verify the actual native option consumer and exact argv again,
+                # including the existing validated -F snapshot proof.
                 for target in ctx._targets:
                     current = _native_binding(ctx, target)
                     proof = ctx._proofs[target]
-                    av, fingerprint = _native_argv(current)
-                    require((av, fingerprint) == proof[:2] and _native_raw(current)[0] == proof[3],
+                    _fixed_ssh(proof[0])
+                    require(_native_argv(current) == proof[:2] and _native_raw(current)[0] == proof[3],
                             4, 'CONNECTION_CONTEXT_DRIFT')
-                # _consume_builder is still on the original witness stack;
-                # use its original native builder for this guarded rebuild,
-                # not the expired initial guard timer. Never call _run.
+                require(_native_raw(conn)[0] == expected[3], 4, 'BATCH_GUARD_DENIED')
+                binding = lifetime.enter_context(_proved_ssh(tuple(argv), expected[1]))
+                require(_source_identity(ctx._source) == ctx._source_id
+                        and _project(ctx._inventory, ctx._variables, ctx._request)
+                        == (ctx._targets, ctx._flags, ctx._decisions)
+                        and _native_raw(conn)[0] == expected[3], 4, 'CONNECTION_CONTEXT_DRIFT')
+                for target in ctx._targets:
+                    current = _native_binding(ctx, target)
+                    proof = ctx._proofs[target]
+                    _fixed_ssh(proof[0])
+                    require(_native_argv(current) == proof[:2] and _native_raw(current)[0] == proof[3],
+                            4, 'CONNECTION_CONTEXT_DRIFT')
                 builder = conn._build_command
                 try:
                     conn._build_command = native_builder
-                    require(_native_raw(conn)[0] == expected[3] and _native_argv(conn) == expected[:2],
-                            4, 'CONNECTION_CONTEXT_DRIFT')
+                    require(_native_argv(conn) == expected[:2], 4, 'CONNECTION_CONTEXT_DRIFT')
                 finally:
                     conn._build_command = builder
-                for target in ctx._targets:
-                    av, fp, proof, _ = ctx._proofs[target]
-                    require(_effective_ssh(av, fp) == proof, 4, 'CONNECTION_CONTEXT_DRIFT')
-                require(_effective_ssh(tuple(argv), expected[1]) == expected[2],
-                        4, 'CONNECTION_CONTEXT_DRIFT')
+                _terminal_snapshot_witness(binding, expected[2])
+            if staged is None:
+                result = _collect(name, flags, registry) if collect is None else collect(name, flags, registry)
+            else:
+                task_uuid, host_end, lease = staged
 
-            token = _PLATFORM_WORKER.set(_PlatformWorker(name, task_uuid, host_end, lease, verify, flags))
-            try:
-                result = collect(name, flags, registry)
-            finally:
-                _PLATFORM_WORKER.reset(token)
-        raw = json.dumps(result, sort_keys=True, separators=(',', ':')).encode('ascii')
-        require(len(raw) <= _QUEUE_BYTES - 350, 3, 'INVALID_NATIVE_RESULT')
-        return 0, raw, b''
+                def verify():
+                    require(actual_executor._host.name == name and actual_executor._task._uuid == task_uuid
+                            and actual_executor._task.no_log is True and conn.become is None
+                            and _source_identity(ctx._source) == ctx._source_id
+                            and _project(ctx._inventory, ctx._variables, ctx._request)
+                            == (ctx._targets, ctx._flags, ctx._decisions), 4, 'CONNECTION_CONTEXT_DRIFT')
+                    # Recheck the whole existing preflight closure, including
+                    # effective proof and the actual native connection consumer.
+                    # Do not execute a second raw witness or original SSH _run.
+                    for target in ctx._targets:
+                        current = _native_binding(ctx, target)
+                        proof = ctx._proofs[target]
+                        av, fingerprint = _native_argv(current)
+                        _fixed_ssh(av)
+                        require((av, fingerprint) == proof[:2] and _native_raw(current)[0] == proof[3],
+                                4, 'CONNECTION_CONTEXT_DRIFT')
+                    # _consume_builder is still on the original witness stack;
+                    # use its original native builder for this guarded rebuild,
+                    # not the expired initial guard timer. Never call _run.
+                    builder = conn._build_command
+                    try:
+                        conn._build_command = native_builder
+                        require(_native_raw(conn)[0] == expected[3] and _native_argv(conn) == expected[:2],
+                                4, 'CONNECTION_CONTEXT_DRIFT')
+                    finally:
+                        conn._build_command = builder
+                    for target in ctx._targets:
+                        av, fp, proof, _ = ctx._proofs[target]
+                        if target != name:
+                            require(_effective_ssh(av, fp) == proof, 4, 'CONNECTION_CONTEXT_DRIFT')
+                    # Staged rechecks use the same live final binding, not another
+                    # snapshot or a new final consumer. Refresh package proof cache.
+                    rpm_token = _RPM_PROOF.set([])
+                    try:
+                        closure = _config_closure(binding.path)
+                        _, options = _args([x.decode('utf-8') for x in binding.raw[1:-2]])
+                        _transport_proxy_gate(closure, options)
+                        require(binding.used and _effective_ssh_proof(binding, closure, options) == expected[2],
+                                4, 'CONNECTION_CONTEXT_DRIFT')
+                    finally:
+                        _RPM_PROOF.reset(rpm_token)
+
+                token = _PLATFORM_WORKER.set(_PlatformWorker(name, task_uuid, host_end, lease, verify, flags))
+                try:
+                    result = collect(name, flags, registry)
+                finally:
+                    _PLATFORM_WORKER.reset(token)
+            require(binding.used, 4, 'BATCH_GUARD_DENIED')
+            binding.snapshot.check()
+            raw = json.dumps(result, sort_keys=True, separators=(',', ':')).encode('ascii')
+            require(len(raw) <= _QUEUE_BYTES - 350, 3, 'INVALID_NATIVE_RESULT')
+            return 0, raw, b''
 
     def deny(*args, **kwargs):
         raise Denied(2, 'LIVE_NOT_AVAILABLE')
