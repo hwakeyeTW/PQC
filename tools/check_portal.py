@@ -387,6 +387,14 @@ def check_portal(report_root, *, with_v3=False):
             _require(cat._coherent(slots), 'CATALOG_RECOVERY_REQUIRED')
             check()
             generation, raw, _ = slots[cat.JSON]
+            # The active immutable download has one more path component
+            # below the pinned generation parent. Only its sibling names
+            # are inspected; inactive archive contents are never opened.
+            def check_generation_name():
+                cat._same_entry(store._fd, cat.GENERATIONS, gen)
+                _case_names(gen, {generation}, rs.MAX_ROOT_ENTRIES)
+                cat._same_entry(store._fd, cat.GENERATIONS, gen)
+            check_generation_name()
             rows = rs._loads(raw, cat.MAX_OUTPUT)['rows']
             active = {r['href']: r for r in rows if r['portal_status'] == 'AVAILABLE'}
             _require(with_v3 or all(r['portal_generation'] != 'portal-v7' for r in active.values()),
@@ -414,6 +422,7 @@ def check_portal(report_root, *, with_v3=False):
                 _check_run(store, row, budget, check, history.ids, totals, with_v3=with_v3)
             _case_names(store._fd, root_names, rs.MAX_ROOT_ENTRIES)
             check()
+            check_generation_name()
     return totals
 
 

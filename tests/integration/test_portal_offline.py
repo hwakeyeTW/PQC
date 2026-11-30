@@ -416,3 +416,120 @@ def test_closed_graph_negative(tmp_path, href, code):
             checker._walk_pages(s._fd,s._device,'run','portal-v2',caps,sig,set(),
                                 dict(checked_runs=0,checked_assets=0,checked_html=0,checked_links=0))
         assert snapshot(root) == before
+
+
+@contextmanager
+def _forbid_catalog_generation_open(monkeypatch, *names):
+    # The verifier uses dirfd-relative os.open. Enumeration may see a foreign
+    # name, but no open (including a no-follow open) may be attempted on it.
+    original = os.open
+    def checked_open(path, *args, **kwargs):
+        assert not set(Path(os.fsdecode(path)).parts).intersection(names), 'foreign generation open'
+        return original(path, *args, **kwargs)
+    with offline(monkeypatch) as mp:
+        mp.setattr(os, 'open', checked_open)
+        yield
+
+
+def _catalog_case_site(tmp_path):
+    root = tmp_path/'reports'; root.mkdir(mode=0o700)
+    cat.build_catalog(root)
+    generation = cat.check_catalog(root)
+    assert len(generation) == 64 and generation == generation.lower()
+    assert generation != generation.upper()
+    parent = root/cat.GENERATIONS
+    active = parent/generation
+    assert active.is_dir()
+    return root, parent, active
+
+
+def test_catalog_generation_case_alias_valid_inactive(tmp_path, monkeypatch):
+    root, parent, first = _catalog_case_site(tmp_path)
+    before = snapshot(root)
+    with offline(monkeypatch):
+        assert checker.check_portal(root)['checked_runs'] == 0
+    assert snapshot(root) == before
+    # Actual different catalog publication, leaving the first immutable
+    # generation present but no longer active. Neither is fabricated.
+    (root/'offline-incomplete').mkdir(mode=0o700)
+    cat.build_catalog(root)
+    generation = cat.check_catalog(root)
+    assert first.name.casefold() != generation.casefold()
+    assert (parent/generation).is_dir() and first.is_dir()
+    before = snapshot(root)
+    with _forbid_catalog_generation_open(monkeypatch, first.name):
+        result = checker.check_portal(root)
+    assert result['status'] == 'PORTAL_CHECKED' and result['checked_runs'] == 0
+    assert result['unlinked_rows'] == 1
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize('kind', ['directory', 'file', 'symlink'])
+def test_catalog_generation_case_alias_rejected(tmp_path, monkeypatch, kind):
+    root, parent, active = _catalog_case_site(tmp_path)
+    alias = parent/active.name.upper()
+    if kind == 'directory':
+        alias.mkdir(mode=0o700)
+        put(alias/'foreign.json', b'SYNTHETIC_ALIAS_NEVER_READ')
+    elif kind == 'file':
+        put(alias, b'SYNTHETIC_ALIAS_NEVER_READ')
+    else:
+        alias.symlink_to(active, target_is_directory=True)
+    assert alias.lstat().st_ino != active.lstat().st_ino
+    # Stable slots and selected immutable snapshot are still coherent.
+    assert cat.check_catalog(root) == active.name
+    before = snapshot(root)
+    with _forbid_catalog_generation_open(monkeypatch, alias.name):
+        try:
+            result = checker.check_portal(root)
+        except rs.StoreError as exc:
+            code = exc.code
+        else:
+            code = result['status']
+    assert snapshot(root) == before
+    assert code == 'PORTAL_PATH_COLLISION'
+
+
+@pytest.mark.parametrize('fault', ['alias', 'parent_replaced'])
+def test_catalog_generation_case_alias_late(tmp_path, monkeypatch, fault):
+    root, parent, active = _catalog_case_site(tmp_path)
+    alias = parent/active.name.upper()
+    first_pass = []
+    injected = []
+    original_case = checker._case_names
+    original_page = checker._Page
+    identity = (parent.stat().st_dev, parent.stat().st_ino)
+
+    def case_names(fd, expected, limit):
+        original_case(fd, expected, limit)
+        if (os.fstat(fd).st_dev, os.fstat(fd).st_ino) == identity:
+            assert expected == {active.name} and limit == rs.MAX_ROOT_ENTRIES
+            first_pass.append(True)
+
+    def page(*args, **kwargs):
+        result = original_page(*args, **kwargs)
+        if not injected:
+            assert first_pass == [True], 'injection must follow the initial generation check'
+            if fault == 'alias':
+                alias.mkdir(mode=0o700)
+                put(alias/'foreign.json', b'SYNTHETIC_LATE_ALIAS_NEVER_READ')
+            else:
+                detached = parent.with_name('detached-generations')
+                parent.rename(detached)
+                shutil.copytree(detached, parent)
+                assert (parent.stat().st_dev, parent.stat().st_ino) != identity
+            # Only the test modifies the fixture. Compare with its post-fault
+            # state, not the clean tree, to detect any checker mutation.
+            injected.append(snapshot(root))
+        return result
+
+    # Copying the synthetic fixture uses os.open internally on some Python
+    # versions; only the foreign alias name itself is forbidden.
+    with _forbid_catalog_generation_open(monkeypatch, alias.name):
+        monkeypatch.setattr(checker, '_case_names', case_names)
+        monkeypatch.setattr(checker, '_Page', page)
+        with pytest.raises(rs.StoreError) as exc:
+            checker.check_portal(root)
+    assert len(injected) == 1 and first_pass == [True]
+    assert exc.value.code == ('PORTAL_PATH_COLLISION' if fault == 'alias' else 'ARTIFACT_CHANGED')
+    assert snapshot(root) == injected[0]
