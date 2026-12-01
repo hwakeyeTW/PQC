@@ -1001,18 +1001,49 @@ cleanup, guarded/staged recheck and worker/lease limits remain mandatory.
   selected literal, effective host/user/port, prefix, original raw argv
   and closure fingerprint, pinned binary identity, logical snapshot,
   full effective proof digest, effective safe profile, GSSAPI intent,
-  dependency disposition and logical proof argv. The actual private plan
-  pins each consumer argv to the same live SnapshotPath object. Check
-  the destination's selected chain against the first explicit raw option
-  or an admitted source declaration; reject repeated/cyclic literal hosts
-  and known CLI destination cycles before native proof, and check effective
-  destination cycles after native Host selection before the witness. No
-  arbitrary inventory host, ambient proxy fallback, or replacement chain
-  is authorized; literal aliases/DNS equivalence are not claimed proven.
+  dependency disposition, logical proof argv and independent selected-source
+  evidence. The actual private plan pins each consumer argv to the same
+  live SnapshotPath object. A flat list of admitted ProxyJump declarations
+  is only a whole-closure safety check, never selected authority.
+- F-T2B-R1-01: derive ProxyJump-only first-set evidence from the original
+  admitted argv and the immutable ordered closure captured when rendering
+  the private snapshot. No reread by the selector and no inference from
+  the effective `-G` proxyjump field. The only selection states are
+  SELECTED_CHAIN, PROVED_NONE (explicit none or no applicable declaration),
+  and UNPROVED (deny). In the previously admitted all-none proxy mixture,
+  ProxyCommand none also occupies the first-set slot. Keep the selected
+  declaration's CLI position or
+  root/Include occurrence/part and pass, without a live source-path grant.
+  The closed language is the existing literal Host patterns with `*`, `?`
+  and negation, plus `Match final all` and ordered Include edges. Match
+  admitted ASCII Host patterns case-sensitively; a matching negation vetoes
+  positives. Each Include inherits the caller state, suppresses all matches
+  under inactive callers, and restores the caller after each child. Repeated
+  occurrences are not deduplicated. The explicit root or implicit user then
+  system roots start active; final pass retains an already selected first
+  value and otherwise uses the native lowercased hostname with canonicalization
+  disabled. This limited selector does not replace OpenSSH, change the
+  admitted grammar, or extend the existing file/expansion/depth/byte caps.
+  The whole closure remains statically admitted, including inactive unsafe
+  directives, mixed-proxy and SSSD denial. If selection cannot be proved,
+  fail closed before native proof; do not reinterpret unproved as none.
+- Before the first native proof, close the destination and each generated
+  hop argv against that captured graph and its own CLI first-set. Require
+  every effective `proxyjump` result to match the independently selected
+  literal chain exactly; missing or unique none is permitted only for
+  PROVED_NONE. The first hop has no generated CLI prefix and must itself
+  prove none; do not inject ProxyJump=none to conceal an extra source-selected
+  hop. Reject selected repeated/cyclic literal hosts before native proof and
+  reject duplicate, malformed, omitted-required or inactive-substituted
+  effective chains before accepting a projection. No arbitrary inventory
+  host, ambient proxy fallback, or replacement chain is authorized;
+  literal aliases/DNS equivalence are not claimed proven.
   The native proof order remains destination then reverse prefixes, within
   existing caps and deadlines. The one-use synthetic witness and staged
-  reproof check the full ordered plan, source and same live snapshot, not
-  merely a digest; staged reproof cannot replace the original plan. No
+  reproof check the full ordered plan, independent selection evidence and
+  same live snapshot, not merely a digest or an internally self-consistent
+  effective prefix. Re-derive the selected sequence from the captured graph
+  and each actual proof argv; staged reproof cannot replace the original plan. No
   caller-supplied plan, retired binding, extra command or alternate snapshot
   may authorize consumption. There is no new SSH chain or ProxyCommand
   executor. `SSH_PROXYJUMP_CONSUMPTION_UNQUALIFIED` remains in force.

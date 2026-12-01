@@ -2568,23 +2568,19 @@ def test_transport_t2b_source_declared_hops(native_client, tmp_path, monkeypatch
                    'Host *\nStrictHostKeyChecking ask\nConnectTimeout 10\n')
     argv = (b'ssh', b'-F', os.fsencode(cfg), destination.encode(), b':')
     if cycle:
-        # This native negative control may reject the loop before returning
-        # any -G fields. Observe the real parser rc, without weakening the
-        # shared positive-only native_client fixture.
-        denied = []
-        def observe(*args, **limits):
-            result = command(*args, **limits)
-            if args[0][:2] == [str(_TEST_NATIVE_CLIENT), '-G']:
-                assert limits['timeout'] <= 5
-                denied.append((result[0], Path(args[0][args[0].index('-F') + 1])))
-            return result
-        monkeypatch.setattr(batch._scope, 'bounded_command', observe)
+        # The original selected-loop rejection now occurs before native
+        # proof, so zero product -G calls is the stronger required oracle.
         with pytest.raises(batch.Denied) as exc:
             with batch._proved_ssh(argv, batch._config(str(cfg))):
-                pytest.fail('effective destination cycle reached witness')
-        assert len(denied) == 1 and not denied[0][1].parent.exists()
-        assert (exc.value.code, exc.value.reason) == ((3, 'OPENSSH_EFFECTIVE_CONFIG_UNAVAILABLE')
-               if denied[0][0] else (4, 'UNSUPPORTED_SSH_OPTION'))
+                pytest.fail('selected destination cycle reached witness')
+        assert (exc.value.code, exc.value.reason) == (4, 'UNSUPPORTED_SSH_OPTION')
+        assert not calls
+        # Retain the original real-parser negative control separately, with
+        # only this explicit synthetic config and the same bounded command.
+        rc, out, _ = command([str(_TEST_NATIVE_CLIENT), '-G', '-F', str(cfg), destination],
+                             {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'},
+                             timeout=5, out_cap=65536, err_cap=65536)
+        assert rc != 0 or b'proxyjump ' + chain.encode() + b'\n' in out
     else:
         with batch._proved_ssh(argv, batch._config(str(cfg))) as binding:
             assert [(h.host, h.user, h.port, h.prefix) for h in binding.evidence] == [
@@ -2593,4 +2589,295 @@ def test_transport_t2b_source_declared_hops(native_client, tmp_path, monkeypatch
             batch._terminal_snapshot_witness(binding, binding.evidence)
             assert binding.used and len(calls) == 3
             assert all(c[1] == Path(binding.snapshot) for c in calls)
+    assert all(not c[1].parent.exists() for c in calls)
+
+
+# F-T2B-R1-01: independent selected-source evidence, not a flat list or
+# an accepted effective result. Preserve the exact R1 synthetic config.
+_T2B_FIX_DEST = 'dest.example.invalid'
+_T2B_FIX_GOOD = 'good.example.invalid'
+_T2B_FIX_OTHER = 'other.example.invalid'
+_T2B_FIX_SOURCE = (f'Host {_T2B_FIX_DEST}\nProxyJump {_T2B_FIX_GOOD}\n'
+                   f'Host unused.example.invalid\nProxyJump {_T2B_FIX_OTHER}\n')
+
+
+def _t2b_fix_argv(cfg, *extra):
+    roots = () if cfg is None else (b'-F', os.fsencode(cfg))
+    return (b'ssh', *roots, *extra, _T2B_FIX_DEST.encode(), b':')
+
+
+def _t2b_fix_replace_jump(out, value):
+    # Replace only the synthetic fault field; all other effective fields
+    # and the original snapshot reader remain intact.
+    kept = b''.join(line for line in out.splitlines(keepends=True)
+                    if not line.startswith(b'proxyjump '))
+    return kept + value
+
+
+@pytest.mark.parametrize('fault,reported', [
+    ('selected_positive', b'proxyjump good.example.invalid\n'),
+    ('inactive_chain_substitution', b'proxyjump other.example.invalid\n'),
+    ('selected_chain_omission', b''),
+    ('selected_chain_none', b'proxyjump none\n'),
+    ('undeclared_chain_negative', b'proxyjump unknown.example.invalid\n'),
+    ('explicit_chain_negative', b'proxyjump other.example.invalid\n'),
+    ('duplicate', b'proxyjump good.example.invalid\nproxyjump good.example.invalid\n'),
+    ('malformed', b'proxyjump good.example.invalid,\n')])
+def test_transport_t2b_fix_r1_selected_source(snapshot_consumer, tmp_path, monkeypatch, fault, reported):
+    cfg = tmp_path / 'config'; cfg.write_text(_T2B_FIX_SOURCE)
+    calls, _ = snapshot_consumer
+    extra = (b'-o', b'ProxyJump=good.example.invalid') if fault == 'explicit_chain_negative' else ()
+    argv = _t2b_fix_argv(cfg, *extra)
+    original = batch._scope.bounded_command
+    def result(*a, **kw):
+        rc, out, err = original(*a, **kw)
+        if len(calls) == 1:
+            out = _t2b_fix_replace_jump(out, reported)
+        return rc, out, err
+    monkeypatch.setattr(batch._scope, 'bounded_command', result)
+    created = []
+    init = batch._SnapshotBinding.__init__
+    def observe(binding, *a, **kw):
+        init(binding, *a, **kw); created.append(binding)
+    monkeypatch.setattr(batch._SnapshotBinding, '__init__', observe)
+    if fault == 'selected_positive':
+        with batch._proved_ssh(argv, batch._config(str(cfg))) as binding:
+            assert [h.host for h in binding.evidence] == [_T2B_FIX_GOOD, _T2B_FIX_DEST]
+            assert binding.evidence[-1].selection.status == 'SELECTED_CHAIN'
+            assert binding.evidence[-1].selection.origin == ('source', 0, (0,), 1)
+            assert binding.evidence[0].selection.status == 'PROVED_NONE'
+            batch._terminal_snapshot_witness(binding, binding.evidence)
+            assert binding.used and len(calls) == 2
+    else:
+        with pytest.raises(batch.Denied) as exc:
+            with batch._proved_ssh(argv, batch._config(str(cfg))):
+                pytest.fail('unselected or omitted chain created a baseline')
+        assert exc.value.code == 4 and len(calls) == 1
+        binding, = created
+        assert binding.evidence is None and binding._proved is None and binding._hop_plan == ()
+        assert not binding.used
+    assert batch._FINAL_BINDING.get() is None
+    assert all(not c[1].parent.exists() for c in calls)
+    assert cfg.read_text() == _T2B_FIX_SOURCE
+
+
+@pytest.mark.parametrize('mode', ['competing', 'include-occurrences', 'include-return', 'include-caller-return',
+    'final', 'first-before-final', 'implicit-user-first', 'implicit-system-root',
+    'cli-chain', 'cli-none', 'cli-proxycommand-none', 'source-none', 'proxycommand-none', 'no-applicable'])
+def test_transport_t2b_fix_native_first_set(native_client, tmp_path, monkeypatch, mode):
+    _, calls = native_client
+    dest, good, other = _T2B_FIX_DEST, _T2B_FIX_GOOD, _T2B_FIX_OTHER
+    common = 'Host *\nConnectTimeout 10\nStrictHostKeyChecking ask\n'
+    cfg = tmp_path / 'config'
+    extra, expected = (), (good,)
+    root, pass_index = 0, 0
+    if mode == 'competing':
+        cfg.write_text(f'Host *.example.invalid !{dest} !{good}\nProxyJump {other}\n'
+                       f'Host DEST.example.invalid\nProxyJump {other}\n'
+                       f'Host d?st.example.invalid\nProxyJump {good}\n'
+                       f'Host {dest}\nProxyJump {other}\n' + common)
+    elif mode == 'include-occurrences':
+        # The same file is inactive first, then selected on its second
+        # occurrence. Each child restores the active state of the caller.
+        child, sibling = tmp_path / 'child.conf', tmp_path / 'sibling.conf'
+        child.write_text(f'ProxyJump {good}\nHost *\nProxyJump {other}\n')
+        sibling.write_text(f'ProxyJump {other}\n')
+        cfg.write_text(f'Host unused.example.invalid\nInclude {child}\n'
+                       f'Host {dest}\nInclude {child} {sibling}\n' + common)
+    elif mode == 'include-return':
+        child, sibling = tmp_path / 'child.conf', tmp_path / 'sibling.conf'
+        child.write_text(f'Host unused.example.invalid\nProxyJump {other}\n')
+        sibling.write_text(f'ProxyJump {good}\nHost unused.example.invalid\n')
+        cfg.write_text(f'Host {dest}\nInclude {child} {sibling}\nProxyJump {other}\n' + common)
+    elif mode == 'include-caller-return':
+        child = tmp_path / 'child.conf'
+        child.write_text(f'Host unused.example.invalid\nProxyJump {other}\n')
+        cfg.write_text(f'Host {dest}\nInclude {child}\nProxyJump {good}\n' + common)
+    elif mode == 'final':
+        child = tmp_path / 'final.conf'
+        child.write_text(f'Host {dest}\nProxyJump {good}\n')
+        cfg.write_text(f'Host {good}\nProxyJump none\nMatch final all\nInclude {child}\n' + common)
+        pass_index = 1
+    elif mode == 'first-before-final':
+        cfg.write_text(f'Match final all\nProxyJump {other}\nHost {dest}\nProxyJump {good}\n'
+                       f'Host {good}\nProxyJump none\n' + common)
+    elif mode.startswith('implicit-'):
+        user, system = tmp_path / 'user', tmp_path / 'system'
+        user.mkdir(mode=0o700); system.mkdir(mode=0o700)
+        _qualified_test_roots(monkeypatch, user, system)
+        if mode == 'implicit-user-first':
+            (user / 'config').write_text(_T2B_FIX_SOURCE)
+            (system / 'ssh_config').write_text(f'Host {dest}\nProxyJump {other}\n' + common)
+        else:
+            (user / 'config').write_text(f'Host {good}\nProxyJump none\nHost unused.example.invalid\nProxyJump {other}\n')
+            (system / 'ssh_config').write_text(f'ProxyJump {good}\n' + common)
+            root = 1
+        cfg = None
+    elif mode == 'cli-chain':
+        cfg.write_text(f'Host {dest}\nProxyJump {other}\nHost {good}\nProxyJump none\n' + common)
+        extra = (b'-o', b'ProxyJump=good.example.invalid', b'-o', b'ProxyJump=other.example.invalid')
+    elif mode == 'cli-none':
+        cfg.write_text(_T2B_FIX_SOURCE + common)
+        extra, expected = (b'-o', b'ProxyJump=none', b'-o', b'ProxyJump=good.example.invalid'), ()
+    elif mode == 'cli-proxycommand-none':
+        cfg.write_text(f'Host {dest}\nProxyJump none\n' + common)
+        extra, expected = (b'-o', b'ProxyCommand=none', b'-o', b'ProxyJump=none'), ()
+    elif mode == 'source-none':
+        cfg.write_text(f'Host {dest}\nProxyJump none\nProxyJump {other}\n' + common)
+        expected = ()
+    elif mode == 'proxycommand-none':
+        cfg.write_text(f'Host {dest}\nProxyCommand none\nProxyJump none\n' + common)
+        expected = ()
+    else:
+        cfg.write_text(f'Host unused.example.invalid\nProxyJump {other}\n' + common)
+        expected = ()
+    path = None if cfg is None else str(cfg)
+    argv = _t2b_fix_argv(cfg, *extra)
+    with batch._proved_ssh(argv, batch._config(path)) as binding:
+        evidence = binding.evidence
+        assert [h.host for h in evidence] == [*expected, dest]
+        assert [h.prefix for h in evidence] == [expected[:i] for i in range(len(evidence))]
+        assert len(calls) == len(evidence)
+        assert all(c[1] == Path(binding.snapshot) for c in calls)
+        selection = evidence[-1].selection
+        assert selection.status == ('SELECTED_CHAIN' if expected else 'PROVED_NONE')
+        assert tuple(x[0] for x in selection.chain) == expected
+        assert calls[0][2].get('proxyjump', ['none']) == [','.join(expected) or 'none']
+        if mode.startswith('cli-'):
+            assert selection.origin == ('cli', len(_T2B_PROFILE))
+        elif mode == 'no-applicable':
+            assert selection.origin == ('no-applicable', 1)
+        else:
+            assert selection.origin[:2] == ('source', pass_index)
+            assert selection.origin[2][0] == root
+            if mode == 'include-occurrences':
+                assert selection.origin[2] == (0, 3, 0)
+            elif mode == 'include-return':
+                assert selection.origin[2] == (0, 1, 1)
+            elif mode == 'include-caller-return':
+                assert selection.origin == ('source', 0, (0,), 2)
+            elif mode == 'proxycommand-none':
+                assert selection.origin == ('source', 0, (0,), 1)
+        assert all(h.selection.status == ('SELECTED_CHAIN' if h.prefix else 'PROVED_NONE') for h in evidence)
+        assert all(c.snapshot is binding.snapshot for c in binding._hop_plan)
+        batch._terminal_snapshot_witness(binding, evidence)
+        assert binding.used
+    assert all(not c[1].parent.exists() for c in calls)
+
+
+@pytest.mark.parametrize('reported', [b'', b'proxyjump none\n', b'proxyjump other.example.invalid\n'])
+def test_transport_t2b_fix_selected_none(snapshot_consumer, tmp_path, monkeypatch, reported):
+    cfg = tmp_path / 'config'; cfg.write_text('Host unused.example.invalid\nProxyJump other.example.invalid\n')
+    calls, _ = snapshot_consumer
+    original = batch._scope.bounded_command
+    def result(*a, **kw):
+        rc, out, err = original(*a, **kw)
+        return rc, _t2b_fix_replace_jump(out, reported), err
+    monkeypatch.setattr(batch._scope, 'bounded_command', result)
+    argv = _t2b_fix_argv(cfg)
+    if reported.endswith(b'other.example.invalid\n'):
+        with pytest.raises(batch.Denied) as exc:
+            with batch._proved_ssh(argv, batch._config(str(cfg))):
+                pytest.fail('inactive hop replaced independently proved none')
+        assert exc.value.reason == 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG'
+    else:
+        with batch._proved_ssh(argv, batch._config(str(cfg))) as binding:
+            h, = binding.evidence
+            assert h.selection == batch._ProxySelection('PROVED_NONE', (), ('no-applicable', 1))
+            assert h.prefix == () and binding.hop_status == 'NOT_APPLICABLE'
+            batch._terminal_snapshot_witness(binding, binding.evidence)
+    assert len(calls) == 1 and not calls[0][1].parent.exists()
+
+
+@pytest.mark.parametrize('fault', ['substitution', 'omission', 'none', 'first-hop-extra'])
+def test_transport_t2b_fix_native_selected_fault(native_client, tmp_path, monkeypatch, fault):
+    _, calls = native_client
+    cfg = tmp_path / 'config'
+    cfg.write_text(_T2B_FIX_SOURCE + 'Host *\nConnectTimeout 10\n')
+    original = batch._scope.bounded_command
+    def result(*a, **kw):
+        rc, out, err = original(*a, **kw)
+        step = 2 if fault == 'first-hop-extra' else 1
+        if len(calls) == step:
+            # Real native result is the positive control before injection.
+            assert calls[-1][2].get('proxyjump', ['none']) == [
+                'none' if step == 2 else _T2B_FIX_GOOD]
+            field = {'substitution': b'proxyjump other.example.invalid\n', 'omission': b'',
+                     'none': b'proxyjump none\n', 'first-hop-extra': b'proxyjump other.example.invalid\n'}[fault]
+            out = _t2b_fix_replace_jump(out, field)
+        return rc, out, err
+    monkeypatch.setattr(batch._scope, 'bounded_command', result)
+    with pytest.raises(batch.Denied) as exc:
+        with batch._proved_ssh(_t2b_fix_argv(cfg), batch._config(str(cfg))):
+            pytest.fail('native selected-source disagreement reached witness')
+    assert exc.value.reason == 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG'
+    assert len(calls) == (2 if fault == 'first-hop-extra' else 1)
+    assert all(not c[1].parent.exists() for c in calls)
+    assert batch._FINAL_BINDING.get() is None
+
+
+@pytest.mark.parametrize('fault', ['substitution', 'omission'])
+def test_transport_t2b_fix_staged_selected_drift(native_client, tmp_path, monkeypatch, fault):
+    _, calls = native_client
+    cfg = tmp_path / 'config'; cfg.write_text(_T2B_FIX_SOURCE + 'Host *\nConnectTimeout 10\n')
+    argv = _t2b_fix_argv(cfg)
+    with batch._proved_ssh(argv, batch._config(str(cfg))) as binding:
+        evidence, plan, proved = binding.evidence, binding._hop_plan, binding._proved
+        batch._terminal_snapshot_witness(binding, evidence)
+        assert len(calls) == 2
+        original = batch._scope.bounded_command
+        def result(*a, **kw):
+            rc, out, err = original(*a, **kw)
+            assert calls[-1][1] == Path(binding.snapshot)
+            assert calls[-1][2]['proxyjump'] == [_T2B_FIX_GOOD]
+            return rc, _t2b_fix_replace_jump(out, b'proxyjump other.example.invalid\n'
+                                             if fault == 'substitution' else b''), err
+        monkeypatch.setattr(batch._scope, 'bounded_command', result)
+        with pytest.raises(batch.Denied) as exc:
+            batch._effective_ssh_proof(binding, batch._config_closure(str(cfg)), ())
+        assert exc.value.reason == 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG'
+        assert len(calls) == 3 and binding.used and binding._hop_plan is plan
+        assert binding._proved is proved and binding.evidence is evidence
+        binding.snapshot.check()
+    assert all(not c[1].parent.exists() for c in calls)
+
+
+def test_transport_t2b_fix_late_source_extra_hop_zero_proof(native, monkeypatch):
+    source, provider_calls, request, cfg, marker, _ = native
+    cfg.write_text(cfg.read_text() + 'Host b.example.invalid\nProxyJump good.example.invalid\n'
+                   'Host good.example.invalid\nProxyJump other.example.invalid\n')
+    overrides = {B: {'ansible_ssh_common_args': ''}}
+    monkeypatch.setattr(batch, '_effective_ssh', lambda *a: pytest.fail('proof before selected-source admission'))
+    ctx = batch._Context(source(overrides=overrides), request())
+    with pytest.raises(batch.Denied) as exc:
+        ctx._preflight()
+    assert exc.value.reason == 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG'
+    assert ctx._proofs == ctx._bound == {} and not marker.exists()
+    assert provider_calls() == [['--list']]
+
+
+def test_transport_t2b_fix_unproved_graph(tmp_path):
+    cfg = tmp_path / 'config'; cfg.write_text(_T2B_FIX_SOURCE)
+    graph = batch._proxy_source(batch._config_closure(str(cfg)))
+    # Missing a validated occurrence cannot silently become proved-none.
+    incomplete = graph._replace(files=())
+    assert batch._selected_proxy_jump(incomplete, (), _T2B_FIX_DEST).status == 'UNPROVED'
+    with pytest.raises(batch.Denied) as exc:
+        batch._require_proxy_selection(incomplete, (), _T2B_FIX_DEST)
+    assert exc.value.reason == 'SSH_CONFIG_UNVERIFIED'
+
+
+def test_transport_t2b_fix_terminal_selection_binding(native_client, tmp_path):
+    _, calls = native_client
+    cfg = tmp_path / 'config'; cfg.write_text(_T2B_FIX_SOURCE + 'Host *\nConnectTimeout 10\n')
+    with batch._proved_ssh(_t2b_fix_argv(cfg), batch._config(str(cfg))) as binding:
+        proof, plan = binding.evidence, binding._hop_plan
+        dest = proof[-1]._replace(selection=proof[-1].selection._replace(origin=('source', 0, (0,), 3)))
+        # Even mutually consistent supplied evidence/consumer objects cannot
+        # substitute a different source occurrence for the captured graph.
+        with pytest.raises(batch.Denied) as exc:
+            batch._check_hop_plan(binding, (*proof[:-1], dest), (*plan[:-1], plan[-1]._replace(projection=dest)))
+        assert exc.value.reason == 'BATCH_GUARD_DENIED' and not binding.used
+        batch._terminal_snapshot_witness(binding, proof)
+        assert binding.used and len(calls) == 2
     assert all(not c[1].parent.exists() for c in calls)
