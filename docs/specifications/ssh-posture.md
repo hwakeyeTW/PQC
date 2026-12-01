@@ -2,16 +2,74 @@
 
 Approved contract: Issue #17, proposal #7138840806, dispatch #7138943919,
 R2 dispatch #7141561283 and latest Owner clarification #7141633127.
-This is an **engineering candidate on HOLD**, not a live entry point. Development
-uses test-only `sshd -G` / `-G -C`; production acquisition is fixed to `sshd -T`
-/ `-T -C`, without a G fallback. S02a shared effective-result projection is
-implemented; S02b has a restricted acquisition candidate but both production
-qualification gates remain false. The fixed product Q and T paths remain unqualified and hard-disabled.
-Private binary G/Q controls are development evidence only; no native safety
-or public-only parity claim is made.
-Do not merge or authorize live dispatch on the basis of synthetic results.
-#8 owns before-connect/remote termination, #9 owns private storage, and #28
-owns actual target/controller release verification.
+**V2.0 release scope: Passive File-only SSH Inventory.** Owner-approved
+scope decision: [Issue #17 proposal #7299684975](https://github.com/hwakeyeTW/PQC/issues/17#issuecomment-7299684975),
+option B, sections 2–4 and AC-PASSIVE-1–3; [Owner approval #7299766580](https://github.com/hwakeyeTW/PQC/issues/17#issuecomment-7299766580).
+This supersedes the V2.0 requirement to qualify native Q/T acquisition,
+not the safety requirements of those deferred candidates. This is not a live
+entry point or a release acceptance. S02a shared effective-result projection
+and the S02b restricted T candidate remain for future work. Native Q and T
+qualification gates remain false; G/G-C is not a product execution mode.
+The historical T candidate has no G fallback. Private binary and synthetic
+controls are development evidence only, not native safety or public-only
+parity proof. #8 owns before-connect/remote termination, #9 owns private
+storage, #57 owns trusted live integration, and #28 owns actual
+target/controller release verification.
+
+## V2.0 scoped acceptance (AC-PASSIVE-1–3)
+
+- **AC-PASSIVE-1 — bounded passive sources.** The released SSH collection
+  scope is only the existing fixed `config` and `keys` file stages. Retain
+  the exact allowlisted sources, lexical Include/Match and crypto declarations,
+  public-key structural parsing, opaque source links, trust/descriptor checks,
+  limits, flags, no-log and cleanup rules below. No private keys, arbitrary
+  paths, SSH/SSHD/ssh-keygen commands, configuration-directed external
+  commands, service probes, NSS or network evaluation are authorized by this
+  collector. The fixed bounded Python file-stage runner is unchanged.
+  Unsupported layouts (including unadmitted policy-backend symlinks), unknown
+  key formats and inaccessible/unsafe sources remain explicit typed gaps.
+  A complete observation scope does not mean complete OpenSSH configuration
+  coverage.
+- **AC-PASSIVE-2 — evidence and coverage.** Preserve all existing slot IDs,
+  reason enums, schemas, paired details, asset identities and flags. The
+  trusted staged bridge emits `UNKNOWN/NATIVE_SAFETY_UNPROVEN` for enabled,
+  eligible, unqualified native slots, with null rc and empty rows/gaps;
+  retain the existing disabled/platform/key-flag/halt precedence, including
+  `NOT_SCANNED/DISABLED_BY_USER` only where the flag is disabled.
+  Static declarations and public keys yield ASSET_METADATA, not runtime
+  support (L2), effective permission (L3), negotiation or observed use.
+  Do not substitute package versions, lexical lists, historical qualification
+  observations or synthetic rows for real native evidence; do not interpret
+  absent native rows as unsupported algorithms. Preserve explicit collection
+  coverage gaps in Evidence/details, saved reports, Portal/CSV and CBOM
+  associations. Other collectors' separately supported evidence is unchanged.
+- **AC-PASSIVE-3 — trusted integration.** Retain the canonical/mirror file
+  module, closed staged bridge, receipt and cleanup validation, capacity
+  limits, normalizer and paired Evidence/details/RunStore/report contract.
+  No caller-selected stage beyond config/keys, fabricated success, mixed
+  synthetic/native positives, or cleanup uncertainty may bypass the existing
+  authority boundaries. #57 may integrate only the approved file stages for
+  V2.0; #8 transport qualification and #57 live denial remain independent
+  requirements. No live or gate activation is authorized by this decision.
+
+AC-SQ-1 and AC-SQ-2 of #7213328179 are DEFERRED_NOT_QUALIFIED for V2.0,
+not PASS. AC-SQ-3 is scoped to the trusted file-only end-to-end path for
+V2.0. Future native acquisition still requires separately approved safety,
+capability and coverage qualification; no later release or Active scope is
+authorized here. Historical observations remain recorded in #17: the Q2-A
+five Q queries had 70 functional rows but unproven safety; the two public-only
+T/T-C cases failed; G/G-C remains NOT_TESTED on the actual lab. S1-F0 closed
+with prior artifacts MISSING and isolation UNKNOWN (#7299684975). Preserve
+these limits; do not restart isolation-platform development.
+
+R4 development acceptance requires the scoped contract, necessary existing
+or focused engineering evidence, independent basic review and Owner-approved
+integration. #28 remains responsible for actual Controller and OL9.7/9.8/9.9
+release verification, approved Inventory/SSH/ProxyJump, permissions, load,
+before/after, offline operation, real file-source coverage, absence of native
+SSH acquisition commands, paired reports/CBOM/Portal/CSV and necessary
+product regression. Native qualification deferral is not a claim of
+platform support, a release QA pass or permission to weaken transport safety.
 
 ## Internal request and acquisition
 
@@ -292,9 +350,11 @@ programs, network, child/temporary cleanup) remain unqualified. Neither the
 Q nor T product gate may be enabled on parser/fixture/private-path results.
 Synthetic FS and unit capture-boundary tests prove preparation/rejection and
 cleanup logic, not the behavior of the native binary. No runtime restore or
-new isolation platform is proposed. #28 must verify actual OL T/-C and real
-safe supported configurations; unresolved required safety/feature gaps remain
-HOLD until a separately reviewed qualification or Owner scope decision.
+new isolation platform is proposed. The historical T/-C requirement remains
+a future qualification contract, deferred from V2.0 by the Owner-approved
+scope above. Actual OL file-only source coverage and remaining required
+safety/feature checks stay in the scoped #28 release verification; deferred
+native acquisition stays unqualified and disabled.
 
 ## Mandatory paired Evidence and details (format 1.0.0)
 
