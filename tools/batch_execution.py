@@ -3,6 +3,7 @@
 This adapter is for an exclusive, trusted, isolated controller worker. The
 private Ansible APIs below are version-gated; an unverified version is denied.
 """
+from collections import namedtuple
 import contextlib
 import contextvars
 import copy
@@ -293,7 +294,16 @@ def _sendenv(value):
     return tokens
 _MUX = frozenset(('controlmaster', 'controlpersist', 'controlpath'))
 _NO_MUX = ('-o', 'ControlMaster=no', '-o', 'ControlPersist=no', '-o', 'ControlPath=none')
-_NO_MUX_CONFIG = b'ControlMaster no\nControlPersist no\nControlPath none\n'
+# Owner-approved scan-only first-set profile. Raw source/argv admission
+# remains separate; these values cannot hide an unsafe original directive.
+_SCAN_PROFILE = (('ControlMaster', 'no'), ('ControlPersist', 'no'),
+                 ('ControlPath', 'none'), ('StrictHostKeyChecking', 'yes'),
+                 ('BatchMode', 'yes'), ('PasswordAuthentication', 'no'),
+                 ('KbdInteractiveAuthentication', 'no'), ('UpdateHostKeys', 'no'),
+                 ('ForwardAgent', 'no'), ('ForwardX11', 'no'),
+                 ('GSSAPIDelegateCredentials', 'no'), ('PermitLocalCommand', 'no'))
+_SCAN_PROFILE_ARGS = tuple(x for k, v in _SCAN_PROFILE for x in ('-o', k + '=' + v))
+_SCAN_PROFILE_CONFIG = ''.join(k + ' ' + v + '\n' for k, v in _SCAN_PROFILE).encode('ascii')
 _OPTION = frozenset(('port', 'user', 'identityfile', 'identitiesonly', 'stricthostkeychecking',
                      'userknownhostsfile', 'globalknownhostsfile', 'connecttimeout', 'batchmode',
                      'controlmaster', 'controlpersist', 'controlpath', 'proxyjump', 'canonicalizehostname',
@@ -302,7 +312,8 @@ _OPTION = frozenset(('port', 'user', 'identityfile', 'identitiesonly', 'strictho
                      'ciphers', 'macs', 'kexalgorithms', 'hostkeyalgorithms', 'pubkeyacceptedalgorithms',
                      'casignaturealgorithms', 'hostbasedacceptedalgorithms',
                      'sendenv', 'hashknownhosts', 'gssapiauthentication',
-                     'gssapidelegatecredentials', 'forwardagent', 'updatehostkeys', 'proxycommand'))
+                     'gssapidelegatecredentials', 'forwardagent', 'forwardx11',
+                     'permitlocalcommand', 'updatehostkeys', 'proxycommand'))
 _SSSD_PROXY_PATH = '/usr/bin/sss_ssh_knownhostsproxy'
 _SSSD_PROXY_SHAPE = _SSSD_PROXY_PATH + ' -p %p %h'
 _SSSD_PROXY = Path(_SSSD_PROXY_PATH)
@@ -340,7 +351,7 @@ def _option(key, value):
     if key in ('hashknownhosts', 'gssapiauthentication'):
         require(value.lower() in ('yes', 'no'), 4, 'UNSUPPORTED_SSH_OPTION')
         return key, value
-    if key in ('gssapidelegatecredentials', 'forwardagent', 'updatehostkeys'):
+    if key in ('gssapidelegatecredentials', 'forwardagent', 'forwardx11', 'permitlocalcommand', 'updatehostkeys'):
         require(value.lower() == 'no', 4, 'UNSUPPORTED_SSH_OPTION')
         return key, value
     if key == 'controlpath':
@@ -382,17 +393,40 @@ def _option(key, value):
         p = (_passwd_ssh_dir().parent / value[2:] if value.startswith('~/') else Path(value))
         require(p.is_absolute() and p.resolve() != Path('/dev/null'), 4, 'UNSUPPORTED_SSH_OPTION')
     elif key == 'proxyjump':
-        if value.lower() != 'none':
-            require(len(value.split(',')) <= _CONFIG_FILES, 4, 'UNSUPPORTED_SSH_OPTION')
-            for jump in value.split(','):
-                match = re.fullmatch(r'(?:([A-Za-z_][A-Za-z0-9_.-]{0,63})@)?([A-Za-z0-9][A-Za-z0-9.-]*)(?::([0-9]{1,5}))?', jump)
-                require(match is not None, 4, 'UNSUPPORTED_SSH_OPTION')
-                _address(match[2])
-                require(match[3] is None or 1 <= int(match[3]) <= 65535, 4, 'UNSUPPORTED_SSH_OPTION')
+        _jump_sequence(value)
     else:
         # Non-mux options never carry tokens, shell syntax or variable expansion.
         require(not re.search(r'[%~?]', value), 4, 'UNSUPPORTED_SSH_OPTION')
     return key, value
+
+
+def _hop_key(host):
+    # No DNS/aliases are consulted. Reject repeated literal identities even
+    # when the supplied users/ports differ; alias equivalence is Q2-B work.
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return host.lower().rstrip('.')
+
+
+def _jump_sequence(value, destination=None):
+    if value.lower() == 'none':
+        return ()
+    chain = value.split(',')
+    require(0 < len(chain) <= _CONFIG_FILES, 4, 'UNSUPPORTED_SSH_OPTION')
+    seen = {_hop_key(destination)} if destination is not None else set()
+    result = []
+    for jump in chain:
+        match = re.fullmatch(r'(?:([A-Za-z_][A-Za-z0-9_.-]{0,63})@)?([A-Za-z0-9][A-Za-z0-9.-]*)(?::([0-9]{1,5}))?', jump)
+        require(match is not None, 4, 'UNSUPPORTED_SSH_OPTION')
+        user, host, port = match.groups()
+        _address(host)
+        require(port is None or 1 <= int(port) <= 65535, 4, 'UNSUPPORTED_SSH_OPTION')
+        key = _hop_key(host)
+        require(key not in seen, 4, 'UNSUPPORTED_SSH_OPTION')
+        seen.add(key)
+        result.append((jump, host, user, port))
+    return tuple(result)
 
 
 def _args(tokens):
@@ -916,8 +950,9 @@ class _ConfigClosure:
             stripped = line.strip()
             if not stripped or stripped.startswith('#'):
                 parts.append(line.encode('ascii')); continue
-            # Closed syntax, not a shell interpreter. Native parser owns Host
-            # and Match final application and first-set option precedence.
+            # Closed syntax, not a shell interpreter. Native parser owns
+            # effective options; retain ordered parts for the independent
+            # ProxyJump-only first-set evidence below.
             fields = stripped.split(); key = fields[0].lower(); values = fields[1:]
             if key == 'host':
                 require(values and all(re.fullmatch(r'!?[A-Za-z0-9_.?*-]+', x) for x in values),
@@ -963,12 +998,132 @@ def _config(path):
     return _config_closure(path).fingerprint
 
 
-def _transport_proxy_gate(closure, options):
-    # All admitted sources, including unselected blocks, are checked. Do not
-    # try to emulate native first-set or infer hop semantics for SSSD.
+# Immutable view of the already admitted graph. Include edges retain every
+# occurrence (including repeated references to one file); no source is reopened
+# by the selection helper. This is not an alternate SSH configuration parser.
+_ProxySource = namedtuple('_ProxySource', 'roots files fingerprint')
+_ProxySelection = namedtuple('_ProxySelection', 'status chain origin')
+
+
+def _proxy_source(closure):
+    return _ProxySource(tuple(closure.roots), tuple((node, tuple(parts))
+                        for node, parts in closure.files.items()), closure.fingerprint)
+
+
+def _selected_proxy_jump(source, options, destination):
+    """Only the admitted ProxyJump first-set language; never inspect -G."""
+    import fnmatch
+
+    unproved = _ProxySelection('UNPROVED', (), ())
+    if (type(source) is not _ProxySource or not isinstance(destination, str)
+            or len(source.roots) not in (1, 2)):
+        return unproved
+
+    def selected(key, value, origin):
+        # The original whole-closure gate admits only the all-none mixture.
+        # ProxyCommand none also occupies the native proxy first-set slot;
+        # do not falsely attribute that choice to a later ProxyJump none.
+        if key == 'proxycommand':
+            return _ProxySelection('PROVED_NONE', (), origin) if value == 'none' else unproved
+        chain = _jump_sequence(value, destination)
+        return _ProxySelection('SELECTED_CHAIN' if chain else 'PROVED_NONE', chain, origin)
+
+    # The actual admitted argv wins over both configuration roots and passes.
+    for i, (key, value) in enumerate(options):
+        if key in ('proxyjump', 'proxycommand'):
+            return selected(key, value, ('cli', i))
+
+    files = dict(source.files)
+    result = None
+    want_final = False
+    visited = total = 0
+
+    def visit(node, active, suppressed, occurrence, final, host, depth):
+        nonlocal result, want_final, visited, total
+        if node is None or result is not None:
+            return
+        visited += 1
+        if depth > _CONFIG_DEPTH or visited > _CONFIG_EXPANSIONS or node not in files:
+            raise ValueError('unproved selection graph')
+        for i, part in enumerate(files[node]):
+            if result is not None:
+                return
+            if isinstance(part, bytes):
+                total += len(part)
+                if total > _CONFIG_TOTAL:
+                    raise ValueError('unproved selection bound')
+                fields = part.decode('ascii').split()
+                if not fields or fields[0].startswith('#'):
+                    continue
+                key, values = fields[0].lower(), fields[1:]
+                if key == 'host':
+                    # Only ASCII literals, * and ? are admitted. In this
+                    # restricted alphabet fnmatchcase has the same wildcard
+                    # language as native match_pattern (no bracket classes).
+                    # A matching negation vetoes every positive, not just the
+                    # next token. Host matching is case-sensitive.
+                    if not values or not all(re.fullmatch(r'!?[A-Za-z0-9_.?*-]+', v) for v in values):
+                        raise ValueError('unproved Host grammar')
+                    active = (not suppressed and any(fnmatch.fnmatchcase(host, v) for v in values
+                              if not v.startswith('!')) and not any(fnmatch.fnmatchcase(host, v[1:])
+                              for v in values if v.startswith('!')))
+                elif key == 'match':
+                    if [v.lower() for v in values] != ['final', 'all']:
+                        raise ValueError('unproved Match grammar')
+                    want_final = True
+                    active = final and not suppressed
+                elif key in ('proxyjump', 'proxycommand') and active:
+                    if key == 'proxyjump' and len(values) != 1:
+                        raise ValueError('unproved ProxyJump grammar')
+                    _, value = _option(key, ' '.join(values))
+                    result = selected(key, value, ('source', int(final), occurrence, i))
+                # Every other directive was admitted by the original closure;
+                # none can change Host/Match selection in its closed grammar.
+            else:
+                if type(part) is not tuple or len(part) != 2 or part[0] != 'include':
+                    raise ValueError('unproved Include grammar')
+                # Native Include inherits the current active flag, forbids a
+                # match anywhere below an inactive caller, and restores the
+                # caller flag after EACH child. Do not flatten or deduplicate.
+                for j, child in enumerate(part[1]):
+                    visit(child, active, suppressed or not active, (*occurrence, i, j),
+                          final, host, depth + 1)
+
+    try:
+        for final in (False, True):
+            if final and (result is not None or not want_final):
+                break
+            visited = total = 0
+            # With canonicalization disabled and no HostName directive, the
+            # final pass uses the native lowercased hostname. First-set values
+            # remain set. Explicit root or user then system start active.
+            for root_index, node in enumerate(source.roots):
+                visit(node, True, False, (root_index,), final,
+                      destination.lower() if final else destination, 0)
+            if result is not None:
+                return result
+        return _ProxySelection('PROVED_NONE', (), ('no-applicable', 2 if want_final else 1))
+    except (KeyError, TypeError, ValueError, UnicodeError):
+        return unproved
+
+
+def _require_proxy_selection(source, options, destination):
+    proof = _selected_proxy_jump(source, options, destination)
+    require(proof.status in ('SELECTED_CHAIN', 'PROVED_NONE'), 4, 'SSH_CONFIG_UNVERIFIED')
+    return proof
+
+
+def _transport_proxy_gate(closure, options, destination=None):
+    # All admitted sources, including unselected blocks, are checked.
+    # Never infer hop or selection authority from SSSD metadata.
     declared = (*closure.proxy_options, *options)
     commands = {v for k, v in declared if k == 'proxycommand'}
     jumps = [v for k, v in declared if k == 'proxyjump']
+    # Preserve the whole-closure unsafe gate, even for unselected directives.
+    # CLI cycles are rejected before native parsing, including ignored options.
+    for k, v in options:
+        if k == 'proxyjump':
+            _jump_sequence(v, destination)
     require(len(commands) <= 1 and not (commands and jumps and
             (commands != {'none'} or any(v.lower() != 'none' for v in jumps))),
             4, 'SSH_PROXY_CONFLICT')
@@ -977,6 +1132,14 @@ def _transport_proxy_gate(closure, options):
         require(_config(closure.path) == closure.fingerprint, 4, 'CONNECTION_CONTEXT_DRIFT')
         # Metadata-qualified shape is recognized, NOT transport-qualified.
         raise Denied(4, 'SSSD_PROXY_UNQUALIFIED')
+    if destination is not None:
+        source = _proxy_source(closure)
+        selected = _require_proxy_selection(source, options, destination)
+        if selected.chain:
+            # The first jump has no generated CLI prefix. Its independently
+            # selected source MUST prove no further jump, before any -G.
+            first = _require_proxy_selection(source, (), selected.chain[0][1])
+            require(first.status == 'PROVED_NONE', 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
 
 
 # Controller-lifetime deny-only state. The actual native Linux workers
@@ -1034,13 +1197,14 @@ def _snapshot_ledger_stop(ledger):
 
 class _SnapshotPath(str):
     """Pinned private closure, valid only inside its owning context."""
-    def __new__(cls, path, fd, files, logical):
+    def __new__(cls, path, fd, files, logical, proxy_source):
         obj = super().__new__(cls, str(path))
         obj.fd = fd
         obj.directory = path.parent
         obj.identity = _node_id(os.fstat(fd), True)
         obj.files = files
         obj.logical = logical
+        obj.proxy_source = proxy_source
         obj.active = True
         return obj
 
@@ -1117,13 +1281,17 @@ def _validated_snapshot(path, fingerprint):
                         data.append(b'Include ' + (b' '.join(os.fsencode(x) for x in children)
                                     if children else os.fsencode(directory/'empty-*')) + b'\n')
                         plan.append(('include', tuple(x.name for x in children)))
+                if names[node] == snapshot:
+                    data.insert(0, _SCAN_PROFILE_CONFIG)
+                    plan.insert(0, _SCAN_PROFILE_CONFIG)
                 write(names[node], b''.join(data), tuple(plan))
             if snapshot not in names.values():
                 roots = [names[x] for x in closure.roots if x is not None]
-                write(snapshot, _NO_MUX_CONFIG + b''.join(b'Include ' + os.fsencode(p) + b'\n' for p in roots),
-                      (_NO_MUX_CONFIG, ('roots', tuple(p.name for p in roots))))
+                write(snapshot, _SCAN_PROFILE_CONFIG + b''.join(b'Include ' + os.fsencode(p) + b'\n' for p in roots),
+                      (_SCAN_PROFILE_CONFIG, ('roots', tuple(p.name for p in roots))))
             snapshot_binding = _SnapshotPath(snapshot, fd, files,
-                hashlib.sha256(repr((fingerprint, logical)).encode('ascii')).hexdigest())
+                hashlib.sha256(repr((fingerprint, logical)).encode('ascii')).hexdigest(),
+                _proxy_source(closure))
             snapshot_binding.check()
         except (OSError, ValueError):
             raise Denied(4, 'SSH_CONFIG_SNAPSHOT_ERROR') from None
@@ -1235,16 +1403,17 @@ def _native_argv(conn):
         _option('port', str(port))
     closure = _config_closure(path)
     _, options = _args([x for group in groups for x in group])
-    _transport_proxy_gate(closure, options)
+    _transport_proxy_gate(closure, options, host)
     fingerprint = closure.fingerprint
     conn.host = host
     with _no_mux(conn):
         argv = tuple(conn._build_command(binary, 'ssh', host, COMMAND))
     actual_path, actual_options = _args([x.decode('utf-8') for x in argv[1:-2]])
     require(actual_path == path and argv[-2:] == (host.encode(), COMMAND.encode()), 4, 'CONNECTION_POLICY_DENIED')
-    _transport_proxy_gate(closure, actual_options)
-    require([v for k, v in options if k == 'proxycommand'] ==
-            [v for k, v in actual_options if k == 'proxycommand'], 4, 'CONNECTION_CONTEXT_DRIFT')
+    _transport_proxy_gate(closure, actual_options, host)
+    require([(k, v) for k, v in options if k in ('proxycommand', 'proxyjump')] ==
+            [(k, v) for k, v in actual_options if k in ('proxycommand', 'proxyjump')],
+            4, 'CONNECTION_CONTEXT_DRIFT')
     return argv, fingerprint
 
 
@@ -1280,37 +1449,95 @@ def _ssh_binary_identity(binary):
         raise Denied(4, 'CONNECTION_CONTEXT_DRIFT') from None
 
 
+def _snapshot_argv(raw, snapshot):
+    args = list(raw[1:-2])
+    if b'-F' in args:
+        args[args.index(b'-F') + 1] = os.fsencode(snapshot)
+    else:
+        args = [b'-F', os.fsencode(snapshot), *args]
+    return (b'/usr/bin/ssh', *map(os.fsencode, _SCAN_PROFILE_ARGS), *args, *raw[-2:])
+
+
+# Comparison evidence is immutable and ordered first jump -> destination.
+# It carries no usable pathname for a retired private snapshot. The live
+# plan separately pins each exact argv to the actual SnapshotPath object.
+_HopProjection = namedtuple('_HopProjection',
+    'selected host user port prefix source binary logical proof profile gssapi dependencies argv selection')
+_HopConsumption = namedtuple('_HopConsumption', 'snapshot args projection')
+
+
+def _hop_argv(binding, chain, index):
+    _, host, user, port = chain[index]
+    args = [*_SCAN_PROFILE_ARGS, '-F', str(binding.snapshot)]
+    if port:
+        args += ['-o', 'Port=' + port]
+    if user:
+        args += ['-o', 'User=' + user]
+    if index:
+        args += ['-o', 'ProxyJump=' + ','.join(x[0] for x in chain[:index])]
+    return tuple([*args, host])
+
+
+def _logical_hop_args(args, snapshot):
+    require(args.count('-F') == 1 and args[args.index('-F') + 1] == str(snapshot),
+            4, 'BATCH_GUARD_DENIED')
+    result = list(args)
+    result[result.index('-F') + 1] = '<same-private-snapshot>'
+    return tuple(result)
+
+
+def _dependency_disposition(entries, gssapi, via_jump):
+    # Raw directives are closed before -G. Also refuse unexpected effective
+    # dependency mechanisms; absence of a default field is NOT proof that
+    # a service, credential or IPC will be unused. No QUALIFIED state.
+    optional_no = ('addkeystoagent', 'hostbasedauthentication', 'enablesshkeysign',
+                   'gssapikeyexchange', 'gssapitrustdns', 'gssapirenewalforcesrekey',
+                   'proxyusefdpass', 'forkafterauthentication', 'tunnel', 'gatewayports',
+                   'streamlocalbindunlink', 'nohostauthenticationforlocalhost', 'verifyhostkeydns')
+    denied = any(k in entries and entries[k] not in (['no'], ['false'], ['0']) for k in optional_no)
+    for key, allowed in (('identityagent', ('none', 'SSH_AUTH_SOCK')),
+                         ('pkcs11provider', ('none',)), ('securitykeyprovider', ('internal', 'none')),
+                         ('knownhostscommand', ('none',)), ('remotecommand', ('none',)),
+                         ('sessiontype', ('default',))):
+        if key in entries and (len(entries[key]) != 1 or entries[key][0] not in allowed):
+            denied = True
+    result = (('fixed_client', 'UNQUALIFIED'), ('identity_source', 'UNQUALIFIED'),
+              ('sssd_helper', 'NOT_APPLICABLE'),  # recognized SSSD is stopped before -G
+              ('nss_sssd_nscd', 'UNQUALIFIED'),
+              ('gssapi_kerberos', 'UNQUALIFIED' if gssapi else 'NOT_APPLICABLE'),
+              ('local_authentication', 'UNQUALIFIED'), ('known_hosts', 'UNQUALIFIED'),
+              ('service_cache', 'UNQUALIFIED'), ('ipc_internal_network', 'UNQUALIFIED'),
+              ('proxyjump_child', 'UNQUALIFIED' if via_jump else 'NOT_APPLICABLE'),
+              ('unexpected_dependency', 'DENIED' if denied else 'NOT_APPLICABLE'))
+    require(all(state != 'DENIED' for _, state in result), 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
+    return result
+
+
 class _SnapshotBinding:
     """Ephemeral final argv and proof, never a public/serialized grant."""
     def __init__(self, argv, path, fingerprint, snapshot, binary):
         self.raw = tuple(argv)
         self.path, self.fingerprint, self.snapshot = path, fingerprint, snapshot
         self.binary, self.binary_identity = binary, _ssh_binary_identity(binary)
-        args = list(argv[1:-2])
-        if b'-F' in args:
-            args[args.index(b'-F') + 1] = os.fsencode(snapshot)
-        else:
-            args = [b'-F', os.fsencode(snapshot), *args]
-        self.argv = (b'/usr/bin/ssh', *args, *argv[-2:])
+        self.argv = _snapshot_argv(self.raw, snapshot)
         self.evidence = None
+        self._hop_plan = ()
         self.used = False
         self.hop_status = 'NOT_APPLICABLE'
-        self._origin = (snapshot, self.raw, path, fingerprint, binary, self.binary_identity, self.argv)
+        self._origin = (snapshot, self.raw, path, fingerprint, binary, self.binary_identity, self.argv,
+                        snapshot.proxy_source)
         self._proved = None
 
     def check(self):
-        require(self.snapshot is self._origin[0] and self._origin[1:] == (
-            self.raw, self.path, self.fingerprint, self.binary, self.binary_identity, self.argv),
+        require(self.snapshot is self._origin[0] and self._origin[1:-1] == (
+            self.raw, self.path, self.fingerprint, self.binary, self.binary_identity, self.argv)
+            and self.snapshot.proxy_source is self._origin[-1]
+            and self.snapshot.proxy_source.fingerprint == self.fingerprint,
             4, 'BATCH_GUARD_DENIED')
         self.snapshot.check()
         require(_fixed_ssh(self.raw) == self.binary and _ssh_binary_identity(self.binary) == self.binary_identity
                 and _config(self.path) == self.fingerprint, 4, 'CONNECTION_CONTEXT_DRIFT')
-        args = list(self.raw[1:-2])
-        if b'-F' in args:
-            args[args.index(b'-F') + 1] = os.fsencode(self.snapshot)
-        else:
-            args = [b'-F', os.fsencode(self.snapshot), *args]
-        require(self.argv == (b'/usr/bin/ssh', *args, *self.raw[-2:]), 4, 'BATCH_GUARD_DENIED')
+        require(self.argv == _snapshot_argv(self.raw, self.snapshot), 4, 'BATCH_GUARD_DENIED')
         self.snapshot.check()
 
 
@@ -1324,12 +1551,12 @@ def _proved_ssh(argv, fingerprint):
     try:
         closure = _config_closure(path)
         require(closure.fingerprint == fingerprint, 4, 'CONNECTION_CONTEXT_DRIFT')
-        _transport_proxy_gate(closure, options)
+        _transport_proxy_gate(closure, options, os.fsdecode(argv[-2]))
         binary = _fixed_ssh(argv)
         with _validated_snapshot(path, fingerprint) as snapshot:
             binding = _SnapshotBinding(argv, path, fingerprint, snapshot, binary)
             binding.evidence = _effective_ssh_proof(binding, closure, options)
-            binding._proved = (binding.evidence, binding.hop_status)
+            binding._proved = (binding.evidence, binding.hop_status, binding._hop_plan)
             active = _FINAL_BINDING.set(binding)
             try:
                 yield binding
@@ -1350,16 +1577,56 @@ def _terminal_snapshot_witness(binding, expected):
     # transport callback. A comparison proof is not a reusable grant.
     require(type(binding) is _SnapshotBinding and binding is _FINAL_BINDING.get()
             and not binding.used and binding.evidence == expected
-            and binding._proved == (binding.evidence, binding.hop_status), 4, 'BATCH_GUARD_DENIED')
+            and binding._proved == (binding.evidence, binding.hop_status, binding._hop_plan),
+            4, 'BATCH_GUARD_DENIED')
     binding.check()
+    _check_hop_plan(binding, binding.evidence, binding._hop_plan)
     binding.used = True
+
+
+def _selection_for_argv(binding, args):
+    path, options = _args(args[:-1])
+    require(path == str(binding.snapshot), 4, 'BATCH_GUARD_DENIED')
+    return _require_proxy_selection(binding.snapshot.proxy_source, options, args[-1])
+
+
+def _check_hop_plan(binding, evidence, plan):
+    require(type(evidence) is tuple and 0 < len(evidence) <= _CONFIG_FILES + 1
+            and type(plan) is tuple and len(plan) == len(evidence)
+            and all(type(h) is _HopProjection for h in evidence), 4, 'BATCH_GUARD_DENIED')
+    dest = os.fsdecode(binding.raw[-2])
+    destination_args = tuple(os.fsdecode(x) for x in binding.argv[1:-1])
+    # The source selection, not the accepted effective prefix, is authority.
+    chain = _selection_for_argv(binding, destination_args).chain
+    require(len(evidence) == len(chain) + 1, 4, 'BATCH_GUARD_DENIED')
+    for i, (h, consumer) in enumerate(zip(evidence, plan)):
+        args = (_hop_argv(binding, chain, i) if i < len(chain) else
+                destination_args)
+        selected = chain[i][0] if i < len(chain) else dest
+        selection = _selection_for_argv(binding, args)
+        require(type(consumer) is _HopConsumption and consumer.snapshot is binding.snapshot
+                and consumer.args == args and consumer.projection == h
+                and h.selected == selected and h.host == args[-1]
+                and h.prefix == tuple(x[0] for x in chain[:i])
+                and selection.chain == chain[:i] and h.selection == selection
+                and h.source == (binding.raw, binding.fingerprint)
+                and h.binary == (str(binding.binary), binding.binary_identity)
+                and h.logical == binding.snapshot.logical and h.profile == _SCAN_PROFILE
+                and h.argv == _logical_hop_args(args, binding.snapshot)
+                and all(state in ('NOT_APPLICABLE', 'UNQUALIFIED') for _, state in h.dependencies),
+                4, 'BATCH_GUARD_DENIED')
+    binding.snapshot.check()
 
 
 def _effective_ssh_proof(binding, closure, options):
     path, fingerprint, binary = binding.path, binding.fingerprint, binding.binary
     snapshot = binding.snapshot
+    require(closure.path == path and closure.fingerprint == fingerprint
+            and _proxy_source(closure) == snapshot.proxy_source
+            and _args([os.fsdecode(x) for x in binding.raw[1:-2]]) == (path, options),
+            4, 'CONNECTION_CONTEXT_DRIFT')
     # -G evaluates only the validated private closure, never a live transport.
-    def dump(args):
+    def dump(args, selection):
         binding.check()
         left = signal.getitimer(signal.ITIMER_REAL)[0]
         budget = min(5, left) if left > 0 else 5
@@ -1372,10 +1639,21 @@ def _effective_ssh_proof(binding, closure, options):
             key, sep, val = line.partition(' ')
             require(sep and key and val, 3, 'OPENSSH_EFFECTIVE_CONFIG_UNAVAILABLE')
             entries.setdefault(key, []).append(val)
+        jumps = entries.get('proxyjump', [])
+        require(len(jumps) <= 1, 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
+        if jumps:
+            _option('proxyjump', jumps[0])
+            require(_jump_sequence(jumps[0], args[-1]) == selection.chain,
+                    4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
+        else:
+            # Native -G may omit none. Missing is not proof of none.
+            require(selection.status == 'PROVED_NONE', 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
         def one(key, allowed):
             require(len(entries.get(key, [])) == 1 and entries[key][0] in allowed,
                     4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
         one('hostname', [args[-1]])
+        if 'host' in entries:
+            one('host', [args[-1]])
         selected, declared = _args(args[:-1])
         require(selected == str(snapshot), 4, 'BATCH_GUARD_DENIED')
         first = {}
@@ -1388,26 +1666,36 @@ def _effective_ssh_proof(binding, closure, options):
             require(len(entries.get(key, [])) == 1, 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
             _option(key, entries[key][0])
         _address(entries['hostname'][0])
-        one('stricthostkeychecking', ('yes', 'ask', 'true'))
-        one('controlmaster', ('no', 'false'))
-        one('controlpersist', ('no', '0', 'false'))
-        require(entries.get('controlpath', ['none']) == ['none'], 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
+        for key, value in _SCAN_PROFILE:
+            k = key.lower()
+            require(first.get(k) == value, 4, 'BATCH_GUARD_DENIED')
+            if k == 'controlpath':
+                # OpenSSH -G omits the explicit none pathname. The exact
+                # forced first-set argv and root plus absent/none is the
+                # existing no-mux contract, never a default-path fallback.
+                require(entries.get(k, ['none']) == ['none'], 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
+            else:
+                one(k, ('yes', 'true') if value == 'yes' else
+                    ('no', 'false', '0') if k == 'controlpersist' else ('no', 'false'))
         one('canonicalizehostname', ('no', 'false'))
-        one('batchmode', ('yes', 'true'))
         one('hashknownhosts', ('yes', 'no'))
         for pattern in entries.get('sendenv', []):
             require(pattern in _SENDENV_NAMES, 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
         one('gssapiauthentication', ('yes', 'no', 'true', 'false'))
-        for key in ('forwardagent', 'forwardx11', 'permitlocalcommand',
-                    'gssapidelegatecredentials', 'updatehostkeys'):
-            one(key, ('no', 'false'))
+        for key in ('gssapiauthentication', 'hashknownhosts'):
+            if key in first:
+                require((entries[key][0] in ('yes', 'true')) == (first[key].lower() == 'yes'),
+                        4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
         for key in ('identityfile', 'userknownhostsfile', 'globalknownhostsfile'):
-            require(entries.get(key), 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
-            for record in entries[key]:
+            records = entries.get(key, [])
+            require(records and (key == 'identityfile' or len(records) == 1),
+                    4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
+            for record in records:
                 for value in record.split():
-                    p = (_passwd_ssh_dir().parent / value[2:] if value.startswith('~/') else Path(value))
-                    require(p.is_absolute() and p.resolve() != Path('/dev/null')
-                            and value.lower() != 'none', 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
+                    try:
+                        _option(key, value)
+                    except Denied:
+                        raise Denied(4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG') from None
         require(entries.get('proxycommand', ['none']) == ['none'],
                 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
         if any(k == 'proxycommand' for k, _ in (*closure.proxy_options, *options)):
@@ -1421,32 +1709,48 @@ def _effective_ssh_proof(binding, closure, options):
         binding.snapshot.check()
         return entries, hashlib.sha256(snapshot.logical.encode('ascii') + b'\0'
                                       + repr(binding.binary_identity).encode('ascii') + b'\0' + out).hexdigest()
-    args = [x.decode('utf-8') for x in binding.argv[1:-1]]
-    effective, digest = dump(args)
-    jumps = effective.get('proxyjump', ['none'])
-    require(len(jumps) == 1, 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
-    _option('proxyjump', jumps[0])
-    proofs = [digest]
-    if jumps[0] != 'none':
-        chain = jumps[0].split(',')
-        for i in reversed(range(len(chain))):
-            jump = chain[i]
-            userhost, port = (jump.rsplit(':', 1) if ':' in jump else (jump, None))
-            user, host = (userhost.split('@', 1) if '@' in userhost else (None, userhost))
-            ja = ['-F', snapshot]
-            if port:
-                ja += ['-o', 'Port=' + port]
-            if user:
-                ja += ['-o', 'User=' + user]
-            prefix = ','.join(chain[:i])
-            if prefix:
-                ja += ['-o', 'ProxyJump=' + prefix]
-            j, proof = dump(ja + [host])
-            require(j.get('proxyjump', ['none']) == [prefix or 'none'], 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
-            proofs.append(proof)
+    args = tuple(x.decode('utf-8') for x in binding.argv[1:-1])
+    destination_selection = _selection_for_argv(binding, args)
+    chain = destination_selection.chain
+    # Close every actual proof argv against the same captured source BEFORE
+    # the first native result. Never infer an allowed chain from that result.
+    hop_inputs = []
+    for i in range(len(chain)):
+        ja = _hop_argv(binding, chain, i)
+        selection = _selection_for_argv(binding, ja)
+        require(selection.chain == chain[:i], 4, 'UNSUPPORTED_SSH_EFFECTIVE_CONFIG')
+        hop_inputs.append((ja, selection))
+    effective, digest = dump(args, destination_selection)
+
+    def project(selected, prefix, fields, proof, argv, selection):
+        gssapi = fields['gssapiauthentication'][0] in ('yes', 'true')
+        hop = _HopProjection(selected, fields['hostname'][0], fields['user'][0], int(fields['port'][0]),
+            tuple(x[0] for x in prefix), (binding.raw, fingerprint),
+            (str(binary), binding.binary_identity), snapshot.logical, proof, _SCAN_PROFILE, gssapi,
+            _dependency_disposition(fields, gssapi, bool(chain)), _logical_hop_args(argv, snapshot), selection)
+        return _HopConsumption(snapshot, argv, hop)
+
+    # Native destination first, then reverse prefix proofs as in T2a. Keep
+    # the resulting private consumption plan in actual connection order.
+    consumers = [project(args[-1], chain, effective, digest, args, destination_selection)]
+    for i in reversed(range(len(chain))):
+        ja, selection = hop_inputs[i]
+        j, proof = dump(ja, selection)
+        consumers.append(project(chain[i][0], chain[:i], j, proof, ja, selection))
+    plan = tuple(reversed(consumers))
+    evidence = tuple(c.projection for c in plan)
     binding.check()
-    binding.hop_status = 'SSH_PROXYJUMP_CONSUMPTION_UNQUALIFIED' if len(proofs) > 1 else 'NOT_APPLICABLE'
-    return tuple(proofs)
+    _check_hop_plan(binding, evidence, plan)
+    status = 'SSH_PROXYJUMP_CONSUMPTION_UNQUALIFIED' if chain else 'NOT_APPLICABLE'
+    if binding._proved is None:
+        binding._hop_plan, binding.hop_status = plan, status
+    else:
+        # Staged reproof never replaces the live proved plan or its authority.
+        require(binding._proved == (binding.evidence, binding.hop_status, binding._hop_plan)
+                and (evidence, status, plan) == binding._proved,
+                4, 'CONNECTION_CONTEXT_DRIFT')
+        _check_hop_plan(binding, binding.evidence, binding._hop_plan)
+    return evidence
 
 
 class _Context:
@@ -2490,7 +2794,7 @@ def _worker_boundary(ctx, name, registry, collect=None, staged=None):
                     try:
                         closure = _config_closure(binding.path)
                         _, options = _args([x.decode('utf-8') for x in binding.raw[1:-2]])
-                        _transport_proxy_gate(closure, options)
+                        _transport_proxy_gate(closure, options, os.fsdecode(binding.raw[-2]))
                         require(binding.used and _effective_ssh_proof(binding, closure, options) == expected[2],
                                 4, 'CONNECTION_CONTEXT_DRIFT')
                     finally:

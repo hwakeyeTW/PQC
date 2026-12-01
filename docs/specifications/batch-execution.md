@@ -957,3 +957,128 @@ Actual Controller/OL9, authentication, SSSD/NSS, genuine jump subprocess
 consumption, known-host writes and bounded real transport are NOT_TESTED or
 HOLD for T2b/T2c/Q2-B and release QA as separately authorized. Engineering
 evidence and independent review remain distinct from release acceptance.
+
+### T2b - Enterprise SSH dependency and side-effect contract
+
+Issue #8 AC-T2B-1-3 extends the private T2a binding, not the public
+manifest, receipts, failure codes or live authorization. All T2a raw,
+closure, source/binary identity, whole-batch static-before-proof, sticky
+cleanup, guarded/staged recheck and worker/lease limits remain mandatory.
+
+- Validate original admitted raw option groups, native builder, selected
+  original roots and all closure directives before introducing any scan
+  overlay. Reject unsafe original host-key, password, keyboard-interactive,
+  forwarding, delegation, update, arbitrary command, proxy or trust-file
+  settings even in an inactive block; the overlay is not a sanitization
+  escape hatch. Keep original first-set selection of non-profile options.
+- The only new private first-set profile is `StrictHostKeyChecking=yes`
+  (original yes/ask admitted), `BatchMode=yes`, `PasswordAuthentication=no`,
+  `KbdInteractiveAuthentication=no`, `UpdateHostKeys=no`, `ForwardAgent=no`,
+  `ForwardX11=no`, `GSSAPIDelegateCredentials=no`, `PermitLocalCommand=no`
+  plus existing `ControlMaster=no`, `ControlPersist=no`, `ControlPath=none`.
+  Prepend it to the private snapshot root (including ordered implicit
+  roots), and prepend its exact options to the bound destination and each
+  synthetic hop argv before original admitted options. The original raw
+  bytes/selection/fingerprint remain independently bound; apart from this
+  profile and the already approved `-F` replacement/no-mux, preserve their
+  order and intent. Never modify original configuration, authentication or
+  trust material. Unknown/changed host keys must fail without a prompt or
+  automatic trust on a future qualified transport. Do not read key,
+  ticket, credential or known-host contents, create trust files or allow
+  UpdateHostKeys. Preserve GSSAPI yes/no intent, approved IdentityFile and
+  known-host paths, SendEnv order and HashKnownHosts. Reject /dev/null,
+  none and invalid trust paths. HashKnownHosts is not evidence of no writes.
+- Each native `-G` result must establish the unique effective profile,
+  destination and explicit user/port, and safe forwarding/command/proxy
+  constraints. For ControlPath=none the existing native representation may
+  omit the pathname: only the explicit forced first-set none plus absent or
+  unique none is accepted, never an ambient/default control pathname.
+  Missing, duplicate, conflicting or unsupported required fields deny.
+  Explicit CLI first-set GSSAPI and HashKnownHosts intent must also match
+  the unique effective value; syntactically valid opposite values deny.
+- Build an immutable bounded ordered projection of the exact selected
+  ProxyJump prefix sequence (first jump through destination), with each
+  selected literal, effective host/user/port, prefix, original raw argv
+  and closure fingerprint, pinned binary identity, logical snapshot,
+  full effective proof digest, effective safe profile, GSSAPI intent,
+  dependency disposition, logical proof argv and independent selected-source
+  evidence. The actual private plan pins each consumer argv to the same
+  live SnapshotPath object. A flat list of admitted ProxyJump declarations
+  is only a whole-closure safety check, never selected authority.
+- F-T2B-R1-01: derive ProxyJump-only first-set evidence from the original
+  admitted argv and the immutable ordered closure captured when rendering
+  the private snapshot. No reread by the selector and no inference from
+  the effective `-G` proxyjump field. The only selection states are
+  SELECTED_CHAIN, PROVED_NONE (explicit none or no applicable declaration),
+  and UNPROVED (deny). In the previously admitted all-none proxy mixture,
+  ProxyCommand none also occupies the first-set slot. Keep the selected
+  declaration's CLI position or
+  root/Include occurrence/part and pass, without a live source-path grant.
+  The closed language is the existing literal Host patterns with `*`, `?`
+  and negation, plus `Match final all` and ordered Include edges. Match
+  admitted ASCII Host patterns case-sensitively; a matching negation vetoes
+  positives. Each Include inherits the caller state, suppresses all matches
+  under inactive callers, and restores the caller after each child. Repeated
+  occurrences are not deduplicated. The explicit root or implicit user then
+  system roots start active; final pass retains an already selected first
+  value and otherwise uses the native lowercased hostname with canonicalization
+  disabled. This limited selector does not replace OpenSSH, change the
+  admitted grammar, or extend the existing file/expansion/depth/byte caps.
+  The whole closure remains statically admitted, including inactive unsafe
+  directives, mixed-proxy and SSSD denial. If selection cannot be proved,
+  fail closed before native proof; do not reinterpret unproved as none.
+- Before the first native proof, close the destination and each generated
+  hop argv against that captured graph and its own CLI first-set. Require
+  every effective `proxyjump` result to match the independently selected
+  literal chain exactly; missing or unique none is permitted only for
+  PROVED_NONE. The first hop has no generated CLI prefix and must itself
+  prove none; do not inject ProxyJump=none to conceal an extra source-selected
+  hop. Reject selected repeated/cyclic literal hosts before native proof and
+  reject duplicate, malformed, omitted-required or inactive-substituted
+  effective chains before accepting a projection. No arbitrary inventory
+  host, ambient proxy fallback, or replacement chain is authorized;
+  literal aliases/DNS equivalence are not claimed proven.
+  The native proof order remains destination then reverse prefixes, within
+  existing caps and deadlines. The one-use synthetic witness and staged
+  reproof check the full ordered plan, independent selection evidence and
+  same live snapshot, not merely a digest or an internally self-consistent
+  effective prefix. Re-derive the selected sequence from the captured graph
+  and each actual proof argv; staged reproof cannot replace the original plan. No
+  caller-supplied plan, retired binding, extra command or alternate snapshot
+  may authorize consumption. There is no new SSH chain or ProxyCommand
+  executor. `SSH_PROXYJUMP_CONSUMPTION_UNQUALIFIED` remains in force.
+- The private dependency disposition is deny-only: NOT_APPLICABLE,
+  UNQUALIFIED or DENIED, never a qualification grant. Fixed client and
+  identity source checks establish only bounded configuration identity.
+  NSS/SSSD/NSCD, existing local authentication, known-host reads, service
+  cache effects and possible IPC/internal-network dependencies remain
+  unqualified even with GSSAPI=no. GSSAPI=yes adds unqualified Kerberos
+  dependency; no is not proof of no NSS/IPC. ProxyJump adds unqualified
+  real child consumption. Exact SSSD helper grammar and local metadata
+  are recognized but remain `SSSD_PROXY_UNQUALIFIED` before native `-G`;
+  never invoke the helper or fall back to direct/other proxy. Unknown
+  effective dependency mechanisms (including arbitrary agent/socket,
+  external providers, commands and cache-changing options) deny; omission
+  of a default field is not proof of absence of a service dependency.
+  Keep the fixed minimal `-G` environment and time/output limits, no new
+  DNS, service IPC, agent/ticket access or cache allowance. Do not expose
+  private argv/hops/paths/credential material in public errors, accept a
+  caller/env/hostvar qualification override, or create persistent grants.
+  The empty registry and hard live rejection remain unchanged.
+
+Q2-B requires separate Owner authorization after T2c, with fixed actual
+OL client and approved Controller/Lab endpoints and existing authentication:
+prove before-connect exact scope, every genuine ProxyJump child (argv0,
+shell/PATH, config source, same validated snapshot or separately approved
+mechanism) and necessary forwarding; actual direct, SSSD/NSS/NSCD and
+GSSAPI/Kerberos/local authentication dependencies; known/unknown/changed
+host-key controls and no prompt, unauthorized writes/cache changes,
+credential forwarding or arbitrary IPC. Collect only anonymous bounded
+evidence and compare before/after. Observed traces alone do not authorize
+before-connect behavior. Any unavoidable agent/ticket/service dependency
+requires exact approved purpose, authority, effects and limits; any service
+cache write or unobservable side effect remains HOLD without Owner decision.
+No Q2-A rerun, original SSH _run, real transport, service execution or
+production changes are authorized by T2b. Focused tests use isolated native
+-G and synthetic consumer/worker evidence; actual qualification and #28
+release QA remain distinct, NOT_TESTED/HOLD until their approved work.
