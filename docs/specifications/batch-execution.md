@@ -206,8 +206,8 @@ same private closure while its files remain alive, prove a safe exact
 minimal environment for the destination and every jump (the LC_* pattern
 is not an arbitrary environment transmission grant), and validate
 known_hosts/host-key verification and write side effects independently.
-This candidate still cleans up before returning proof and retains
-`LIVE_NOT_AVAILABLE`. Engineering delivery is not independent review,
+The earlier B proof-only lifetime is superseded by the T2a contract below.
+T2a retains `LIVE_NOT_AVAILABLE`. Engineering delivery is not independent review,
 formal OL support or release acceptance.
 
 The S1 layer alone does not assert a 15-second complete
@@ -231,8 +231,8 @@ vars, change-on-second-load trap, literal scope and profile precedence,
 provider error/duplicate/output/timeout/residual process rejection, forged
 request, native option rejection, actual fake SSH subprocess positive
 control and a test-only instrumented native `_run` boundary. The latter
-substitutes only the unavailable OpenSSH effective-config proof; it is not
-a proof of actual OpenSSH option consumption. A separate required test must
+uses a bounded synthetic `-G` snapshot reader; it is not a proof of actual
+OpenSSH option consumption. A separate required test must
 exercise real `ssh -G` on the synthetic configuration and then the guarded
 native boundary. If OpenSSH is absent, the test confirms fail-closed and
 records NOT_TESTED; this is an S1-02 HOLD, not a successful S1 acceptance.
@@ -888,3 +888,72 @@ isolated native client `-G` only. No actual OL9 helper execution, installed
 Controller configuration, GSSAPI authentication, NSS/SSSD IPC, transport,
 known-host write safety or remote cleanup is qualified. T2 and Q2-B remain
 separately authorized work; real transport and #28 remain HOLD/NOT_READY.
+
+### T2a — Same-proved / same-consumed restricted configuration
+
+T2a supersedes B's proof-only snapshot lifetime, not its admitted source
+syntax or live-transport restrictions. See Issue #8 approved T2a AC-T2A-1–3
+and the T1 contract above. Raw Ansible option groups, native builder argv,
+original root selection, closure fingerprint and entire batch scope remain
+separate comparison evidence. All targets' static checks, including fixed
+client resolution, precede native `-G`; the final guard rechecks the frozen
+scope, original source and raw/native bindings before the witness.
+
+- Use the same ordered, bounded closure, including explicit or ordered
+  user/system roots, Host and Match final, first-set, literal Include/glob
+  edges and qualified managed OS links. Render Includes only to generated
+  private filenames. Preserve the existing scan-only no-mux precedence and
+  all T1 host-key, forwarding, credential and SSSD rejection rules.
+- The private 0700 directory and exclusive 0600 single-link regular files
+  have a pinned directory descriptor, exact directory membership, per-file
+  no-follow identity and bounded byte checks. Check these before/after the
+  native parser and immediately at the final synthetic witness; source and
+  fixed client identity/content also remain bound. The comparison evidence
+  hashes the deterministic logical closure render and full effective output
+  with the executable identity. It does not compare randomly allocated
+  private pathnames as stable identities or discard effective fields.
+- The final binding retains the actual raw builder argv and derives exactly
+  one absolute `/usr/bin/ssh` argv with the validated `-F` replaced by, or
+  one `-F` prepended for, the same still-live snapshot. Keep all other
+  admitted options, their order, the destination and fixed command. The
+  destination `-G` consumes that exact option vector and destination (not
+  the raw command); explicit user/port and destination must match. Every
+  synthetic hop check uses the same snapshot, literal remaining prefix,
+  host and any explicit user/port. There is no original-config reopen by
+  the final synthetic consumer or ambient config fallback.
+- Only the private active binding may reach the one-use restricted final
+  witness, after comparison with preflight. Its origin, proof and live
+  snapshot are checked; an equivalent digest, another snapshot or a retired
+  binding is not authority. S1 then retains `_stop_s1`; S2 keeps the
+  binding through the synthetic worker bridge, and staged rechecks use the
+  same live binding for the selected target. No original SSH `_run` is
+  called. The private hop status `SSH_PROXYJUMP_CONSUMPTION_UNQUALIFIED`
+  means the actual automatic ProxyJump subprocess/config consumption is
+  not proved: all real transport remains denied. SSSD remains denied even
+  with matched metadata. GSSAPI syntax is not authentication qualification.
+- Retire the binding and clean the owned directory on exit, error or
+  timeout. A reported or unconfirmed snapshot cleanup failure latches a
+  private deny-only byte inherited by the actual native fork workers before
+  exception conversion or result delivery. The surviving controller retains
+  the poison across Contexts, sessions, ledgers and waves; null/lost results
+  and worker termination cannot clear an already latched failure. Subsequent
+  proof/dispatch guards reject it. Controller polling and final worker cleanup
+  observe it, stop the existing fatal ledger and staged lease, and retain the
+  original owned-worker termination path. No new stage starts on a stopped
+  lease; previously confirmed observations remain under the original contract.
+  Ordinary host errors and normal cleanup do not set the byte. Allocation or
+  read uncertainty denies; no public receipt field, raw error, persistent
+  state, reset or success authority is introduced. Do not delete a substituted
+  directory. The original guard/worker deadlines remain;
+  a native `-G` uses at most five seconds and the remaining guard budget.
+  This remains a trusted-UID restricted engineering contract, not proof
+  against an arbitrary privileged/same-UID process or of actual SSH child
+  reopening, termination, cache side effects or remote cleanup.
+
+No change to plan-only, public flags, Inventory, adapters, RunStore or live
+gates is authorized by T2a. Tests use anonymous synthetic sources, the
+approved isolated native client `-G`, and a fake terminal/collector consumer.
+Actual Controller/OL9, authentication, SSSD/NSS, genuine jump subprocess
+consumption, known-host writes and bounded real transport are NOT_TESTED or
+HOLD for T2b/T2c/Q2-B and release QA as separately authorized. Engineering
+evidence and independent review remain distinct from release acceptance.
