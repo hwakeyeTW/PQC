@@ -932,10 +932,19 @@ scope, original source and raw/native bindings before the witness.
   not proved: all real transport remains denied. SSSD remains denied even
   with matched metadata. GSSAPI syntax is not authentication qualification.
 - Retire the binding and clean the owned directory on exit, error or
-  timeout. A reported or unconfirmed cleanup failure poisons subsequent
-  guards in that process; an unconfirmed worker result is a fatal stop in
-  the existing controller ledger, not a successful receipt. Do not delete
-  a substituted directory. The original guard/worker deadlines remain;
+  timeout. A reported or unconfirmed snapshot cleanup failure latches a
+  private deny-only byte inherited by the actual native fork workers before
+  exception conversion or result delivery. The surviving controller retains
+  the poison across Contexts, sessions, ledgers and waves; null/lost results
+  and worker termination cannot clear an already latched failure. Subsequent
+  proof/dispatch guards reject it. Controller polling and final worker cleanup
+  observe it, stop the existing fatal ledger and staged lease, and retain the
+  original owned-worker termination path. No new stage starts on a stopped
+  lease; previously confirmed observations remain under the original contract.
+  Ordinary host errors and normal cleanup do not set the byte. Allocation or
+  read uncertainty denies; no public receipt field, raw error, persistent
+  state, reset or success authority is introduced. Do not delete a substituted
+  directory. The original guard/worker deadlines remain;
   a native `-G` uses at most five seconds and the remaining guard budget.
   This remains a trusted-UID restricted engineering contract, not proof
   against an arbitrary privileged/same-UID process or of actual SSH child

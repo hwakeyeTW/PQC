@@ -531,6 +531,7 @@ def test_snapshot_cleanup_failure_discards_completed_proof(snapshot_source, snap
     source, argv = snapshot_source
     calls, _ = snapshot_consumer
     monkeypatch.setattr(batch, '_SNAPSHOT_POISONED', False)
+    monkeypatch.setattr(batch, '_SNAPSHOT_LATCH', None)
     original = batch.tempfile.TemporaryDirectory.cleanup
 
     def fail_after_cleanup(directory):
@@ -1827,6 +1828,7 @@ def test_transport_t2a_sticky_cleanup(snapshot_source, snapshot_consumer, monkey
     calls, _ = snapshot_consumer
     original = batch.tempfile.TemporaryDirectory.cleanup
     monkeypatch.setattr(batch, '_SNAPSHOT_POISONED', False)
+    monkeypatch.setattr(batch, '_SNAPSHOT_LATCH', None)
     def cleanup(directory):
         original(directory)
         raise OSError('synthetic failure')
@@ -2047,3 +2049,208 @@ def test_transport_t2a_worker_argv_drift(native, snapshot_consumer, monkeypatch,
         with pytest.raises(batch.Denied):
             actual.exec_command(batch.COMMAND, sudoable=False)
     assert len(calls) == 4 and not marker.exists() and provider_calls() == [['--list']]
+
+
+@pytest.fixture
+def transport_t2a_fix_isolated(monkeypatch):
+    # Test-only fixture isolation. The production controller never resets.
+    monkeypatch.setattr(batch, '_SNAPSHOT_POISONED', False)
+    monkeypatch.setattr(batch, '_SNAPSHOT_LATCH', None)
+
+
+def _transport_t2a_fix_context(native):
+    source, _, request, _, _, _ = native
+    flags = {f: f == PKG for f in batch._COLLECTORS}
+    return batch._Context(source(overrides={h: {PKG: True} for h in (A, B)}),
+                          dict(request(**flags), forks=1))
+
+
+def _transport_t2a_fix_fresh_context(native, tmp_path, calls):
+    # Reuse only this test's own provider, in a fresh inventory context.
+    (tmp_path / 'trace').unlink()
+    fresh = _transport_t2a_fix_context(native)
+    before = len(calls)
+    for operation in (fresh._preflight, lambda: batch.execute_batch(fresh)):
+        with pytest.raises(batch.Denied) as exc:
+            operation()
+        assert exc.value.reason == 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED'
+        assert len(calls) == before and not fresh._bound and not fresh._proofs
+    assert not fresh._batch_used and not (tmp_path / f'worker-{B}').exists()
+
+
+@pytest.mark.parametrize('mode', ['null', 'lost', 'normal', 'host-failure'])
+def test_transport_t2a_fix_native_cleanup_latch(native, native_client, tmp_path,
+                                                monkeypatch, transport_t2a_fix_isolated, mode):
+    from ansible.executor.process.worker import WorkerProcess
+    from ansible.plugins.connection import ssh
+    _, calls = native_client
+    _, provider_calls, _, _, marker, _ = native
+    ctx = _transport_t2a_fix_context(native)
+    parent = os.getpid()
+    failed = mode in ('null', 'lost')
+    actual_cleanup = batch.tempfile.TemporaryDirectory.cleanup
+    actual_queue = batch._make_queue
+    actual_track = batch._WorkerWave.track
+    actual_witness = batch._terminal_snapshot_witness
+    launched = []
+    binding_dir = []
+
+    def witness(binding, expected):
+        actual_witness(binding, expected)
+        if os.getpid() != parent:
+            binding_dir.append(Path(binding.snapshot).parent)
+
+    def cleanup(directory):
+        actual_cleanup(directory)
+        if (failed and os.getpid() != parent and binding_dir
+                and Path(directory.name) == binding_dir[-1]):
+            assert not Path(directory.name).exists()
+            (tmp_path / 'cleanup-failed').write_text(str(os.getpid()))
+            raise OSError('synthetic snapshot cleanup failure')
+
+    def queue_factory(*args, **kwargs):
+        q = actual_queue(*args, **kwargs)
+        put, send = q.put, q.send_task_result
+
+        def observed_put(raw):
+            msg = json.loads(raw)
+            put(raw)
+            (tmp_path / ('wire-' + msg['target_id'])).write_text(
+                'null' if msg['row'] is None else 'row')
+
+        def observed_send(result):
+            if failed and (tmp_path / 'cleanup-failed').exists():
+                assert os.getpid() != parent and batch._SNAPSHOT_POISONED
+                assert batch._SNAPSHOT_LATCH.value == 1
+                if mode == 'lost':
+                    (tmp_path / ('wire-' + A)).write_text('lost')
+                    os._exit(17)  # fault already latched; no native result sent
+            send(result)
+
+        q.put, q.send_task_result = observed_put, observed_send
+        return q
+
+    def track(wave, name, worker, task_uuid, end):
+        assert isinstance(worker, WorkerProcess) and worker.pid != parent
+        actual_track(wave, name, worker, task_uuid, end)
+        launched.append((name, worker.pid))
+        if failed and name == A:
+            # Test-only bounded timing control: exercise actual null conversion
+            # or lost send before allowing controller polling to reap the child.
+            # Do not replace the worker, its queue conversion or the ledger.
+            limit = min(end, time.monotonic() + 10)
+            while not (tmp_path / ('wire-' + A)).exists() and time.monotonic() < limit:
+                time.sleep(.01)
+            assert (tmp_path / ('wire-' + A)).exists(), 'required native send observation missing'
+
+    def forbidden(*args, **kwargs):
+        marker.write_text('ORIGINAL_RUN_FORBIDDEN')
+        pytest.fail('original _run')
+
+    def connection(name):
+        assert os.getpid() != parent
+        (tmp_path / ('worker-' + name)).write_text(str(os.getpid()))
+        return 'CONNECTION_FAILED' if mode == 'host-failure' and name == A else 'CONNECTED'
+
+    def adapter(name):
+        assert os.getpid() != parent and batch._FINAL_BINDING.get().used
+        return {'state': 'COLLECTED', 'reason_code': 'COLLECTED', 'rc': 0, 'collection_ids': []}
+
+    monkeypatch.setattr(batch, '_terminal_snapshot_witness', witness)
+    monkeypatch.setattr(batch.tempfile.TemporaryDirectory, 'cleanup', cleanup)
+    monkeypatch.setattr(batch, '_make_queue', queue_factory)
+    monkeypatch.setattr(batch._WorkerWave, 'track', track)
+    monkeypatch.setattr(ssh.Connection, '_run', forbidden)
+    monkeypatch.setattr(batch, '_restricted_connection', connection)
+    monkeypatch.setattr(batch, '_passive_adapters', lambda: {PKG: adapter})
+    rc, manifest = batch.execute_batch(ctx)
+    assert batch.validate_terminal_manifest(manifest, rc) is None
+    assert not marker.exists() and provider_calls() == [['--list']]
+    assert [name for name, _ in launched] == ([A] if failed else [A, B])
+    if failed:
+        assert rc == 6 and manifest['hosts'][0]['host_state'] == 'ERROR'
+        assert manifest['hosts'][1]['host_state'] == 'NOT_ATTEMPTED'
+        assert not any(c['state'] == 'COLLECTED' for c in manifest['hosts'][0]['collectors'])
+        assert (tmp_path / ('wire-' + A)).read_text() == mode
+        assert int((tmp_path / 'cleanup-failed').read_text()) == launched[0][1]
+        assert batch._SNAPSHOT_POISONED and batch._SNAPSHOT_LATCH.value == 1
+        _transport_t2a_fix_fresh_context(native, tmp_path, calls)
+        assert [name for name, _ in launched] == [A]
+    else:
+        assert not batch._SNAPSHOT_POISONED and batch._SNAPSHOT_LATCH.value == 0
+        assert not (tmp_path / 'cleanup-failed').exists()
+        assert manifest['hosts'][1]['host_state'] == 'COMPLETE'
+        assert manifest['hosts'][0]['host_state'] == ('COMPLETE' if mode == 'normal' else 'UNREACHABLE')
+        assert (tmp_path / ('wire-' + A)).read_text() == 'row'
+        assert (tmp_path / ('wire-' + B)).read_text() == 'row'
+        assert (rc == 0) == (mode == 'normal')
+
+
+def test_transport_t2a_fix_staged_cleanup_latch(native, native_client, tmp_path,
+                                                monkeypatch, transport_t2a_fix_isolated):
+    # Reuse the existing real P2 native WorkerProcess/typed stage fixture.
+    # Its test-only acquisition uses synthetic facts and local bounded RPM
+    # surrogate; its genuine SSH _run is never permitted.
+    from ansible.executor.process.worker import WorkerProcess
+    from ansible.plugins.connection import ssh
+    import test_scan_collectors as staged_helpers
+    _, calls = native_client
+    _, provider_calls, _, _, marker, _ = native
+    ctx = _transport_t2a_fix_context(native)
+    monkeypatch.setattr(staged_helpers, 'batch', batch)
+    driver = staged_helpers._p2_register(monkeypatch, ctx, tmp_path / 'trace', ol=True)
+    parent = os.getpid()
+    actual_cleanup = batch.tempfile.TemporaryDirectory.cleanup
+    actual_lease = batch._PlatformLease.__init__
+    actual_track = batch._WorkerWave.track
+    leases, launched = [], []
+
+    def cleanup(directory):
+        actual_cleanup(directory)
+        fault = tmp_path / 'staged-cleanup-failed'
+        if (os.getpid() != parent and Path(directory.name).name.startswith('pqc-ssh-')
+                and driver.markers(A, 'done') and not fault.exists()):
+            # A completed metadata stage is observed; the next guard's
+            # temporary proof snapshot must actually fail cleanup before
+            # the subsequent native stage launcher can begin.
+            assert not Path(directory.name).exists()
+            fault.write_text(str(os.getpid()))
+            raise OSError('synthetic staged snapshot cleanup failure')
+
+    def lease_init(self, *args, **kwargs):
+        actual_lease(self, *args, **kwargs)
+        assert os.getpid() == parent
+        leases.append(self)
+
+    def track(wave, name, worker, task_uuid, end):
+        assert isinstance(worker, WorkerProcess) and worker.pid != parent
+        actual_track(wave, name, worker, task_uuid, end)
+        launched.append((name, worker.pid))
+
+    def forbidden(*args, **kwargs):
+        marker.write_text('ORIGINAL_RUN_FORBIDDEN')
+        pytest.fail('original _run')
+
+    monkeypatch.setattr(batch.tempfile.TemporaryDirectory, 'cleanup', cleanup)
+    monkeypatch.setattr(batch._PlatformLease, '__init__', lease_init)
+    monkeypatch.setattr(batch._WorkerWave, 'track', track)
+    monkeypatch.setattr(ssh.Connection, '_run', forbidden)
+    rc, manifest, bundle = batch.execute_producer_batch(ctx, staged_helpers.RULES)
+    assert batch.validate_producer_manifest(manifest, rc) is None and rc == 6
+    assert [name for name, _ in launched] == [A]
+    assert int((tmp_path / 'staged-cleanup-failed').read_text()) == launched[0][1]
+    assert [r['ordinal'] for r in staged_helpers._p2_rows(driver, A)] == [0]
+    assert len(driver.markers(A, 'done')) == 1 and not driver.markers(B)
+    assert manifest['hosts'][0]['host_state'] == 'ERROR'
+    assert manifest['hosts'][1]['host_state'] == 'NOT_ATTEMPTED'
+    assert not bundle['document']['collections'] and A not in bundle['handoff_metrics']
+    assert batch._SNAPSHOT_POISONED and batch._SNAPSHOT_LATCH.value == 1
+    lease, = leases
+    with lease.locked() as data:
+        assert data[0] == 1
+    assert not lease.pending(A)
+    with pytest.raises(batch._Cancelled):
+        lease.begin(A, time.monotonic() + 60)
+    assert not marker.exists() and provider_calls() == [['--list']]
+    _transport_t2a_fix_fresh_context(native, tmp_path, calls)
+    assert [name for name, _ in launched] == [A]

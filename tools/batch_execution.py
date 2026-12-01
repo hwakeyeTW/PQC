@@ -979,11 +979,57 @@ def _transport_proxy_gate(closure, options):
         raise Denied(4, 'SSSD_PROXY_UNQUALIFIED')
 
 
-# Private process-local stop, including a failed or unconfirmed cleanup.
-# A new Context or proof must not clear it. Worker failure still goes through
-# the existing native result/ledger stop; no transport is enabled here.
+# Controller-lifetime deny-only state. The actual native Linux workers
+# inherit one shared byte before the first fork; there is no reset on a new
+# Context, ledger, session or wave. No result/diagnostic can clear it.
 _SNAPSHOT_POISONED = False
+_SNAPSHOT_LATCH = None
 _FINAL_BINDING = contextvars.ContextVar('_pqc_final_snapshot_binding', default=None)
+
+
+def _snapshot_poisoned():
+    global _SNAPSHOT_POISONED
+    if _SNAPSHOT_LATCH is not None:
+        try:
+            if _SNAPSHOT_LATCH.value != 0:
+                _SNAPSHOT_POISONED = True
+        except Exception:
+            # An unreadable deny indication is not permission to continue.
+            _SNAPSHOT_POISONED = True
+    return _SNAPSHOT_POISONED
+
+
+def _prepare_snapshot_latch():
+    global _SNAPSHOT_LATCH, _SNAPSHOT_POISONED
+    require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
+    if _SNAPSHOT_LATCH is None:
+        try:
+            from multiprocessing import get_context
+            # On the existing trusted Linux fork boundary, a byte store has
+            # no read-modify-write or lock ownership. All writers only set 1.
+            # A killed worker cannot strand the controller on a latch lock.
+            _SNAPSHOT_LATCH = get_context('fork').RawValue('B', 0)
+        except Exception:
+            _SNAPSHOT_POISONED = True
+            raise Denied(4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED') from None
+    require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
+
+
+def _latch_snapshot_cleanup():
+    global _SNAPSHOT_POISONED
+    # Preserve the fault in the inherited mapping BEFORE unwinding to the
+    # Ansible executor or attempting a result send. Only trusted cleanup
+    # code writes this fixed deny indication; it carries no host/raw data.
+    if _SNAPSHOT_LATCH is not None:
+        _SNAPSHOT_LATCH.value = 1
+    _SNAPSHOT_POISONED = True
+
+
+def _snapshot_ledger_stop(ledger):
+    if _snapshot_poisoned():
+        ledger.fail('INVALID_NATIVE_RESULT')
+        return True
+    return False
 
 
 class _SnapshotPath(str):
@@ -999,7 +1045,7 @@ class _SnapshotPath(str):
         return obj
 
     def check(self):
-        require(self.active and not _SNAPSHOT_POISONED, 4, 'SSH_CONFIG_SNAPSHOT_UNAVAILABLE')
+        require(self.active and not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_UNAVAILABLE')
         try:
             require(_node_id(self.directory.lstat(), True) == self.identity
                     == _node_id(os.fstat(self.fd), True)
@@ -1023,8 +1069,7 @@ class _SnapshotPath(str):
 
 @contextlib.contextmanager
 def _validated_snapshot(path, fingerprint):
-    global _SNAPSHOT_POISONED
-    require(not _SNAPSHOT_POISONED, 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
+    require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
     closure = _config_closure(path)
     require(closure.fingerprint == fingerprint, 4, 'CONNECTION_CONTEXT_DRIFT')
     try:
@@ -1100,12 +1145,16 @@ def _validated_snapshot(path, fingerprint):
             else:
                 raise Denied(4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
         except BaseException:
-            _SNAPSHOT_POISONED = True
+            _latch_snapshot_cleanup()
             temporary._finalizer.detach()
             raise Denied(4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED') from None
         finally:
             if fd is not None:
-                os.close(fd)
+                try:
+                    os.close(fd)
+                except BaseException:
+                    _latch_snapshot_cleanup()
+                    raise Denied(4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED') from None
 
 
 _MUX_OPTIONS = ('ssh_args', 'ssh_common_args', 'ssh_extra_args', 'control_path', 'control_path_dir')
@@ -1267,7 +1316,7 @@ class _SnapshotBinding:
 
 @contextlib.contextmanager
 def _proved_ssh(argv, fingerprint):
-    require(not _SNAPSHOT_POISONED, 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
+    require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
     require(len(argv) >= 3 and argv[-1] == COMMAND.encode(), 4, 'CONNECTION_POLICY_DENIED')
     _address(argv[-2].decode('utf-8'))
     path, options = _args([x.decode('utf-8') for x in argv[1:-2]])
@@ -1416,7 +1465,7 @@ class _Context:
         self._proofs = {}
 
     def _preflight(self):
-        require(not _SNAPSHOT_POISONED, 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
+        require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
         self._bound, self._proofs = {}, {}
         with _quiet():
             require(_source_identity(self._source) == self._source_id, 4, 'CONNECTION_CONTEXT_DRIFT')
@@ -1443,7 +1492,7 @@ class _Context:
         """S1 guarded native SSH argv boundary; deliberately no dispatch."""
         timer = signal.getitimer(signal.ITIMER_REAL)[0]
         with (contextlib.nullcontext() if timer > 0 else _deadline(_GUARD_SECONDS)), _quiet():
-            require(not _SNAPSHOT_POISONED, 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
+            require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
             require(name in self._targets and self._bound.keys() == set(self._targets)
                     and self._proofs.keys() == set(self._targets), 4, 'BATCH_GUARD_DENIED')
             require(_source_identity(self._source) == self._source_id
@@ -1877,7 +1926,8 @@ class _PlatformLease:
 
     def reserve(self, name, end):
         with self.locked() as data:
-            require(not data[0] and data[self.slots[name]] == 0, 3, 'INVALID_NATIVE_RESULT')
+            require(not _snapshot_poisoned() and not data[0] and data[self.slots[name]] == 0,
+                    3, 'INVALID_NATIVE_RESULT')
             data[self.slots[name]] = min(end, data[1])
 
     def sync(self, wave):
@@ -1897,7 +1947,7 @@ class _PlatformLease:
             data[0] = 1
 
     def _limit(self, data, name):
-        if data[0]:
+        if data[0] or _snapshot_poisoned():
             raise _Cancelled()
         require(data[self.slots[name]] > 0, 3, 'PLATFORM_LEASE_UNAVAILABLE')
         return min([data[1]] + [data[i] for i in self.slots.values() if data[i] > 0])
@@ -2325,6 +2375,7 @@ def _worker_boundary(ctx, name, registry, collect=None, staged=None):
 
     def get_connection(executor, cvars, templar, current_connection):
         nonlocal native_builder, actual_executor
+        require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
         require(current_connection in ('ssh', 'ansible.builtin.ssh') and executor._host.name == name
                 and executor._task.action == 'ansible.builtin.raw' and not executor._task.delegate_to
                 and not executor._task.loop and not executor._task.run_once
@@ -2344,6 +2395,7 @@ def _worker_boundary(ctx, name, registry, collect=None, staged=None):
         native_exec = connection.exec_command
         def exec_witness(cmd, in_data=None, sudoable=True):
             nonlocal guard_end, raw_proof
+            require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
             require(cmd == COMMAND and in_data is None and connection.become is None,
                     4, 'BATCH_GUARD_DENIED')
             guard_end = time.monotonic() + _GUARD_SECONDS
@@ -2507,6 +2559,8 @@ def _make_queue(receipt_validator=None):
                         row = None
                 except (KeyError, TypeError, ValueError):
                     row = None
+            if _snapshot_poisoned():
+                row = None
             msg = {'target_id': name, 'task_uuid': task_id, 'row': row}
             raw = json.dumps(msg, separators=(',', ':'), ensure_ascii=True).encode('ascii')
             if len(raw) > _QUEUE_BYTES:
@@ -2545,11 +2599,13 @@ def _queue_strategy(tqm):
 
 
 def _drain(queue, ledger, after_accept=None):
-    while queue._reader.poll(0):
+    while not _snapshot_ledger_stop(ledger) and queue._reader.poll(0):
         raw = queue.get()
+        if _snapshot_ledger_stop(ledger):
+            break
         require(type(raw) is bytes and len(raw) <= _QUEUE_BYTES, 3, 'INVALID_NATIVE_RESULT')
         ledger.accept(_scope.strict_json(raw))
-        if after_accept is not None and after_accept() is False:
+        if _snapshot_ledger_stop(ledger) or (after_accept is not None and after_accept() is False):
             break
 
 
@@ -2611,6 +2667,7 @@ class _WorkerWave:
     """Callback and process completion are separate, bounded receipts."""
     def __init__(self, ledger, queue):
         self.ledger, self.queue = ledger, queue
+        self.lease = None
         self.workers, self.ends, self.grace = {}, {}, {}
         self.confirmed, self.faults = set(), {}
 
@@ -2632,9 +2689,25 @@ class _WorkerWave:
     def _grace_changed(self):
         pass
 
+    def _observe_snapshot_stop(self):
+        if not _snapshot_ledger_stop(self.ledger):
+            return False
+        if self.lease is not None:
+            try:
+                self.lease.stop()
+            except Denied:
+                self.ledger.fail('REMOTE_CLEANUP_UNCONFIRMED')
+        return True
+
     def poll(self):
+        if self._observe_snapshot_stop():
+            return
         self._drain_receipts()
+        if self._observe_snapshot_stop():
+            return
         for n, worker in self.workers.items():
+            if self._observe_snapshot_stop():
+                return
             if n in self.confirmed or n in self.faults:
                 continue
             worker.join(0)
@@ -2642,6 +2715,8 @@ class _WorkerWave:
                 # SimpleQueue sends synchronously. Drain again after exit so
                 # a last legitimate callback is not mistaken for a lost one.
                 self._drain_receipts()
+                if self._observe_snapshot_stop():
+                    return
                 _scope.reap_group(worker.pid)
                 if n not in self.ledger.rows:
                     self.fail(n, 'OUTCOME_UNKNOWN')
@@ -2650,6 +2725,8 @@ class _WorkerWave:
                 elif time.monotonic() >= min(self.ends[n], self.grace.get(n, self.ends[n])):
                     self.fail(n, 'CONTROLLER_TIMEOUT')
                 else:
+                    if self._observe_snapshot_stop():
+                        return
                     self.confirmed.add(n)
             else:
                 now = time.monotonic()
@@ -2672,9 +2749,11 @@ class _WorkerWave:
         except (Exception, SystemExit):
             quiet = False
         try:
-            _drain(self.queue, self.ledger)
+            if not self._observe_snapshot_stop():
+                _drain(self.queue, self.ledger)
         except (Exception, SystemExit):
             self.ledger.fail('INVALID_NATIVE_RESULT')
+        self._observe_snapshot_stop()
         if not quiet:
             self.ledger.fail('CONTROLLER_CLEANUP_UNCONFIRMED')
         for n in self.workers:
@@ -2722,6 +2801,8 @@ class _ProducerWorkerWave(_WorkerWave):
             pass
 
     def poll(self):
+        if self._observe_snapshot_stop():
+            return
         with self.phase():
             super().poll()
             if self.lease is not None:
@@ -2731,7 +2812,7 @@ class _ProducerWorkerWave(_WorkerWave):
         # A timeout/cancellation/fatal stop is not permission for another
         # normalization. Even a normal final poll must use the original limit.
         try:
-            if self.ledger.stop is None:
+            if not self._observe_snapshot_stop() and self.ledger.stop is None:
                 self.poll()
         except _Cancelled:
             self.ledger.fail('INTERRUPTED')
@@ -2752,6 +2833,7 @@ class _ProducerWorkerWave(_WorkerWave):
                 quiet = _stop_workers(workers)
             except (Exception, SystemExit):
                 quiet = False
+        self._observe_snapshot_stop()
         if not quiet:
             self.ledger.fail('CONTROLLER_CLEANUP_UNCONFIRMED')
         for n in self.workers:
@@ -2794,6 +2876,7 @@ def _execute_batch(ctx, producer_session=None, *, workflow=None):
         require(type(workflow) is _Control and workflow.ctx is ctx
                 and type(producer_session) is _ProducerSession
                 and workflow.session is producer_session, 3, 'NATIVE_CONTEXT_UNVERIFIED')
+    _prepare_snapshot_latch()
     ctx._batch_used = True
     started = time.monotonic()
     deadline = started + _GUARD_SECONDS
@@ -2877,6 +2960,10 @@ def _execute_batch(ctx, producer_session=None, *, workflow=None):
             raise _Deadline()
 
     def poll():
+        # Observe independently of the native receipt and even when an
+        # earlier failure has already stopped this ledger.
+        if (wave._observe_snapshot_stop() if wave is not None else _snapshot_ledger_stop(ledger)):
+            return False
         if producer_session is not None:
             if interrupted:
                 ledger.fail('INTERRUPTED')
@@ -2886,6 +2973,8 @@ def _execute_batch(ctx, producer_session=None, *, workflow=None):
                 return False
         if wave is not None:
             wave.poll()
+            if wave._observe_snapshot_stop():
+                return False
         if interrupted:
             ledger.fail('INTERRUPTED')
         if time.monotonic() >= deadline:
@@ -3135,6 +3224,10 @@ def _execute_batch(ctx, producer_session=None, *, workflow=None):
                         quiet = False
                     if not quiet:
                         ledger.fail('CONTROLLER_CLEANUP_UNCONFIRMED')
+                    if wave is not None:
+                        wave._observe_snapshot_stop()
+                    else:
+                        _snapshot_ledger_stop(ledger)
                 # Native local queue/lockfile closure is bounded separately
                 # from process-group termination. Attempt each owned resource
                 # even if partial construction or another close failed.
@@ -3153,6 +3246,10 @@ def _execute_batch(ctx, producer_session=None, *, workflow=None):
                     signal.signal(sig, previous)
             if subreaper:
                 require(libc.prctl(36, old.value, 0, 0, 0) == 0, 3, 'NATIVE_CONTEXT_UNVERIFIED')
+    if wave is not None:
+        wave._observe_snapshot_stop()
+    else:
+        _snapshot_ledger_stop(ledger)
     if interrupted:
         ledger.fail('INTERRUPTED')
     if producer_session is not None:
