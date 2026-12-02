@@ -829,7 +829,7 @@ def test_b_native_worker_consumption_no_mux(native, native_client, tmp_path, mon
         marker.write_text('ORIGINAL_RUN_FORBIDDEN')
         raise AssertionError('original _run')
     monkeypatch.setattr(ssh.Connection, '_run', forbidden)
-    monkeypatch.setattr(batch, '_restricted_connection', lambda name: 'CONNECTED')
+    monkeypatch.setattr(batch, '_restricted_connection', batch._LegacySyntheticConnection(lambda name: 'CONNECTED'))
     def adapter(name):
         (tmp_path/f'adapter-{name}').write_text(str(os.getpid()))
         return {'state':'COLLECTED','reason_code':'COLLECTED','rc':0,'collection_ids':[]}
@@ -1021,7 +1021,7 @@ def test_b_native_qualified_implicit_os_link_worker(native, qualified_native_cli
     def forbidden(*a,**kw):
         marker.write_text('FORBIDDEN'); raise AssertionError('original _run')
     monkeypatch.setattr(ssh.Connection,'_run',forbidden)
-    monkeypatch.setattr(batch,'_restricted_connection',lambda name:'CONNECTED')
+    monkeypatch.setattr(batch,'_restricted_connection', batch._LegacySyntheticConnection(lambda name:'CONNECTED'))
     def adapter(name):
         (tmp_path/f'adapter-{name}').write_text(str(os.getpid()))
         return {'state':'COLLECTED','reason_code':'COLLECTED','rc':0,'collection_ids':[]}
@@ -1447,7 +1447,7 @@ def test_b_native_ol9_stock_worker_and_late_drift(native,native_client,ol9_local
     assert exc.value.reason=='CONNECTION_CONTEXT_DRIFT' and len(observations)==before
     # Requalify the changed but trusted synthetic DB only through a fresh
     # preflight. Real native WorkerProcess path still consumes the proof.
-    monkeypatch.setattr(batch,'_restricted_connection',lambda name:'CONNECTED')
+    monkeypatch.setattr(batch,'_restricted_connection', batch._LegacySyntheticConnection(lambda name:'CONNECTED'))
     def adapter(name):
         (tmp_path/f'adapter-{name}').write_text(str(os.getpid()))
         return {'state':'COLLECTED','reason_code':'COLLECTED','rc':0,'collection_ids':[]}
@@ -1882,7 +1882,7 @@ def test_transport_t2a_worker_lifetime(native, native_client, tmp_path, monkeypa
             seen.append(binding)
     monkeypatch.setattr(batch, '_terminal_snapshot_witness', terminal)
     monkeypatch.setattr(ssh.Connection, '_run', lambda *a, **k: pytest.fail('original _run'))
-    monkeypatch.setattr(batch, '_restricted_connection', lambda name: 'CONNECTED')
+    monkeypatch.setattr(batch, '_restricted_connection', batch._LegacySyntheticConnection(lambda name: 'CONNECTED'))
     def adapter(name):
         assert len(seen) == 1 and seen[0].used
         seen[0].snapshot.check()
@@ -2181,7 +2181,7 @@ def test_transport_t2a_fix_native_cleanup_latch(native, native_client, tmp_path,
     monkeypatch.setattr(batch, '_make_queue', queue_factory)
     monkeypatch.setattr(batch._WorkerWave, 'track', track)
     monkeypatch.setattr(ssh.Connection, '_run', forbidden)
-    monkeypatch.setattr(batch, '_restricted_connection', connection)
+    monkeypatch.setattr(batch, '_restricted_connection', batch._LegacySyntheticConnection(connection))
     monkeypatch.setattr(batch, '_passive_adapters', lambda: {PKG: adapter})
     rc, manifest = batch.execute_batch(ctx)
     assert batch.validate_terminal_manifest(manifest, rc) is None
@@ -2881,3 +2881,85 @@ def test_transport_t2b_fix_terminal_selection_binding(native_client, tmp_path):
         batch._terminal_snapshot_witness(binding, proof)
         assert binding.used and len(calls) == 2
     assert all(not c[1].parent.exists() for c in calls)
+
+
+@pytest.fixture
+def transport_t2c_clock(monkeypatch,native_client,tmp_path,native):
+    from types import SimpleNamespace
+    # Initialize the existing native collection loader before importing the helper.
+    _transport_t2a_fix_context(native)
+    from ansible_collections.security.compliance_pqc_readiness.plugins.module_utils import pqc_bounded_execution as runner
+    monkeypatch.setattr(batch,'_REMOTE_LATCH',None)
+    monkeypatch.setattr(batch,'_REMOTE_POISONED',False)
+    batch._prepare_remote_latch()
+    cfg=tmp_path/'t2c-config'
+    cfg.write_text(_T2B_FIX_SOURCE+'Host *\nConnectTimeout 10\n')
+    with batch._proved_ssh(_t2b_fix_argv(cfg),batch._config(str(cfg))) as binding:
+        batch._terminal_snapshot_witness(binding,binding.evidence)
+        token=batch._FINAL_BINDING.set(binding)
+        clock=[100.]
+        with monkeypatch.context() as scoped:
+            scoped.setattr(batch,'time',SimpleNamespace(monotonic=lambda:clock[0]))
+            lease=batch._PlatformLease((A,B),300.)
+            lease.reserve(A,250.)
+            host=batch._TransportHost(binding,A,'t2c-task','t2c-run',250.,lease)
+            assert len(host.plan)==2 and runner.COMMAND_SECONDS==30
+            try:
+                yield clock,lease,host,runner
+            finally:
+                batch._FINAL_BINDING.reset(token)
+
+
+def test_transport_t2c_cumulative_clock(transport_t2c_clock):
+    clock,lease,host,runner=transport_t2c_clock
+    assert batch._SSH_SECONDS==15 and batch._COMMAND_SECONDS==30 and batch._WORKER_GRACE==2
+    # Two hops share one fixed end, even when the driver rechecks between
+    # hops. Guard and commands outside the connection phase are not charged.
+    with host.operation(2,250.,'first') as op:
+        assert op.remaining()==15
+        clock[0]+=6
+        assert op.remaining()==9
+        clock[0]+=2
+        op.receive(batch._TransportCompletion(op,True,True,runner.CommandResult('COMMAND_OK',0,b'',b'',True),None))
+    assert host.ssh_left==7 and not lease.pending(A)
+    clock[0]+=10  # guard outside establishment
+    with host.operation(2,250.,'later-stage') as op:
+        assert op.remaining()==7
+        clock[0]+=6.5
+        assert op.remaining()==.5
+        op.receive(batch._TransportCompletion(op,True,True,runner.CommandResult('COMMAND_OK',0,b'',b'',True),None))
+    assert host.ssh_left==.5
+    # An exact boundary is not a timely receipt; unknown cleanup sticks.
+    with pytest.raises(batch._Deadline):
+        with host.operation(2,250.,'last-stage') as op:
+            clock[0]+=.5
+            op.receive(batch._TransportCompletion(op,True,True,runner.CommandResult('COMMAND_OK',0,b'',b'',True),None))
+    assert lease.strict_pending(A) and batch._remote_poisoned()
+
+
+def test_transport_t2c_earliest_peer_and_command_clock(transport_t2c_clock):
+    from types import SimpleNamespace
+    clock,lease,host,runner=transport_t2c_clock
+    lease.reserve(B,130.)
+    with pytest.raises(batch._Deadline):
+        with host.operation(3,250.,'insufficient'):
+            pytest.fail('31-second command reserve not available')
+    assert not lease.pending(A) and not batch._remote_poisoned()
+    lease.sync(SimpleNamespace(ledger=SimpleNamespace(stop=None),ends={A:250.,B:130.},grace={},confirmed={B}))
+    with host.operation(3,250.,'command') as op:
+        assert op.begin()==131. and op.remaining()==31
+        clock[0]+=20
+        lease.reserve(B,125.)
+        assert op.remaining()==5
+        lease.sync(SimpleNamespace(ledger=SimpleNamespace(stop=None),ends={A:250.,B:125.},grace={},confirmed={B}))
+        assert op.remaining()==5  # peer exit cannot restore original 31
+        clock[0]+=4
+        result=runner.CommandResult('COMMAND_FAILED',7,b'',b'',True)
+        assert op.receive(batch._TransportCompletion(op,True,True,result,None))[0] is result
+    assert not lease.pending(A) and not batch._remote_poisoned() and host.ssh_left==15
+    with pytest.raises(batch._Deadline):
+        with host.operation(3,250.,'late') as op:
+            end=op.begin()
+            clock[0]=end
+            op.receive(batch._TransportCompletion(op,True,True,result,None))
+    assert lease.strict_pending(A) and batch._remote_poisoned()

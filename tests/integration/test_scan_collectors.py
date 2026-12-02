@@ -19,7 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from tools import scan_collectors as bridge, evidence, assessment, openssl_runtime as ssl
 from tools import platform, crypto_policy as policy, ssh_posture as ssh, cert_assets as cert
-from test_batch import batch, fixture, helper, cmd, selected_flags, _observe_native_queue, _signal_state
+from test_batch import (batch, fixture, helper, cmd, selected_flags, _observe_native_queue, _signal_state,
+                        transport_t2c_isolated, _t2c_local_receipt, _t2c_fresh_rejected)
 
 RULES = assessment.load_rules((ROOT / 'config/assessment_rules.yml').read_bytes())
 RUN = 'i1a-fixture'
@@ -302,11 +303,15 @@ pathlib.Path({str(path)!r}).write_text(json.dumps([start,time.monotonic_ns(),os.
 print(pathlib.Path({str(source)!r}).read_text())
 raise SystemExit({7 if mode=='error' else 0})
 '''
-        r=helper.run_bounded(cmd(code),timeout_s=.5 if mode=='timeout' else 3)
-        return dict(reason_code=r.reason_code,rc=r.rc,cleanup_confirmed=r.cleanup_confirmed,
-                    snapshot=json.loads(r.stdout) if r.reason_code=='COMMAND_OK' else None)
+        def value(r):
+            return dict(reason_code=r.reason_code,rc=r.rc,cleanup_confirmed=r.cleanup_confirmed,
+                        snapshot=json.loads(r.stdout) if r.reason_code=='COMMAND_OK' else None)
+        if batch._ACTIVE_OPERATION.get() is not None:
+            return _t2c_local_receipt(batch,trace.parent,name+'-'+prod,code,value,
+                                      timeout=.5 if mode=='timeout' else 3.)
+        return value(helper.run_bounded(cmd(code),timeout_s=.5 if mode=='timeout' else 3))
     monkeypatch.setattr(bridge,'_producer_adapters',lambda:{prod:(lambda n,f,d,prod=prod:acquire(prod,n,f,d)) for prod in slots})
-    monkeypatch.setattr(batch,'_restricted_connection',lambda n:'CONNECTED')
+    monkeypatch.setattr(batch,'_restricted_connection', batch._LegacySyntheticConnection(lambda n:'CONNECTED'))
 
 
 def checked(ctx):
@@ -351,7 +356,7 @@ def test_v2_before_connect_no_dispatch(fixture, monkeypatch, fault):
         with pytest.raises(batch.Denied): make(count=1,flags=flags)
         return
     ctx,_=make(count=2,flags=flags,profile='extended' if fault=='nginx' else 'baseline')
-    monkeypatch.setattr(batch,'_restricted_connection',lambda n:pytest.fail('connected'))
+    monkeypatch.setattr(batch,'_restricted_connection', batch._LegacySyntheticConnection(lambda n:pytest.fail('connected')))
     if fault=='disabled':
         rc,m,b=checked(ctx); assert rc==6 and all(not r['attempted'] for r in m['hosts']) and not b['document']['collections']
     else:
@@ -665,7 +670,7 @@ def test_v2_connection_failure_receipt_is_provisional(fixture,monkeypatch):
     make,_,trace,trap,_=fixture
     ctx,names=make(count=2,forks=1,flags=selected_flags(bridge.PACKAGES))
     register(monkeypatch,trace)
-    monkeypatch.setattr(batch,'_restricted_connection',lambda n:'CONNECTION_FAILED')
+    monkeypatch.setattr(batch,'_restricted_connection', batch._LegacySyntheticConnection(lambda n:'CONNECTION_FAILED'))
     original=batch._make_queue
     def queue(validator=None):
         q=original(validator); send=q.send_task_result
@@ -932,13 +937,20 @@ print(sys.argv[4]+'\\t9.10\\t0.1\\tx86_64')
 
         def launch(begin):
             end = begin()
+            operation = batch._ACTIVE_OPERATION.get()
+            if operation is not None:
+                assert operation.stage is binding and operation.kind == 3 and operation.begun
+                assert operation.host.lease.strict_pending(name)
+            def envelope(completion):
+                return (completion if operation is None else
+                        batch._StageOperationCompletion(operation, completion))
             try:
                 proc = subprocess.Popen([self.python, '-I', '-B', str(wrapper)], cwd=private,
                     env={'PATH': '/usr/bin:/bin', 'HOME': str(private), 'TMPDIR': str(private), 'LC_ALL': 'C.UTF-8'},
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     start_new_session=True)
             except OSError:
-                return bridge._StageCompletion(binding, b'', b'', None, False, True)
+                return envelope(bridge._StageCompletion(binding, b'', b'', None, False, True))
             (self.tmp / (stem + '-launch.json')).write_text(json.dumps(dict(
                 stage=stage, ordinal=ordinal, task=binding.task_uuid, run=binding.run_id,
                 worker=os.getpid(), supervisor=proc.pid, began=time.monotonic(), end=end)))
@@ -986,7 +998,8 @@ print(sys.argv[4]+'\\t9.10\\t0.1\\tx86_64')
                 state=receipt['payload'].get('state') if receipt['payload'] else None,
                 cleanup=True, ended=time.monotonic())))
             completion = bridge._StageCompletion(binding, raw, bytes(buffers[1]), proc.returncode, True, True)
-            return self.fault('completion', binding, completion) if self.fault is not None else completion
+            completion = self.fault('completion', binding, completion) if self.fault is not None else completion
+            return envelope(completion)
         return launch
 
 
@@ -2088,7 +2101,7 @@ def test_cp2_fatal_no_following_stage_or_host(fixture,monkeypatch,fault,reason):
             with cfg.open('a') as f:
                 f.write('\n# anonymous CP2 guard drift\n')
         if fault == 'connection' and when == 'prepare':
-            monkeypatch.setattr(batch, '_restricted_connection', lambda name: 'CONNECTION_FAILED')
+            monkeypatch.setattr(batch, '_restricted_connection', batch._LegacySyntheticConnection(lambda name: 'CONNECTION_FAILED'))
         if when != 'completion':
             return completion
         if fault == 'foreign':
@@ -2701,7 +2714,7 @@ def test_ssh_s2_mixed_prior_denied(fixture,monkeypatch,prior):
     registry[key]=generic[key]
     monkeypatch.setattr(bridge,'_producer_adapters',lambda:registry)
     calls=[]
-    monkeypatch.setattr(batch,'_restricted_connection',lambda n: calls.append(n) or 'CONNECTED')
+    monkeypatch.setattr(batch,'_restricted_connection', batch._LegacySyntheticConnection(lambda n: calls.append(n) or 'CONNECTED'))
     with pytest.raises(batch.Denied,match='INVALID_ADAPTER_REGISTRY'):
         batch.execute_producer_batch(ctx,RULES)
     assert not calls and not trap.exists() and not any(_p2_rows(d,names[0]) for d in (p2,o2,cp2,s2))
@@ -3305,7 +3318,7 @@ def test_cert_s2_mixed_prior(fixture,monkeypatch,prior):
     drivers=_cert_s2_register(monkeypatch,ctx,trace,all_prior=True)
     registry=bridge._producer_adapters(); registry[prior]=generic[prior]
     monkeypatch.setattr(bridge,'_producer_adapters',lambda:registry)
-    calls=[]; monkeypatch.setattr(batch,'_restricted_connection',lambda n:calls.append(n) or 'CONNECTED')
+    calls=[]; monkeypatch.setattr(batch,'_restricted_connection', batch._LegacySyntheticConnection(lambda n:calls.append(n) or 'CONNECTED'))
     with pytest.raises(batch.Denied,match='INVALID_ADAPTER_REGISTRY'):
         batch.execute_producer_batch(ctx,RULES)
     assert not calls and not trap.exists() and not any(_p2_rows(d,names[0]) for d in drivers)
@@ -3535,3 +3548,180 @@ def test_cert_s2_wire_ipc_exact_limits(fixture):
             return_data={'stdout':json.dumps(row,separators=(',',':')),'rc':0,'stderr':''})))
     send(); assert len(messages[-1])==3500 and json.loads(messages[-1])['row']==row
     row['fixture']+='x';send();assert len(messages[-1])<=3500 and json.loads(messages[-1])['row'] is None
+
+
+@pytest.mark.parametrize('mode',['normal','ordinary','unknown'])
+def test_transport_t2c_v2_legacy_lifecycle(fixture,monkeypatch,transport_t2c_isolated,mode):
+    make,_,trace,trap,_=fixture
+    ctx,names=make(count=2,forks=1,flags=selected_flags(bridge.PACKAGES))
+    a,b=names; root=trace.parent
+    register(monkeypatch,trace,p=0,modes={(a,bridge.PLATFORM): 'error' if mode=='ordinary' else 'ok'})
+    def connect(name):
+        r=_t2c_local_receipt(batch,root,name+'-connect','pass')
+        return None if mode=='unknown' and name==a else r
+    monkeypatch.setattr(batch,'_restricted_connection',connect)
+    launches=_observe_native_queue(monkeypatch)
+    rc,m,bundle=checked(ctx)
+    if mode=='normal':
+        assert rc==0 and [h['host_state'] for h in m['hosts']]==['COMPLETE']*2,m
+        assert len(bundle['document']['collections'])>0
+    elif mode=='ordinary':
+        assert rc==5 and [h['host_state'] for h in m['hosts']]==['ERROR','COMPLETE'],m
+        assert m['hosts'][0]['platform']['reason_code']=='COMMAND_FAILED'
+        assert len(bundle['document']['collections'])>0
+    else:
+        assert rc==6 and m['reason_code']=='REMOTE_CLEANUP_UNCONFIRMED',m
+        assert [h['host_state'] for h in m['hosts']]==['ERROR','NOT_ATTEMPTED']
+        assert not bundle['document']['collections']
+        assert batch._remote_poisoned() and batch._REMOTE_LATCH.value==1
+        _t2c_fresh_rejected(make,trace)
+    assert [n for n,_ in launches]==(names[:1] if mode=='unknown' else names)
+    assert not trap.exists()
+
+
+@pytest.mark.parametrize('mode',['normal','ordinary','loss','missing','foreign','invalid','precommand'])
+def test_transport_t2c_v2_staged_lifecycle(fixture,monkeypatch,transport_t2c_isolated,mode):
+    make,_,trace,trap,_=fixture
+    ctx,names=make(count=2,forks=1,flags=selected_flags(bridge.PACKAGES))
+    a,b=names; root=trace.parent
+    def corrupt(when,binding,completion):
+        if when=='completion' and binding.target_id==a and binding.ordinal==1:
+            if mode=='missing': return None
+            if mode=='foreign': return completion._replace(binding=binding._replace(task_uuid='foreign'))
+            if mode=='invalid': return completion._replace(stdout=b'{"bad":true}')
+        return completion
+    driver=_p2_register(monkeypatch,ctx,trace,ol=True,stage_seconds=2.5,
+                       modes={(a,1):'consumer-loss'} if mode=='loss' else {},fault=corrupt)
+    def connect(name):
+        op=batch._ACTIVE_OPERATION.get()
+        stage=op.stage; tag='initial' if stage is None else str(stage.ordinal)
+        r=_t2c_local_receipt(batch,root,name+'-connect-'+tag,
+            'raise SystemExit(7)' if name==a and mode=='ordinary' and tag=='1' else 'pass')
+        if name==a and mode=='precommand' and tag=='1': return None
+        return r
+    monkeypatch.setattr(batch,'_restricted_connection',connect)
+    launches=_observe_native_queue(monkeypatch)
+    with _p2_owned_supervisors(driver) as reaped:
+        rc,m,bundle=checked(ctx)
+    if mode=='normal':
+        assert rc==0 and [h['host_state'] for h in m['hosts']]==['COMPLETE']*2,m
+        assert len(bundle['document']['collections'])==34
+        for n in names:
+            stages=_p2_rows(driver,n); done=_p2_rows(driver,n,'done')
+            assert [r['stage'] for r in stages]==list(bridge._PLATFORM_STAGES)
+            assert [r['rpm_rc'] for r in done]==[None,0,1]
+            assert (root/(n+'.'+bridge.OPENSSL+'.json')).exists()
+            connections=[json.loads((root/(n+'-connect-'+tag+'-supervisor.json')).read_text())
+                         for tag in ('initial','0','1','2')]
+            assert connections[0]['allowance']==15
+            assert all(x['allowance']>y['allowance']>0 for x,y in zip(connections,connections[1:]))
+            assert all(x['deadline']-x['start'] <= x['allowance'] for x in connections)
+        assert not batch._remote_poisoned()
+    elif mode=='ordinary':
+        assert rc==5 and [h['host_state'] for h in m['hosts']]==['ERROR','COMPLETE'],m
+        assert len(_p2_rows(driver,a,'done'))==1 and len(_p2_rows(driver,b,'done'))==3
+        assert not (root/(a+'-connect-2-supervisor.json')).exists()
+        assert not (root/(a+'.'+bridge.OPENSSL+'.json')).exists()
+        assert m['hosts'][0]['platform']['collection_ids'] and not batch._remote_poisoned()
+    else:
+        assert rc==6 and m['reason_code']=='REMOTE_CLEANUP_UNCONFIRMED',m
+        assert [h['host_state'] for h in m['hosts']]==['ERROR','NOT_ATTEMPTED']
+        assert len(_p2_rows(driver,a))==(1 if mode=='precommand' else 2)
+        assert len(_p2_rows(driver,a,'done'))==(1 if mode in ('loss','precommand') else 2)
+        assert not _p2_rows(driver,b) and not bundle['document']['collections']
+        if mode=='loss': assert _p2_rows(driver,a)[1]['supervisor'] in reaped
+        assert batch._remote_poisoned() and batch._REMOTE_LATCH.value==1
+        _t2c_fresh_rejected(make,trace)
+    assert [n for n,_ in launches]==(names if mode in ('normal','ordinary') else names[:1])
+    assert not trap.exists()
+
+
+def test_transport_t2c_downstream_staged_no_start(fixture,monkeypatch,transport_t2c_isolated):
+    """Actual O2 shared invoke/typed no-start path, no extra source blobs."""
+    import subprocess
+    make,_,trace,trap,_=fixture
+    ctx,names=make(count=1,forks=1,flags=selected_flags(bridge.PACKAGES))
+    name=names[0]; root=trace.parent
+    driver=_p2_register(monkeypatch,ctx,trace,ol=True,stage_seconds=2.5)
+    registry=bridge._producer_adapters()
+    def prepare(binding):
+        assert type(binding) is bridge._OpenSSLStageBinding and binding.target_id==name
+        def launch(begin):
+            op=batch._ACTIVE_OPERATION.get()
+            assert op.stage is binding and op.host.lease.strict_pending(name)
+            begin()
+            # The unchanged stage receipt grammar includes an independently
+            # confirmed Popen no-start. No O1 module/command is launched.
+            absent=root/'never-created-fixed-test-executable'
+            assert not absent.exists()
+            with pytest.raises(FileNotFoundError):
+                subprocess.Popen([str(absent)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL,start_new_session=True)
+            (root/f'o2-no-start-{binding.ordinal}').write_text(str(os.getpid()))
+            return batch._StageOperationCompletion(op,bridge._StageCompletion(binding,b'',b'',None,False,True))
+        return launch
+    registry[bridge.OPENSSL]=bridge._OpenSSLStageAdapter(prepare)
+    def connect(n):
+        stage=batch._ACTIVE_OPERATION.get().stage
+        tag='initial' if stage is None else type(stage).__name__+'-'+str(stage.ordinal)
+        return _t2c_local_receipt(batch,root,n+'-connect-'+tag,'pass')
+    monkeypatch.setattr(batch,'_restricted_connection',connect)
+    launches=_observe_native_queue(monkeypatch)
+    with _p2_owned_supervisors(driver):
+        rc,m,bundle=checked(ctx)
+    # Both requested package slots failed to start. The unchanged terminal
+    # grammar is NO_VALID_RESULT even though earlier Platform data survives.
+    assert rc==6 and m['reason_code']=='NO_VALID_RESULT' and m['hosts'][0]['host_state']=='ERROR',m
+    assert m['hosts'][0]['platform']['state']=='COLLECTED'
+    assert len(m['hosts'][0]['platform']['collection_ids'])==10
+    requested=next(r for r in m['hosts'][0]['collectors'] if r['collector_id']==bridge.PACKAGES)
+    assert requested['state']=='ERROR' and requested['reason_code']=='COLLECTION_ERROR'
+    assert len(_p2_rows(driver,name,'done'))==3
+    assert len(launches)==1 and sorted(p.name for p in root.glob('o2-no-start-*'))==['o2-no-start-0','o2-no-start-1']
+    assert all(int(p.read_text())==launches[0][1] for p in root.glob('o2-no-start-*'))
+    assert len(bundle['document']['collections'])==17 and not batch._remote_poisoned() and not trap.exists()
+
+
+def test_transport_t2c_staged_peer_stop(fixture,monkeypatch,transport_t2c_isolated):
+    make,_,trace,trap,_=fixture
+    ctx,names=make(count=3,forks=2,flags=selected_flags(bridge.PACKAGES))
+    a,b,c=names; root=trace.parent
+    def corrupt(when,binding,completion):
+        if when=='completion' and binding.target_id==a and binding.ordinal==1:
+            group=root/f'{b}-1-group.json'; _p2_wait(group)
+            assert batch._scope.group_exists(json.loads(group.read_bytes())['pgid'])
+            return completion._replace(clean=False)
+        return completion
+    driver=_p2_register(monkeypatch,ctx,trace,ol=True,stage_seconds=4.,
+                         modes={(b,1):'hang'},fault=corrupt)
+    def connect(n):
+        stage=batch._ACTIVE_OPERATION.get().stage
+        tag='initial' if stage is None else str(stage.ordinal)
+        return _t2c_local_receipt(batch,root,n+'-connect-'+tag,'pass')
+    monkeypatch.setattr(batch,'_restricted_connection',connect)
+    launches=_observe_native_queue(monkeypatch)
+    with _p2_owned_supervisors(driver) as reaped:
+        rc,m,bundle=checked(ctx)
+    assert rc==6 and m['reason_code']=='REMOTE_CLEANUP_UNCONFIRMED',m
+    assert [h['host_state'] for h in m['hosts']]==['ERROR','ERROR','NOT_ATTEMPTED']
+    assert [n for n,_ in launches]==[a,b] and not _p2_rows(driver,c)
+    assert len(_p2_rows(driver,b))==2 and len(_p2_rows(driver,b,'done'))==1
+    assert _p2_rows(driver,b)[1]['supervisor'] in reaped
+    assert batch._REMOTE_LATCH.value==1 and not bundle['document']['collections'] and not trap.exists()
+
+
+def test_transport_t2c_preserve_earlier_handoff(fixture,monkeypatch,transport_t2c_isolated):
+    make,_,trace,trap,_=fixture
+    ctx,names=make(count=3,forks=1,flags=selected_flags(bridge.PACKAGES))
+    a,b,c=names; root=trace.parent
+    register(monkeypatch,trace,p=0)
+    def connect(n):
+        r=_t2c_local_receipt(batch,root,n+'-connect','pass')
+        return None if n==b else r
+    monkeypatch.setattr(batch,'_restricted_connection',connect)
+    launches=_observe_native_queue(monkeypatch)
+    rc,m,bundle=checked(ctx)
+    assert rc==5 and m['run_state']=='PARTIAL' and m['reason_code']=='REMOTE_CLEANUP_UNCONFIRMED',m
+    assert [h['host_state'] for h in m['hosts']]==['COMPLETE','ERROR','NOT_ATTEMPTED']
+    assert [n for n,_ in launches]==[a,b] and set(bundle['companions'])=={a}
+    assert len(bundle['document']['collections'])==17 and batch._REMOTE_LATCH.value==1 and not trap.exists()
