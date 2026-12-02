@@ -3725,3 +3725,191 @@ def test_transport_t2c_preserve_earlier_handoff(fixture,monkeypatch,transport_t2
     assert [h['host_state'] for h in m['hosts']]==['COMPLETE','ERROR','NOT_ATTEMPTED']
     assert [n for n,_ in launches]==[a,b] and set(bundle['companions'])=={a}
     assert len(bundle['document']['collections'])==17 and batch._REMOTE_LATCH.value==1 and not trap.exists()
+
+
+def test_transport_t2c_fix_staged_connection_value(fixture, monkeypatch, transport_t2c_isolated):
+    from ansible.executor.process.worker import WorkerProcess
+    make, _, trace, trap, _ = fixture
+    ctx, names = make(count=2, forks=1, flags=selected_flags(bridge.PACKAGES))
+    a,b = names; root = trace.parent; parent = os.getpid()
+    driver = _p2_register(monkeypatch, ctx, trace, ol=True, stage_seconds=2.5)
+    launches = _observe_native_queue(monkeypatch)
+    track = batch._WorkerWave.track
+    def tracked(self, name, worker, task_uuid, end):
+        assert isinstance(worker, WorkerProcess) and worker.pid != parent
+        return track(self, name, worker, task_uuid, end)
+    monkeypatch.setattr(batch._WorkerWave, 'track', tracked)
+    close = batch._TransportOperation.close
+    def observed(op):
+        if op.kind == 2 and op.stage is not None and op.stage.ordinal == 1:
+            (root/'fix-stage-close').write_text(json.dumps([
+                os.getpid(), op.completed, op.host.lease.strict_pending(op.host.name)]))
+        close(op)
+    monkeypatch.setattr(batch._TransportOperation, 'close', observed)
+    def connect(name):
+        stage = batch._ACTIVE_OPERATION.get().stage
+        tag = 'initial' if stage is None else str(stage.ordinal)
+        receipt = _t2c_local_receipt(batch, root, name+'-connect-'+tag, 'pass')
+        if name == a and tag == '1':
+            assert receipt.result.reason_code == 'COMMAND_OK' and receipt.result.cleanup_confirmed is True
+            return receipt._replace(value={'unexpected': True})
+        return receipt
+    monkeypatch.setattr(batch, '_restricted_connection', connect)
+    with _p2_owned_supervisors(driver):
+        rc,m,bundle = checked(ctx)
+    assert rc == 6 and m['reason_code'] == 'REMOTE_CLEANUP_UNCONFIRMED',m
+    assert [h['host_state'] for h in m['hosts']] == ['ERROR','NOT_ATTEMPTED']
+    assert [n for n,_ in launches] == [a] and launches[0][1] != parent
+    assert json.loads((root/'fix-stage-close').read_text()) == [launches[0][1], False, True]
+    assert len(_p2_rows(driver,a)) == len(_p2_rows(driver,a,'done')) == 1
+    assert not _p2_rows(driver,b) and not (root/(a+'-connect-2-supervisor.json')).exists()
+    assert not bundle['document']['collections'] and not bundle['companions'] and not bundle['handoff_metrics']
+    assert batch._REMOTE_LATCH.value == 1 and batch._remote_poisoned()
+    monkeypatch.setattr(batch, '_effective_ssh_proof', lambda *a,**k: pytest.fail('fresh proof started'))
+    _t2c_fresh_rejected(make,trace)
+    assert len(launches)==1 and not trap.exists()
+
+
+def test_transport_t2c_fix_same_wave_normalize_poison(fixture, monkeypatch, transport_t2c_isolated):
+    """Actual two-worker race: B latches its bad receipt while A normalizes."""
+    from ansible.executor.process.worker import WorkerProcess
+    make, _, trace, trap, _ = fixture
+    ctx,names = make(count=3, forks=2, flags=selected_flags(bridge.PACKAGES))
+    a,b,c=names; root=trace.parent; parent=os.getpid()
+    ready, normalizing, poisoned = (root/k for k in ('fix-b-ready','fix-a-normalizing','fix-b-poisoned'))
+    register(monkeypatch,trace,p=0)
+    launches=_observe_native_queue(monkeypatch)
+    tracked={}; ledgers=[]; observed=[]
+    track=batch._WorkerWave.track
+    def tracked_worker(self,name,worker,task_uuid,end):
+        assert isinstance(worker,WorkerProcess) and worker.pid != parent
+        tracked[name]=worker.pid
+        return track(self,name,worker,task_uuid,end)
+    monkeypatch.setattr(batch._WorkerWave,'track',tracked_worker)
+    init=batch._ProducerLedger.__init__
+    def capture(self,*args,**kwargs):
+        init(self,*args,**kwargs); ledgers.append(self)
+    monkeypatch.setattr(batch._ProducerLedger,'__init__',capture)
+    collect=batch._ProducerSession.collect
+    def collect_sync(self,name,flags,registry):
+        receipt=collect(self,name,flags,registry)
+        if name==a:
+            _p2_wait(ready,8)
+        return receipt
+    monkeypatch.setattr(batch._ProducerSession,'collect',collect_sync)
+    def connect(name):
+        assert os.getpid()!=parent
+        receipt=_t2c_local_receipt(batch,root,name+'-connect','pass')
+        if name==b:
+            ready_tmp=ready.with_suffix('.tmp')
+            ready_tmp.write_text(str(os.getpid()));ready_tmp.replace(ready)
+            _p2_wait(normalizing,8)
+            # Already invalid under H's generic grammar: isolate FIX-2 from
+            # FIX-1's newly rejected connection-specific envelope.
+            return receipt._replace(clean=False)
+        return receipt
+    monkeypatch.setattr(batch,'_restricted_connection',connect)
+    close=batch._TransportOperation.close
+    def close_sync(op):
+        close(op)
+        if op.kind==2 and op.host.name==b:
+            # This marker comes only from the actual child after its own
+            # strict close, not a parent-side latch injection.
+            marker=poisoned.with_suffix('.tmp')
+            marker.write_text(json.dumps([os.getpid(),op.completed,
+                op.host.lease.strict_pending(b),batch._REMOTE_LATCH.value]))
+            marker.replace(poisoned)
+    monkeypatch.setattr(batch._TransportOperation,'close',close_sync)
+    normalize=bridge.normalize_handoff
+    def normalize_sync(envelope,run_id,name,*args,**kwargs):
+        projection=normalize(envelope,run_id,name,*args,**kwargs)
+        if name==a:
+            assert os.getpid()==parent and set(tracked)=={a,b}
+            assert int(ready.read_text())==tracked[b]
+            assert projection.document['collections'] and projection.outcomes[bridge.PLATFORM]['collection_ids']
+            assert not batch._remote_poisoned()
+            normalizing.write_text(str(parent))
+            _p2_wait(poisoned,8)
+            assert json.loads(poisoned.read_text())==[tracked[b],False,True,1]
+            assert batch._REMOTE_LATCH.value==1 and batch._remote_poisoned()
+            observed.append(name)
+        return projection
+    monkeypatch.setattr(bridge,'normalize_handoff',normalize_sync)
+    accept=batch._ProducerLedger.accept
+    def acceptance(self,message):
+        try:
+            return accept(self,message)
+        finally:
+            if message['target_id']==a:
+                assert a not in self.projections and a not in self.rows and a not in self.metrics
+                assert not self.ids and not self.wires and self.wire_total==0
+    monkeypatch.setattr(batch._ProducerLedger,'accept',acceptance)
+    rc,m,bundle=checked(ctx)
+    assert observed==[a] and len(ledgers)==1
+    ledger=ledgers[0]
+    assert not ledger.ids and not ledger.projections and not ledger.metrics and not ledger.wires and ledger.wire_total==0
+    assert rc==6 and m['reason_code']=='REMOTE_CLEANUP_UNCONFIRMED',m
+    assert [h['host_state'] for h in m['hosts']]==['ERROR','ERROR','NOT_ATTEMPTED']
+    assert all(not o['collection_ids'] for h in m['hosts'] for o in [h['platform'],*h['collectors']])
+    assert [n for n,_ in launches]==[a,b] and tracked==dict(launches)
+    assert not bundle['document']['collections'] and not bundle['document']['evidence']
+    assert not bundle['companions'] and not bundle['handoff_metrics']
+    assert not (root/(b+'-'+bridge.PLATFORM+'-supervisor.json')).exists()
+    assert not (root/(c+'-connect-supervisor.json')).exists() and not trap.exists()
+    _t2c_fresh_rejected(make,trace)
+    assert len(launches)==2
+
+
+@pytest.mark.parametrize('fault',['remote','deadline','none'])
+def test_transport_t2c_fix_retain_wire_rollback(monkeypatch, transport_t2c_isolated, fault):
+    """Real Handoff and V2 ledger, retain_wire branch only, not Store I/O."""
+    from types import SimpleNamespace
+    a,b='first.example.invalid','second.example.invalid'
+    flags=selected_flags(bridge.PACKAGES)
+    ctx=SimpleNamespace(_targets=(a,b),_decisions={n:{'requested_flags':flags} for n in (a,b)})
+    session=batch._ProducerSession(RULES)
+    session.run_id,session.started_at,session.retain_wire=RUN,TIME,True
+    session.handoff=bridge.Handoff(RUN,(a,b))
+    monkeypatch.setattr(batch,'_SNAPSHOT_POISONED',False)
+    monkeypatch.setattr(batch,'_SNAPSHOT_LATCH',None)
+    batch._prepare_snapshot_latch();batch._prepare_remote_latch()
+    injected=[]
+    class Ledger(batch._ProducerLedger):
+        def __setattr__(self,key,value):
+            super().__setattr__(key,value)
+            if key=='rows' and b in value and not injected:
+                # All tentative containers (including wire_total) were
+                # assigned. The final shared deny/deadline check must undo.
+                assert b in self.projections and b in self.metrics and b in self.wires
+                assert self.wire_total==sum(map(len,self.wires.values()))
+                injected.append(True)
+                if fault=='remote': batch._latch_remote_cleanup()
+                elif fault=='deadline': self._accept_end=time.monotonic()-1
+    ledger=Ledger(ctx,session,{n:bridge.requested(flags) for n in (a,b)})
+    def incoming(n):
+        task='task-'+n;ledger.start(n,task)
+        value=envelope(p=0,flags=flags,target=n)
+        return dict(target_id=n,task_uuid=task,row=session.handoff.write(n,value))
+    attrs=('ids','projections','metrics','wires','wire_total','rows')
+    try:
+        with batch._deadline(8):
+            ledger.accept(incoming(a))
+            before={k:getattr(ledger,k) for k in attrs}
+            assert set(ledger.projections)=={a} and ledger.wire_total==len(ledger.wires[a])>0
+            msg=incoming(b)
+            if fault=='none':
+                ledger.accept(msg)
+                assert set(ledger.projections)==set(ledger.metrics)==set(ledger.wires)==set(ledger.rows)=={a,b}
+                assert ledger.wire_total==sum(map(len,ledger.wires.values())) and ledger.stop is None
+            else:
+                with pytest.raises(batch.Denied) as exc:
+                    ledger.accept(msg)
+                reason='REMOTE_CLEANUP_UNCONFIRMED' if fault=='remote' else 'CONTROLLER_TIMEOUT'
+                assert exc.value.reason==ledger.stop==reason
+                assert all(getattr(ledger,k) is before[k] for k in attrs)
+                assert b not in ledger.projections and b not in ledger.metrics and b not in ledger.wires and b not in ledger.rows
+                assert ledger.wire_total==len(ledger.wires[a])
+                assert ledger.finish()[0]['host_state']=='COMPLETE' and ledger.finish()[1]['host_state']=='ERROR'
+        assert injected==[True]
+    finally:
+        assert session.handoff.close()

@@ -1129,6 +1129,15 @@ and cannot grant transport. No new public schema, reason, or wire field.
   foreign/replayed/duplicate/malformed receipt or expired operation does
   not establish remote cleanup. A confirmed no-start is distinct from an
   uncertain one. A late receipt is not permission to restore success.
+  For strict connections, the complete connection envelope is checked before
+  retiring pending: value is exactly None and the typed reason is one of
+  COMMAND_OK/COMMAND_FAILED/COMMAND_START_FAILED/COMMAND_TIMEOUT, with the
+  existing started/rc/output/independent cleanup grammar. The matching
+  reason maps to the existing connection state. A command-only reason or
+  non-None connection value leaves pending active and publishes the sticky
+  remote deny on unwind; there is no clear-and-rearm window. This does not
+  poison a separate command whose lifecycle has already been established
+  solely because its subsequent data projection is invalid.
 - A separate controller-lifetime remote-cleanup deny indication is inherited
   across native fork workers; shared pending also lets the Controller deny
   when a worker dies before unwind/send. Unavailable shared state fails
@@ -1139,7 +1148,20 @@ and cannot grant transport. No new public schema, reason, or wire field.
   supervisor to make a local reap appear clean. Distinguish original
   snapshot poison from remote-cleanup uncertainty. Earlier independently
   accepted Controller projections remain intact; an unaccepted worker
-  envelope cannot become trustworthy after poison. Existing terminal reasons,
+  envelope cannot become trustworthy after poison. The single Controller
+  writer prepares V1 IDs/row and V2 IDs/projection/metrics/retained wires/
+  wire total/row outside the short signal-masked acceptance section. It
+  checks stop, inherited deny and the applicable original wave/phase bounds,
+  assigns only provisional replacement containers, then repeats the check
+  before any document, companion, handoff metric or retained wire publication.
+  The final paired remote/snapshot deny check is the logical acceptance
+  boundary: since both indications are one-way, a zero snapshot read after
+  the remote read proves both clear at that remote read; subsequent timer
+  and pending-signal checks must still pass. Failure or unreadable shared
+  state restores every previous container without reverting sticky stop or
+  interrupt. Later faults do not retract earlier accepted observations.
+  This is not cross-fork synchronization by signal masking; no shared lock
+  spans normalization, I/O, waits or termination. Existing terminal reasons,
   connection failure provisional status, ERROR vs NOT_ATTEMPTED, ordinary
   failure isolation, host-local halt and RC 0/5/6/7 remain in force. A
   confirmed connection failure in a later stage prevents further commands

@@ -2171,6 +2171,7 @@ class _Ledger:
                      for n in self.targets if not self.eligible[n]}
         self.stop = None
         self.ids = set()
+        self._accept_end = float('inf')
 
     def fail(self, reason):
         if (self.stop is None or reason == 'INTERRUPTED'
@@ -2182,6 +2183,46 @@ class _Ledger:
         require(name in self.eligible and self.eligible[name] and name not in self.started
                 and name not in self.rows and self.stop is None, 3, 'INVALID_NATIVE_RESULT')
         self.started[name] = task_uuid
+
+    def _accept_check(self, timed):
+        # The two inherited deny bytes are monotone. A zero remote read
+        # followed by a zero snapshot read proves both clear at the remote
+        # read, not that they will remain clear. Check again AFTER the
+        # provisional assignments; that successful read is the acceptance
+        # point. An unreadable latch is a deny, never a reset.
+        _snapshot_ledger_stop(self)
+        pending = signal.sigpending()
+        if pending & {signal.SIGINT, signal.SIGTERM}:
+            self.fail('INTERRUPTED')
+        if self.stop is not None:
+            raise Denied(3, self.stop)
+        if (time.monotonic() >= self._accept_end or signal.SIGALRM in pending
+                or (timed and signal.getitimer(signal.ITIMER_REAL)[0] <= 0)):
+            self.fail('CONTROLLER_TIMEOUT')
+            raise Denied(3, 'CONTROLLER_TIMEOUT')
+
+    def _accept_observation(self, changes, reason, *, timed=False):
+        # Single Controller writer. All new values are prepared outside this
+        # short signal-masked section. No I/O, callbacks or cross-fork locks
+        # here; signals alone do not synchronize the shared deny bytes.
+        previous = tuple((key, getattr(self, key)) for key, _ in changes)
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM, signal.SIGINT, signal.SIGTERM))
+        try:
+            self._accept_check(timed)
+            try:
+                for key, value in changes:
+                    setattr(self, key, value)
+                # Nothing has been handed to the next drain, document or
+                # Store. Discard ONLY this unaccepted observation on denial.
+                self._accept_check(timed)
+            except BaseException:
+                for key, value in previous:
+                    setattr(self, key, value)
+                raise
+            if reason in _FATAL:
+                self.fail(reason)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
     def accept(self, message):
         require(type(message) is dict and message.keys() == {'target_id', 'task_uuid', 'row'}
@@ -2198,10 +2239,9 @@ class _Ledger:
                     for c in row['collectors']), 3, 'INVALID_NATIVE_RESULT')
         ids = {i for c in row['collectors'] for i in c['collection_ids']}
         require(not self.ids & ids, 3, 'INVALID_NATIVE_RESULT')
-        self.ids.update(ids)
-        self.rows[n] = copy.deepcopy(row)
-        if row['reason_code'] in _FATAL:
-            self.fail(row['reason_code'])
+        copied = copy.deepcopy(row)
+        self._accept_observation((('ids', self.ids | ids), ('rows', {**self.rows, n: copied})),
+                                 row['reason_code'])
 
     def worker_failed(self, name, reason):
         # Results are provisional until the native worker is joined. Preserve
@@ -2491,6 +2531,13 @@ class _TransportOperation:
                 and (result.reason_code != 'COMMAND_FAILED' or result.rc not in (None, 0))
                 and (result.reason_code == 'COMMAND_OK' or not result.stdout and not result.stderr),
                 3, 'REMOTE_CLEANUP_UNCONFIRMED')
+        # Connection completion has no data projection. Validate its
+        # closed envelope and reason while the SAME operation is pending.
+        # A generic command-only outcome is not a connection receipt.
+        if self.kind == 2:
+            require(receipt.value is None and result.reason_code in (
+                        'COMMAND_OK', 'COMMAND_FAILED', 'COMMAND_START_FAILED', 'COMMAND_TIMEOUT'),
+                    3, 'REMOTE_CLEANUP_UNCONFIRMED')
         self.complete()
         return result, receipt.value
 
@@ -2557,12 +2604,11 @@ class _TransportHost:
             return self.connection_failure  # no reattempt after failure
         with self.operation(2, horizon, stage) as op:
             with _deadline(op.remaining()):
-                result, value = op.receive(self.witness(self.name))
-                require(value is None, 3, 'INVALID_ADAPTER_RESULT')
+                result, _ = op.receive(self.witness(self.name))
+            # receive has validated this closed mapping before retirement.
             status = {'COMMAND_OK': 'CONNECTED', 'COMMAND_FAILED': 'CONNECTION_FAILED',
                       'COMMAND_START_FAILED': 'CONNECTION_FAILED',
-                      'COMMAND_TIMEOUT': 'CONNECTION_TIMEOUT'}.get(result.reason_code)
-            require(status is not None, 3, 'INVALID_ADAPTER_RESULT')
+                      'COMMAND_TIMEOUT': 'CONNECTION_TIMEOUT'}[result.reason_code]
             if status != 'CONNECTED':
                 self.connection_failure = status
             return status
@@ -3259,13 +3305,18 @@ def _queue_strategy(tqm):
     return FixedQueue(tqm)
 
 
-def _drain(queue, ledger, after_accept=None):
-    while not _snapshot_ledger_stop(ledger) and queue._reader.poll(0):
+def _drain(queue, ledger, after_accept=None, *, end=float('inf')):
+    while ledger.stop is None and not _snapshot_ledger_stop(ledger) and queue._reader.poll(0):
         raw = queue.get()
         if _snapshot_ledger_stop(ledger):
             break
         require(type(raw) is bytes and len(raw) <= _QUEUE_BYTES, 3, 'INVALID_NATIVE_RESULT')
-        ledger.accept(_scope.strict_json(raw))
+        previous_end = ledger._accept_end
+        ledger._accept_end = min(previous_end, end)
+        try:
+            ledger.accept(_scope.strict_json(raw))
+        finally:
+            ledger._accept_end = previous_end
         if _snapshot_ledger_stop(ledger) or (after_accept is not None and after_accept() is False):
             break
 
@@ -3348,7 +3399,7 @@ class _WorkerWave:
         self.ledger.fail(reason)
 
     def _drain_receipts(self):
-        _drain(self.queue, self.ledger)
+        _drain(self.queue, self.ledger, end=self.limit())
 
     def _grace_changed(self):
         pass
@@ -3434,7 +3485,7 @@ class _WorkerWave:
             quiet = False
         try:
             if not self._observe_snapshot_stop():
-                _drain(self.queue, self.ledger)
+                _drain(self.queue, self.ledger, end=self.limit())
         except (Exception, SystemExit):
             self.ledger.fail('INVALID_NATIVE_RESULT')
         self._abandon_pending()
@@ -3468,7 +3519,7 @@ class _ProducerWorkerWave(_WorkerWave):
         if self.lease is not None and self.ledger.stop is not None:
             return
         with self.phase():
-            _drain(self.queue, self.ledger, self._receipt_accepted)
+            _drain(self.queue, self.ledger, self._receipt_accepted, end=self.limit())
 
     def _receipt_accepted(self):
         # Establish grace before another queued receipt can start expensive
@@ -4124,6 +4175,7 @@ class _ProducerLedger(_Ledger):
         self.metrics = {}
         self.wires = {}
         self.wire_total = 0
+        self._accept_end = float('inf')
 
     def accept(self, message):
         require(type(message) is dict and message.keys() == {'target_id', 'task_uuid', 'row'}
@@ -4171,24 +4223,16 @@ class _ProducerLedger(_Ledger):
         merged_ids = self.ids | ids
         metrics = {'typed_bytes': receipt['byte_count'],
                    'ipc_bytes': len(json.dumps(message, separators=(',', ':'), ensure_ascii=True).encode('ascii'))}
-        # Publish the validated observation and its terminal/metric together.
-        # Mask only these in-memory assignments, never read/normalize or stop
-        # workers. An interrupted projection must not leave partial bindings.
-        mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM, signal.SIGINT, signal.SIGTERM))
-        try:
-            if signal.getitimer(signal.ITIMER_REAL)[0] <= 0:
-                raise _Deadline()
-            self.ids = merged_ids
-            self.projections[n] = projection
-            self.metrics[n] = metrics
-            if wire is not None:
-                self.wires[n] = wire
-                self.wire_total += len(wire)
-            self.rows[n] = row
-            if row['reason_code'] in _FATAL:
-                self.fail(row['reason_code'])
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        # Prepare all replacement containers outside the masked acceptance
+        # section, including retained wire accounting. Rollback restores the
+        # original objects, never clears an earlier accepted observation.
+        changes = [('ids', merged_ids), ('projections', {**self.projections, n: projection}),
+                   ('metrics', {**self.metrics, n: metrics})]
+        if wire is not None:
+            changes.extend((('wires', {**self.wires, n: wire}),
+                            ('wire_total', self.wire_total + len(wire))))
+        changes.append(('rows', {**self.rows, n: row}))
+        self._accept_observation(tuple(changes), row['reason_code'], timed=True)
 
     def worker_failed(self, name, reason):
         old = self.rows.get(name, {}).get('platform')

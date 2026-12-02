@@ -935,7 +935,7 @@ def transport_t2c_isolated(monkeypatch):
     monkeypatch.setattr(batch, '_REMOTE_LATCH', None)
 
 
-def _t2c_local_receipt(module, root, label, code, value=None, *, timeout=2., loss=False):
+def _t2c_local_receipt(module, root, label, code, value=None, *, timeout=2., loss=False, no_start=False):
     """Fixed test-only independent supervisor using the unchanged runner.
 
     This helper is not installed in the product. The target surrogate owns
@@ -950,9 +950,12 @@ def _t2c_local_receipt(module, root, label, code, value=None, *, timeout=2., los
     child = _tree_code(marker, False) if loss else (
         f'import os,pathlib\npathlib.Path({str(marker)!r}).write_text(str(os.getpid()))\n' + code)
     source = ROOT / 'plugins/module_utils/pqc_bounded_execution.py'
+    argv = (str(root / 'fixed-absent-fixture-command'),) if no_start else cmd(child)
+    if no_start:
+        assert not Path(argv[0]).exists() and not loss
     supervisor = f'''import json,runpy,pathlib,time,os
 h=runpy.run_path({str(source)!r})
-r=h['run_bounded'](({sys.executable!r},'-I','-B','-c',{child!r}),timeout_s={timeout!r})
+r=h['run_bounded']({argv!r},timeout_s={timeout!r})
 pathlib.Path({str(done)!r}).write_text(json.dumps([r.reason_code,r.rc,r.stdout.hex(),r.stderr.hex(),r.cleanup_confirmed,time.monotonic()]))
 '''
     start = time.monotonic()
@@ -968,11 +971,14 @@ pathlib.Path({str(done)!r}).write_text(json.dumps([r.reason_code,r.rc,r.stdout.h
         os._exit(17)  # no callback or unwind; parent must see pending
     assert proc.wait(timeout=min(timeout+1, op.remaining())) == 0
     assert not module._scope.group_exists(proc.pid)
-    assert marker.exists() and all(not alive(int(pid)) for pid in marker.read_text().split())
     reason, rc, out, err, clean, ended = json.loads(done.read_text())
     assert clean is True and ended-start <= timeout+1
+    if no_start:
+        assert not marker.exists() and (reason, rc, out, err)==('COMMAND_START_FAILED', None, '', '')
+    else:
+        assert marker.exists() and all(not alive(int(pid)) for pid in marker.read_text().split())
     result = canonical.CommandResult(reason, rc, bytes.fromhex(out), bytes.fromhex(err), clean)
-    return module._TransportCompletion(op, True, True, result, value(result) if value else None)
+    return module._TransportCompletion(op, not no_start, True, result, value(result) if value else None)
 
 
 def _t2c_fresh_rejected(make, trace):
@@ -1073,3 +1079,121 @@ def test_transport_t2c_v1_native_lifecycle(fixture, monkeypatch, transport_t2c_i
         _t2c_fresh_rejected(make,trace)
     assert not (root/(b+'-connect-supervisor.json')).exists() if mode not in ordinary else True
     assert not trap.exists()
+
+
+@pytest.mark.parametrize('mode', ['bad-value', 'bad-status', 'no-start', 'ordinary', 'normal'])
+def test_transport_t2c_fix_v1_connection_receipt(fixture, monkeypatch, transport_t2c_isolated, mode):
+    from ansible.executor.process.worker import WorkerProcess
+    make, register, trace, trap, _ = fixture
+    ctx, names = make(count=2, forks=1)
+    a, b = names; root = trace.parent; parent = os.getpid()
+    register()
+    launches = _observe_native_queue(monkeypatch)
+    track = batch._WorkerWave.track
+    def tracked(self, name, worker, task_uuid, end):
+        assert isinstance(worker, WorkerProcess) and worker.pid != parent
+        return track(self, name, worker, task_uuid, end)
+    monkeypatch.setattr(batch._WorkerWave, 'track', tracked)
+    close = batch._TransportOperation.close
+    def observe_close(op):
+        if op.kind == 2 and op.host.name == a:
+            # Record pending BEFORE publishing poison; the parent may then
+            # immediately stop this child, so no post-latch I/O is required.
+            (root/'fix-connection-close').write_text(json.dumps([
+                os.getpid(), op.completed, op.host.lease.strict_pending(a)]))
+        close(op)
+    monkeypatch.setattr(batch._TransportOperation, 'close', observe_close)
+    def connect(name):
+        assert os.getpid() != parent
+        r = _t2c_local_receipt(batch, root, name+'-connect',
+            'print("x"*20000)' if name == a and mode == 'bad-status' else
+            'raise SystemExit(7)' if name == a and mode == 'ordinary' else 'pass',
+            no_start=name == a and mode == 'no-start')
+        if name == a and mode == 'bad-status':
+            assert r.result.reason_code == 'COMMAND_OUTPUT_LIMIT' and r.result.cleanup_confirmed is True
+        if name == a and mode == 'bad-value':
+            assert r.result.reason_code == 'COMMAND_OK' and r.result.cleanup_confirmed is True
+            return r._replace(value={'unexpected': True})
+        return r
+    def command(name):
+        return _t2c_local_receipt(batch, root, name+'-command', 'pass',
+            lambda r: dict(state='COLLECTED', reason_code='COLLECTED', rc=r.rc,
+                           collection_ids=['c-'+'a'*64] if name == a else ['c-'+'b'*64]))
+    monkeypatch.setattr(batch, '_restricted_connection', connect)
+    monkeypatch.setattr(batch, '_passive_adapters', lambda: {PKG: command})
+    rc, out = checked(ctx)
+    observed = json.loads((root/'fix-connection-close').read_text())
+    assert observed[0] == launches[0][1] != parent
+    if mode.startswith('bad-'):
+        assert observed[1:] == [False, True]
+        assert rc == 6 and out['reason_code'] == 'REMOTE_CLEANUP_UNCONFIRMED', out
+        assert states(out) == ['ERROR', 'NOT_ATTEMPTED'] and [n for n,_ in launches] == [a]
+        assert all(c['state'] != 'COLLECTED' and not c['collection_ids'] for h in out['hosts'] for c in h['collectors'])
+        assert batch._REMOTE_LATCH.value == 1 and batch._remote_poisoned()
+        assert not (root/(b+'-connect-supervisor.json')).exists()
+        assert not (root/(a+'-command-supervisor.json')).exists()
+        monkeypatch.setattr(batch, '_effective_ssh_proof', lambda *a,**k: pytest.fail('fresh proof started'))
+        _t2c_fresh_rejected(make, trace)
+        assert len(launches) == 1
+    else:
+        assert observed[1:] == [True, False]
+        assert [n for n,_ in launches] == names and not batch._remote_poisoned()
+        if mode == 'normal':
+            assert rc == 0 and states(out) == ['COMPLETE']*2
+            assert next(c for c in out['hosts'][0]['collectors'] if c['collector_id']==PKG)['collection_ids'] == ['c-'+'a'*64]
+        else:
+            assert rc == 5 and states(out) == ['UNREACHABLE','COMPLETE']
+            assert not (root/(a+'-command-supervisor.json')).exists()
+    assert not trap.exists()
+
+
+@pytest.mark.parametrize('fault', ['remote', 'snapshot', 'unreadable', 'deadline', 'interrupt', 'none'])
+def test_transport_t2c_fix_v1_acceptance_rollback(monkeypatch, transport_t2c_isolated, fault):
+    from types import SimpleNamespace
+    a, b = 'first.example.invalid', 'second.example.invalid'
+    flags = selected_flags(PKG)
+    ctx = SimpleNamespace(_targets=(a,b), _decisions={n: {'requested_flags': flags} for n in (a,b)})
+    monkeypatch.setattr(batch, '_SNAPSHOT_POISONED', False)
+    monkeypatch.setattr(batch, '_SNAPSHOT_LATCH', None)
+    batch._prepare_snapshot_latch(); batch._prepare_remote_latch()
+    injected = []
+    class Ledger(batch._Ledger):
+        def __setattr__(self, key, value):
+            super().__setattr__(key, value)
+            # At the actual last provisional assignment, not before normalize.
+            if key == 'rows' and b in value and not injected:
+                injected.append(True)
+                if fault == 'remote': batch._latch_remote_cleanup()
+                elif fault == 'snapshot': batch._latch_snapshot_cleanup()
+                elif fault == 'unreadable':
+                    class Unreadable:
+                        @property
+                        def value(self):
+                            raise OSError('synthetic deny read failure')
+                    monkeypatch.setattr(batch, '_REMOTE_LATCH', Unreadable())
+                elif fault == 'deadline': self._accept_end = time.monotonic()-1
+                elif fault == 'interrupt': self.fail('INTERRUPTED')
+    ledger = Ledger(ctx, {PKG: object()})
+    def message(n, c):
+        task = 'task-'+n; ledger.start(n, task)
+        row = batch._host(n, True, [batch._outcome(f, True, 'COLLECTED', 'COLLECTED', 0, ['c-'+c*64])
+                                  if flags[f] else batch._outcome(f, False, 'NOT_SCANNED', 'DISABLED')
+                                  for f in batch._COLLECTORS])
+        return dict(target_id=n, task_uuid=task, row=row)
+    ledger.accept(message(a,'a'))
+    old_ids, old_rows = ledger.ids, ledger.rows
+    incoming = message(b,'b')
+    if fault == 'none':
+        ledger.accept(incoming)
+        assert ledger.ids == {'c-'+'a'*64,'c-'+'b'*64} and set(ledger.rows) == {a,b}
+        assert ledger.stop is None
+    else:
+        reason = dict(remote='REMOTE_CLEANUP_UNCONFIRMED', snapshot='INVALID_NATIVE_RESULT',
+                      unreadable='REMOTE_CLEANUP_UNCONFIRMED', deadline='CONTROLLER_TIMEOUT', interrupt='INTERRUPTED')[fault]
+        with pytest.raises(batch.Denied) as exc:
+            ledger.accept(incoming)
+        assert exc.value.reason == reason and ledger.stop == reason
+        assert ledger.ids is old_ids and ledger.ids == {'c-'+'a'*64}
+        assert ledger.rows is old_rows and set(ledger.rows) == {a}
+        assert ledger.finish()[0]['host_state'] == 'COMPLETE' and ledger.finish()[1]['host_state'] == 'ERROR'
+    assert injected == [True]
