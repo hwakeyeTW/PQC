@@ -1082,3 +1082,103 @@ No Q2-A rerun, original SSH _run, real transport, service execution or
 production changes are authorized by T2b. Focused tests use isolated native
 -G and synthetic consumer/worker evidence; actual qualification and #28
 release QA remain distinct, NOT_TESTED/HOLD until their approved work.
+
+### T2c restricted transport operation and cleanup contract
+
+T2c extends the existing native WorkerProcess boundary, not the live
+transport registry. Both adapter registries remain empty and the original
+SSH `_run` remains prohibited. An operation is private to the actual consumed
+live snapshot, its ordered hop plan and source/binary identities, frozen
+host/task/run and (for stages) the exact stage binding object. The driver
+seam is internal trusted synthetic code, not an Inventory, environment,
+CLI, wire, arbitrary command, PID, or qualification interface. The explicitly
+marked legacy synthetic string witness remains an offline fixture only; it
+is not a T2c lifecycle receipt, is never a fallback after a strict failure,
+and cannot grant transport. No new public schema, reason, or wire field.
+
+- Each strict attempted host starts with 15 seconds of monotonic connection
+  establishment allowance, including all necessary hops in a single phase.
+  The earliest possible launch arms pending and fixes the phase end at the
+  minimum of remaining allowance, original host/producer/stage/wave/absolute
+  bounds. Reproof and local G validation do not consume connection allowance
+  or refresh it. Actual elapsed connection time is deducted on phase exit;
+  subsequent stages consume the remainder, with no reattempt after an
+  ordinary connection failure. The existing scheduler starts a host once.
+  The old 76-second staged accounting ceiling, G30 and per-G5, host limits,
+  forks/serial and invocation bounds are unchanged; that accounting is not
+  extra actual SSH authority. No session reuse or actual hop executor is
+  implied. A later shorter peer deadline is pinned before peer removal and
+  cannot extend an already started operation.
+- The unchanged canonical remote helper owns the independent monotonic
+  30-second command ceiling including its TERM/KILL/reap work. Before a
+  command begins, the original earlier bounds must leave 30+1 seconds;
+  begin fixes the Controller return/receipt end at 31 seconds or less as
+  earlier bounds tighten. It is single use, with no fresh timeout on return,
+  including ordinary failure. No launch if the original reserve is absent.
+  The existing separate two-second Controller teardown is for owned local
+  cleanup, not extra acquisition time. These are bounded cooperative Linux
+  engineering contracts, not hard real-time OS guarantees.
+- Strict connection and command pending are shared with the parent before
+  any potentially launching driver call, including a staged launch before
+  its begin callback. The only successful retirement is a timely matching
+  operation receipt. The existing typed `CommandResult` and independently
+  observed owned supervisor lifecycle must agree; staged work additionally
+  uses the unchanged `_StageCompletion` / `_stage_receipt` exact stage
+  identity, outer lifecycle, canonical inner frame and cleanup checks.
+  A local exit, arbitrary cleanup Boolean, missing return, unknown start,
+  foreign/replayed/duplicate/malformed receipt or expired operation does
+  not establish remote cleanup. A confirmed no-start is distinct from an
+  uncertain one. A late receipt is not permission to restore success.
+  For strict connections, the complete connection envelope is checked before
+  retiring pending: value is exactly None and the typed reason is one of
+  COMMAND_OK/COMMAND_FAILED/COMMAND_START_FAILED/COMMAND_TIMEOUT, with the
+  existing started/rc/output/independent cleanup grammar. The matching
+  reason maps to the existing connection state. A command-only reason or
+  non-None connection value leaves pending active and publishes the sticky
+  remote deny on unwind; there is no clear-and-rearm window. This does not
+  poison a separate command whose lifecycle has already been established
+  solely because its subsequent data projection is invalid.
+- A separate controller-lifetime remote-cleanup deny indication is inherited
+  across native fork workers; shared pending also lets the Controller deny
+  when a worker dies before unwind/send. Unavailable shared state fails
+  closed. The parent observes the stop at the original poll/dispatch/drain/
+  finish and lease boundaries, preventing subsequent stages/hosts and new
+  Context proofs. Already active peers are stopped using existing owned
+  Controller teardown; do not kill the independently bounded target-side
+  supervisor to make a local reap appear clean. Distinguish original
+  snapshot poison from remote-cleanup uncertainty. Earlier independently
+  accepted Controller projections remain intact; an unaccepted worker
+  envelope cannot become trustworthy after poison. The single Controller
+  writer prepares V1 IDs/row and V2 IDs/projection/metrics/retained wires/
+  wire total/row outside the short signal-masked acceptance section. It
+  checks stop, inherited deny and the applicable original wave/phase bounds,
+  assigns only provisional replacement containers, then repeats the check
+  before any document, companion, handoff metric or retained wire publication.
+  The final paired remote/snapshot deny check is the logical acceptance
+  boundary: since both indications are one-way, a zero snapshot read after
+  the remote read proves both clear at that remote read; subsequent timer
+  and pending-signal checks must still pass. Failure or unreadable shared
+  state restores every previous container without reverting sticky stop or
+  interrupt. Later faults do not retract earlier accepted observations.
+  This is not cross-fork synchronization by signal masking; no shared lock
+  spans normalization, I/O, waits or termination. Existing terminal reasons,
+  connection failure provisional status, ERROR vs NOT_ATTEMPTED, ordinary
+  failure isolation, host-local halt and RC 0/5/6/7 remain in force. A
+  confirmed connection failure in a later stage prevents further commands
+  for that host and uses the existing typed no-start outcome, rather than
+  replacing earlier validated data with a false initial connection failure.
+
+T2c focused engineering uses the approved isolated `-G` client, actual
+Ansible WorkerProcess and independent local surrogate supervisors. The
+fixed helper and its canonical/standalone mirror remain byte-identical.
+Tests cover normal and failed connections/commands, lost and malformed
+receipts, stage binding, cumulative/earliest deadlines, actual process
+termination and same-wave/fresh-context stops, with shorter fixture-only
+supervisor bounds where applicable. A later staged producer's confirmed
+no-start path exercises the same `invoke` boundary without acquiring its
+remote module or running a new command. Synthetic evidence is not real
+SSH/ProxyJump/SSSD/GSSAPI/NSS/authentication/IPC/cache/remote termination
+qualification. Q2-B requires separate Owner authorization and actual vendor
+before-connect, independent termination, exact scope and side-effect evidence;
+no Live Gate, Production, original `_run`, Cache exemption or release QA PASS
+is implied by this engineering slice.

@@ -1147,6 +1147,8 @@ def _transport_proxy_gate(closure, options, destination=None):
 # Context, ledger, session or wave. No result/diagnostic can clear it.
 _SNAPSHOT_POISONED = False
 _SNAPSHOT_LATCH = None
+_REMOTE_POISONED = False
+_REMOTE_LATCH = None
 _FINAL_BINDING = contextvars.ContextVar('_pqc_final_snapshot_binding', default=None)
 
 
@@ -1188,7 +1190,46 @@ def _latch_snapshot_cleanup():
     _SNAPSHOT_POISONED = True
 
 
+def _remote_poisoned():
+    global _REMOTE_POISONED
+    if _REMOTE_LATCH is not None:
+        try:
+            if _REMOTE_LATCH.value != 0:
+                _REMOTE_POISONED = True
+        except Exception:
+            _REMOTE_POISONED = True
+    return _REMOTE_POISONED
+
+
+def _require_remote_clean():
+    require(not _remote_poisoned(), 3, 'REMOTE_CLEANUP_UNCONFIRMED')
+
+
+def _prepare_remote_latch():
+    global _REMOTE_LATCH
+    _require_remote_clean()
+    if _REMOTE_LATCH is None:
+        try:
+            from multiprocessing import get_context
+            _REMOTE_LATCH = get_context('fork').RawValue('B', 0)
+        except Exception:
+            _latch_remote_cleanup()
+            raise Denied(3, 'REMOTE_CLEANUP_UNCONFIRMED') from None
+    _require_remote_clean()
+
+
+def _latch_remote_cleanup():
+    global _REMOTE_POISONED
+    _REMOTE_POISONED = True
+    if _REMOTE_LATCH is not None:
+        _REMOTE_LATCH.value = 1
+
+
 def _snapshot_ledger_stop(ledger):
+    # Both latches only deny, but preserve their distinct terminal reasons.
+    if _remote_poisoned():
+        ledger.fail('REMOTE_CLEANUP_UNCONFIRMED')
+        return True
     if _snapshot_poisoned():
         ledger.fail('INVALID_NATIVE_RESULT')
         return True
@@ -1544,6 +1585,7 @@ class _SnapshotBinding:
 @contextlib.contextmanager
 def _proved_ssh(argv, fingerprint):
     require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
+    _require_remote_clean()
     require(len(argv) >= 3 and argv[-1] == COMMAND.encode(), 4, 'CONNECTION_POLICY_DENIED')
     _address(argv[-2].decode('utf-8'))
     path, options = _args([x.decode('utf-8') for x in argv[1:-2]])
@@ -1770,6 +1812,7 @@ class _Context:
 
     def _preflight(self):
         require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
+        _require_remote_clean()
         self._bound, self._proofs = {}, {}
         with _quiet():
             require(_source_identity(self._source) == self._source_id, 4, 'CONNECTION_CONTEXT_DRIFT')
@@ -1797,6 +1840,7 @@ class _Context:
         timer = signal.getitimer(signal.ITIMER_REAL)[0]
         with (contextlib.nullcontext() if timer > 0 else _deadline(_GUARD_SECONDS)), _quiet():
             require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
+            _require_remote_clean()
             require(name in self._targets and self._bound.keys() == set(self._targets)
                     and self._proofs.keys() == set(self._targets), 4, 'BATCH_GUARD_DENIED')
             require(_source_identity(self._source) == self._source_id
@@ -1867,6 +1911,8 @@ _COMMAND_SECONDS = 30
 _WORKER_GRACE = 2
 _QUEUE_BYTES = 3500
 _PLATFORM_WORKER = contextvars.ContextVar('_pqc_platform_worker', default=None)
+_TRANSPORT_HOST = contextvars.ContextVar('_pqc_transport_host', default=None)
+_ACTIVE_OPERATION = contextvars.ContextVar('_pqc_transport_operation', default=None)
 
 
 def _platform_budget():
@@ -1931,6 +1977,19 @@ def _passive_adapters():
 def _restricted_connection(name):
     # No production transport, including a localhost fallback.
     raise Denied(2, 'LIVE_NOT_AVAILABLE')
+
+
+class _LegacySyntheticConnection:
+    """Explicit old offline witness seam, never a lifecycle receipt or grant.
+
+    Only trusted in-process test fixtures replace the hard-deny function
+    above with this exact type. A strict operation never falls back to it.
+    """
+    def __init__(self, witness):
+        self.witness = witness
+
+    def __call__(self, name):
+        return self.witness(name)
 
 
 def _outcome(flag, requested, state, reason, rc=None, ids=()):
@@ -2112,6 +2171,7 @@ class _Ledger:
                      for n in self.targets if not self.eligible[n]}
         self.stop = None
         self.ids = set()
+        self._accept_end = float('inf')
 
     def fail(self, reason):
         if (self.stop is None or reason == 'INTERRUPTED'
@@ -2123,6 +2183,46 @@ class _Ledger:
         require(name in self.eligible and self.eligible[name] and name not in self.started
                 and name not in self.rows and self.stop is None, 3, 'INVALID_NATIVE_RESULT')
         self.started[name] = task_uuid
+
+    def _accept_check(self, timed):
+        # The two inherited deny bytes are monotone. A zero remote read
+        # followed by a zero snapshot read proves both clear at the remote
+        # read, not that they will remain clear. Check again AFTER the
+        # provisional assignments; that successful read is the acceptance
+        # point. An unreadable latch is a deny, never a reset.
+        _snapshot_ledger_stop(self)
+        pending = signal.sigpending()
+        if pending & {signal.SIGINT, signal.SIGTERM}:
+            self.fail('INTERRUPTED')
+        if self.stop is not None:
+            raise Denied(3, self.stop)
+        if (time.monotonic() >= self._accept_end or signal.SIGALRM in pending
+                or (timed and signal.getitimer(signal.ITIMER_REAL)[0] <= 0)):
+            self.fail('CONTROLLER_TIMEOUT')
+            raise Denied(3, 'CONTROLLER_TIMEOUT')
+
+    def _accept_observation(self, changes, reason, *, timed=False):
+        # Single Controller writer. All new values are prepared outside this
+        # short signal-masked section. No I/O, callbacks or cross-fork locks
+        # here; signals alone do not synchronize the shared deny bytes.
+        previous = tuple((key, getattr(self, key)) for key, _ in changes)
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM, signal.SIGINT, signal.SIGTERM))
+        try:
+            self._accept_check(timed)
+            try:
+                for key, value in changes:
+                    setattr(self, key, value)
+                # Nothing has been handed to the next drain, document or
+                # Store. Discard ONLY this unaccepted observation on denial.
+                self._accept_check(timed)
+            except BaseException:
+                for key, value in previous:
+                    setattr(self, key, value)
+                raise
+            if reason in _FATAL:
+                self.fail(reason)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
     def accept(self, message):
         require(type(message) is dict and message.keys() == {'target_id', 'task_uuid', 'row'}
@@ -2139,10 +2239,9 @@ class _Ledger:
                     for c in row['collectors']), 3, 'INVALID_NATIVE_RESULT')
         ids = {i for c in row['collectors'] for i in c['collection_ids']}
         require(not self.ids & ids, 3, 'INVALID_NATIVE_RESULT')
-        self.ids.update(ids)
-        self.rows[n] = copy.deepcopy(row)
-        if row['reason_code'] in _FATAL:
-            self.fail(row['reason_code'])
+        copied = copy.deepcopy(row)
+        self._accept_observation((('ids', self.ids | ids), ('rows', {**self.rows, n: copied})),
+                                 row['reason_code'])
 
     def worker_failed(self, name, reason):
         # Results are provisional until the native worker is joined. Preserve
@@ -2215,8 +2314,8 @@ class _PlatformLease:
     """
     def __init__(self, targets, deadline):
         from multiprocessing import get_context
-        self.slots = {n: 2 + 2*i for i, n in enumerate(targets)}
-        self.data = get_context('fork').Array('d', [0.0, deadline] + [0.0] * (2*len(targets)))
+        self.slots = {n: 2 + 3*i for i, n in enumerate(targets)}
+        self.data = get_context('fork').Array('d', [0.0, deadline] + [0.0] * (3*len(targets)))
 
     @contextlib.contextmanager
     def locked(self):
@@ -2228,30 +2327,43 @@ class _PlatformLease:
         finally:
             lock.release()
 
+    def _pin_phases(self, data):
+        # Record reductions BEFORE any later peer removal. No phase can
+        # recover time by observing the peer only after it has exited.
+        earliest = min([data[1]] + [data[i] for i in self.slots.values() if data[i] > 0])
+        for slot in self.slots.values():
+            if data[slot + 1] in (2, 3):
+                data[slot + 2] = min(data[slot + 2], earliest)
+
     def reserve(self, name, end):
         with self.locked() as data:
-            require(not _snapshot_poisoned() and not data[0] and data[self.slots[name]] == 0,
+            require(not _snapshot_poisoned() and not _remote_poisoned() and not data[0]
+                    and data[self.slots[name]] == 0 and data[self.slots[name]+1] == 0,
                     3, 'INVALID_NATIVE_RESULT')
             data[self.slots[name]] = min(end, data[1])
+            self._pin_phases(data)
 
     def sync(self, wave):
         with self.locked() as data:
             if wave.ledger.stop is not None:
                 data[0] = 1
+            self._pin_phases(data)
             for name, end in wave.ends.items():
                 slot = self.slots[name]
-                if name in wave.confirmed:
-                    data[slot] = 0
-                else:
-                    require(data[slot] > 0, 3, 'INVALID_NATIVE_RESULT')
+                if data[slot] > 0:
                     data[slot] = min(data[slot], end, wave.grace.get(name, end))
+                else:
+                    require(name in wave.confirmed, 3, 'INVALID_NATIVE_RESULT')
+            self._pin_phases(data)
+            for name in wave.confirmed:
+                data[self.slots[name]] = 0
 
     def stop(self):
         with self.locked() as data:
             data[0] = 1
 
     def _limit(self, data, name):
-        if data[0] or _snapshot_poisoned():
+        if data[0] or _snapshot_poisoned() or _remote_poisoned():
             raise _Cancelled()
         require(data[self.slots[name]] > 0, 3, 'PLATFORM_LEASE_UNAVAILABLE')
         return min([data[1]] + [data[i] for i in self.slots.values() if data[i] > 0])
@@ -2281,6 +2393,250 @@ class _PlatformLease:
                 return data[self.slots[name] + 1] != 0
         except Denied:
             return True
+
+
+    def arm(self, name, kind, horizon, allowance):
+        # New strict pending: connection=2, command=3. Register before any
+        # possible launch, not after a result or a driver's begin callback.
+        with self.locked() as data:
+            now = time.monotonic()
+            end = min(horizon, self._limit(data, name))
+            if kind == 2:
+                end = min(end, now + allowance)
+            if end <= now or (kind == 3 and end - now < _COMMAND_SECONDS + 1):
+                raise _Deadline()
+            slot = self.slots[name]
+            require(kind in (2, 3) and data[slot + 1] == 0, 3, 'INVALID_NATIVE_RESULT')
+            data[slot + 2] = end
+            data[slot + 1] = kind
+            return now, end
+
+    def command_begin(self, name):
+        with self.locked() as data:
+            slot = self.slots[name]
+            now = time.monotonic()
+            end = min(data[slot + 2], self._limit(data, name))
+            require(data[slot + 1] == 3, 3, 'INVALID_NATIVE_RESULT')
+            if end - now < _COMMAND_SECONDS + 1:
+                raise _Deadline()
+            end = now + _COMMAND_SECONDS + 1
+            data[slot + 2] = end
+            return end
+
+    def operation_end(self, name, kind):
+        with self.locked() as data:
+            slot = self.slots[name]
+            require(data[slot + 1] == kind, 3, 'INVALID_NATIVE_RESULT')
+            return min(data[slot + 2], self._limit(data, name))
+
+    def operation_complete(self, name, kind):
+        with self.locked() as data:
+            slot = self.slots[name]
+            require(data[slot + 1] == kind, 3, 'INVALID_NATIVE_RESULT')
+            if time.monotonic() >= min(data[slot + 2], self._limit(data, name)):
+                raise _Deadline()
+            data[slot + 1] = 0
+            data[slot + 2] = 0
+
+    def expired_strict(self, name):
+        try:
+            with self.locked() as data:
+                slot = self.slots[name]
+                return data[slot + 1] in (2, 3) and time.monotonic() >= data[slot + 2]
+        except Denied:
+            return True
+
+    def strict_pending(self, name):
+        try:
+            with self.locked() as data:
+                return data[self.slots[name] + 1] in (2, 3)
+        except Denied:
+            return True
+
+
+# Private trusted driver receipts. They are never put on the native queue,
+# derived from target output alone, or accepted as public qualification.
+_TransportCompletion = namedtuple('_TransportCompletion',
+                                  'operation started clean result value')
+_StageOperationCompletion = namedtuple('_StageOperationCompletion', 'operation completion')
+
+
+class _TransportOperation:
+    def __init__(self, host, kind, horizon, stage):
+        host.check()
+        require(_ACTIVE_OPERATION.get() is None, 3, 'INVALID_NATIVE_RESULT')
+        self.host, self.kind, self.stage = host, kind, stage
+        self.origin = (host.binding, host.plan, host.name, host.task_uuid, host.run_id, stage)
+        self.started_at, self.end = host.lease.arm(host.name, kind, horizon, host.ssh_left)
+        self.begun = kind == 2
+        self.completed = False
+
+    def check(self):
+        self.host.check()
+        origin = (self.host.binding, self.host.plan, self.host.name, self.host.task_uuid,
+                  self.host.run_id, self.stage)
+        require(not self.completed and _ACTIVE_OPERATION.get() is self
+                and all(a is b for a, b in zip(self.origin, origin)),
+                3, 'REMOTE_CLEANUP_UNCONFIRMED')
+
+    def remaining(self):
+        self.check()
+        self.end = min(self.end, self.host.lease.operation_end(self.host.name, self.kind))
+        left = self.end - time.monotonic()
+        if left <= 0:
+            raise _Deadline()
+        return left
+
+    def begin(self):
+        self.check()
+        require(self.kind == 3 and not self.begun, 3, 'INVALID_NATIVE_RESULT')
+        self.end = min(self.end, self.host.lease.command_begin(self.host.name))
+        self.begun = True
+        return self.end
+
+    def complete(self):
+        if self.completed:
+            _latch_remote_cleanup()
+        self.check()
+        require(self.begun, 3, 'REMOTE_CLEANUP_UNCONFIRMED')
+        self.remaining()
+        self.host.lease.operation_complete(self.host.name, self.kind)
+        self.completed = True
+
+    def receive(self, receipt):
+        # Use the canonical helper's typed result plus the independently
+        # owned supervisor completion. A dict/string/clean bit is not a
+        # receipt. Only trusted in-process synthetic driver code supplies it.
+        from ansible_collections.security.compliance_pqc_readiness.plugins.module_utils import pqc_bounded_execution as helper
+        if self.completed:
+            _latch_remote_cleanup()
+        self.check()
+        require(type(receipt) is _TransportCompletion and receipt.operation is self
+                and type(receipt.started) is bool and receipt.clean is True
+                and type(receipt.result) is helper.CommandResult,
+                3, 'REMOTE_CLEANUP_UNCONFIRMED')
+        result = receipt.result
+        require(result.cleanup_confirmed is True and type(result.stdout) is bytes
+                and type(result.stderr) is bytes
+                and len(result.stdout) + len(result.stderr) <= helper.OUTPUT_BYTES
+                and type(result.reason_code) is str
+                and result.reason_code in ('COMMAND_OK', 'COMMAND_FAILED', 'COMMAND_TIMEOUT',
+                                           'COMMAND_OUTPUT_LIMIT', 'COMMAND_START_FAILED',
+                                           'COMMAND_IO_FAILED', 'RESIDUAL_PROCESS', 'INTERRUPTED')
+                and ((receipt.started and type(result.rc) is int and -255 <= result.rc <= 255
+                      and result.reason_code != 'COMMAND_START_FAILED')
+                     or (not receipt.started and result.reason_code == 'COMMAND_START_FAILED'
+                         and result.rc is None and not result.stdout and not result.stderr))
+                and (result.reason_code != 'COMMAND_OK' or result.rc == 0)
+                and (result.reason_code != 'COMMAND_FAILED' or result.rc not in (None, 0))
+                and (result.reason_code == 'COMMAND_OK' or not result.stdout and not result.stderr),
+                3, 'REMOTE_CLEANUP_UNCONFIRMED')
+        # Connection completion has no data projection. Validate its
+        # closed envelope and reason while the SAME operation is pending.
+        # A generic command-only outcome is not a connection receipt.
+        if self.kind == 2:
+            require(receipt.value is None and result.reason_code in (
+                        'COMMAND_OK', 'COMMAND_FAILED', 'COMMAND_START_FAILED', 'COMMAND_TIMEOUT'),
+                    3, 'REMOTE_CLEANUP_UNCONFIRMED')
+        self.complete()
+        return result, receipt.value
+
+    def close(self):
+        if self.kind == 2:
+            self.host.ssh_left = max(0., self.host.ssh_left - (time.monotonic() - self.started_at))
+        if not self.completed:
+            _latch_remote_cleanup()
+
+
+class _TransportHost:
+    """One native worker's binding and cumulative connection allowance.
+
+    No real driver is registered. The old synthetic fixture path is chosen
+    explicitly before any operation and cannot rescue a strict failure.
+    """
+    def __init__(self, binding, name, task_uuid, run_id, host_end, lease):
+        self.binding, self.plan = binding, binding._hop_plan
+        self.snapshot, self.origin, self.proved = binding.snapshot, binding._origin, binding._proved
+        self.name, self.task_uuid, self.run_id = name, task_uuid, run_id
+        self.host_end, self.lease = host_end, lease
+        self.ssh_left = _SSH_SECONDS
+        self.connection_failure = None
+        self.witness = _restricted_connection
+        self.legacy = type(self.witness) is _LegacySyntheticConnection
+
+    def check(self):
+        _require_remote_clean()
+        require(self.binding is _FINAL_BINDING.get() and self.binding.used
+                and self.snapshot is self.binding.snapshot and self.origin is self.binding._origin
+                and self.origin[1:-1] == (self.binding.raw, self.binding.path, self.binding.fingerprint,
+                    self.binding.binary, self.binding.binary_identity, self.binding.argv)
+                and self.snapshot.proxy_source is self.origin[-1]
+                and self.plan is self.binding._hop_plan and self.proved is self.binding._proved
+                and self.proved == (self.binding.evidence, self.binding.hop_status, self.plan)
+                and self.witness is _restricted_connection, 4, 'BATCH_GUARD_DENIED')
+        self.binding.snapshot.check()
+
+    def limit(self, end):
+        self.check()
+        end = min(end, self.host_end, self.lease.limit(self.name))
+        if end <= time.monotonic():
+            raise _Deadline()
+        return end
+
+    @contextlib.contextmanager
+    def operation(self, kind, horizon, stage):
+        op = _TransportOperation(self, kind, self.limit(horizon), stage)
+        token = _ACTIVE_OPERATION.set(op)
+        try:
+            yield op
+        finally:
+            op.close()
+            _ACTIVE_OPERATION.reset(token)
+
+    def connect(self, horizon, stage=None):
+        self.check()
+        if self.legacy:
+            # The pre-existing string witness is *not* an actual connection
+            # establishment or a T2c-qualified receipt; keep old test timing.
+            with _deadline(self.limit(min(horizon, time.monotonic()+_SSH_SECONDS)) - time.monotonic()):
+                return self.witness(self.name)
+        if self.connection_failure is not None:
+            return self.connection_failure  # no reattempt after failure
+        with self.operation(2, horizon, stage) as op:
+            with _deadline(op.remaining()):
+                result, _ = op.receive(self.witness(self.name))
+            # receive has validated this closed mapping before retirement.
+            status = {'COMMAND_OK': 'CONNECTED', 'COMMAND_FAILED': 'CONNECTION_FAILED',
+                      'COMMAND_START_FAILED': 'CONNECTION_FAILED',
+                      'COMMAND_TIMEOUT': 'CONNECTION_TIMEOUT'}[result.reason_code]
+            if status != 'CONNECTED':
+                self.connection_failure = status
+            return status
+
+    def command(self, horizon, stage, invoke):
+        # invoke is the existing trusted fixed adapter call, not a new
+        # executor registry or an externally supplied command/argv.
+        require(self.connection_failure is None, 3, 'COMMAND_START_FAILED')
+        with self.operation(3, horizon, stage) as op:
+            end = op.begin()
+            with _deadline(op.remaining()):
+                result, value = op.receive(invoke())
+            if time.monotonic() >= end:
+                raise _Deadline()
+            require(type(value) is dict and value.get('rc') == result.rc
+                    and ('cleanup_confirmed' not in value or value['cleanup_confirmed'] is True)
+                    and (value.get('reason_code') == result.reason_code
+                         or (result.reason_code == 'COMMAND_OK'
+                             and value.get('reason_code') in ('COLLECTED', 'NOT_APPLICABLE',
+                                                             'INCOMPLETE_COLLECTION'))),
+                    3, 'INVALID_ADAPTER_RESULT')
+            return value
+
+
+def _connection_witness(name, horizon=None, stage=None):
+    host = _TRANSPORT_HOST.get()
+    require(type(host) is _TransportHost and host.name == name, 3, 'INVALID_NATIVE_RESULT')
+    return host.connect(host.host_end if horizon is None else horizon, stage)
 
 
 class _PlatformWorker:
@@ -2510,6 +2866,10 @@ class _PlatformWorker:
         trusted_clean = False
         receipt_failure = None
         command_end = None
+        transport = _TRANSPORT_HOST.get()
+        strict = transport is not None and not transport.legacy
+        operation = None
+        trusted_prestart = None
         try:
             start = time.monotonic()
             stage_end = self.limit(min(self.producer_end,
@@ -2524,9 +2884,15 @@ class _PlatformWorker:
                 launch = prepare(binding)
                 require(callable(launch), 3, 'INVALID_NATIVE_RESULT')
             guard_left = _GUARD_SECONDS - (time.monotonic() - start)
-            with _deadline(self.limit(min(stage_end, time.monotonic() + _SSH_SECONDS)) - time.monotonic()):
-                if _restricted_connection(self.name) != 'CONNECTED':
-                    raise b._StageFailure('REMOTE_CLEANUP_UNCONFIRMED')
+            connected = _connection_witness(self.name, stage_end, binding)
+            if connected != 'CONNECTED':
+                if strict and connected in ('CONNECTION_FAILED', 'CONNECTION_TIMEOUT'):
+                    # Same host already has a proved connection history.
+                    # No stage command began; existing typed no-start outcome,
+                    # not a fabricated host-level UNREACHABLE after evidence.
+                    trusted_prestart = b._StageFailure('COMMAND_START_FAILED', clean=True)
+                    raise trusted_prestart
+                raise b._StageFailure('REMOTE_CLEANUP_UNCONFIRMED')
             with _deadline(self.limit(min(stage_end, time.monotonic() + guard_left)) - time.monotonic()):
                 self.verify()
             end = self.limit(stage_end)
@@ -2538,7 +2904,7 @@ class _PlatformWorker:
                 # before P1 dispatch. No path/argv or deadline input.
                 nonlocal used, command_end
                 require(not used, 3, 'INVALID_NATIVE_RESULT')
-                command_end = self.lease.begin(self.name, end)
+                command_end = operation.begin() if strict else self.lease.begin(self.name, end)
                 used = True
                 timer = signal.getitimer(signal.ITIMER_REAL)[0]
                 left = command_end - time.monotonic()
@@ -2548,26 +2914,40 @@ class _PlatformWorker:
                     signal.setitimer(signal.ITIMER_REAL, left)
                 return command_end
 
-            with _deadline(end - time.monotonic()):
-                completion = launch(begin)
-                # No arbitrary launch path and no second consumption. A
-                # missing or replayed completion cannot clear the active slot.
-                if not used:
-                    raise b._StageFailure('REMOTE_CLEANUP_UNCONFIRMED')
-                try:
-                    receipt = b._stage_receipt(completion, binding)
-                    trusted_clean = True
-                except b._StageFailure as exc:
-                    receipt_failure = exc
-                    trusted_clean = exc.clean
-                    raise
-                finally:
-                    if trusted_clean:
-                        self.lease.clean(self.name)
+            with (transport.operation(3, end, binding) if strict else contextlib.nullcontext()) as operation:
+                with _deadline(end - time.monotonic()):
+                    completion = launch(begin)
+                    # No arbitrary launch path and no second consumption.
+                    # Strict pending was armed BEFORE invoking the launcher.
+                    if not used:
+                        raise b._StageFailure('REMOTE_CLEANUP_UNCONFIRMED')
+                    if strict:
+                        require(type(completion) is _StageOperationCompletion
+                                and completion.operation is operation
+                                and operation.stage is binding, 3, 'REMOTE_CLEANUP_UNCONFIRMED')
+                        completion = completion.completion
+                    try:
+                        receipt = b._stage_receipt(completion, binding)
+                        if strict:
+                            operation.complete()
+                        trusted_clean = True
+                    except b._StageFailure as exc:
+                        receipt_failure = exc
+                        if exc.clean and (not strict or exc.reason != 'INVALID_ADAPTER_RESULT'):
+                            if strict:
+                                operation.complete()
+                            trusted_clean = True
+                        raise
+                    finally:
+                        if trusted_clean and not strict:
+                            self.lease.clean(self.name)
+                    self.limit(command_end)
                 self.limit(command_end)
-            self.limit(command_end)
-            return receipt
+                return receipt
         except b._StageFailure as exc:
+            if strict and _remote_poisoned():
+                raise b._StageFailure('REMOTE_CLEANUP_UNCONFIRMED',
+                                      exc.rc if exc is receipt_failure else None) from None
             if self.producer in (b.POLICY, b.SSH, b.CERT):
                 # Only a matching completion, not a launcher exception,
                 # can prove clean termination of an active native stage.
@@ -2578,9 +2958,9 @@ class _PlatformWorker:
                             and exc.reason == 'REMOTE_CLEANUP_UNCONFIRMED'):
                         raise
                     raise b._StageFailure('REMOTE_CLEANUP_UNCONFIRMED') from None
-                if not used and exc.clean:
+                if not used and exc.clean and exc is not trusted_prestart:
                     raise b._StageFailure('INVALID_ADAPTER_RESULT', clean=True) from None
-            if self.producer in (b.OPENSSL, b.POLICY, b.SSH, b.CERT) and used and trusted_clean:
+            if used and trusted_clean:
                 try:
                     self.limit(command_end)
                 except _Deadline:
@@ -2591,15 +2971,15 @@ class _PlatformWorker:
             # later successful envelope or dispatch another stage.
             raise
         except _Deadline:
-            clean = not used or trusted_clean
+            clean = (not used or trusted_clean) and not (strict and _remote_poisoned())
             raise b._StageFailure('CONTROLLER_TIMEOUT' if clean else 'REMOTE_CLEANUP_UNCONFIRMED',
                                   clean=clean) from None
         except Denied as exc:
-            clean = not used or trusted_clean
+            clean = (not used or trusted_clean) and not (strict and _remote_poisoned())
             reason = 'GUARD_REJECTED' if exc.code == 4 else 'INVALID_ADAPTER_RESULT'
             raise b._StageFailure(reason if clean else 'REMOTE_CLEANUP_UNCONFIRMED', clean=clean) from None
         except Exception:
-            clean = not used or trusted_clean
+            clean = (not used or trusted_clean) and not (strict and _remote_poisoned())
             raise b._StageFailure('INVALID_ADAPTER_RESULT' if clean else 'REMOTE_CLEANUP_UNCONFIRMED',
                                   clean=clean) from None
 
@@ -2607,10 +2987,12 @@ class _PlatformWorker:
 def _collect(name, flags, registry):
     """Trusted adapter bridge, one connection and at most one call per slot."""
     try:
-        with _deadline(_SSH_SECONDS):
-            connected = _restricted_connection(name)
+        connected = _connection_witness(name)
     except _Deadline:
-        # A controller-side deadline is not a cleanup receipt.
+        # A controller-side deadline is not a cleanup receipt. A strict
+        # pre-start refusal (or already confirmed cleanup) stays a timeout.
+        if not _TRANSPORT_HOST.get().legacy and not _remote_poisoned():
+            return _blank(name, flags, 'CONTROLLER_TIMEOUT', True)
         connected = 'REMOTE_CLEANUP_UNCONFIRMED'
     except Exception:
         connected = 'REMOTE_CLEANUP_UNCONFIRMED'
@@ -2633,17 +3015,26 @@ def _collect(name, flags, registry):
             # The remote helper owns the 30s wall clock and cleanup. The
             # controller additionally bounds a trusted adapter's return.
             # A lost return cannot prove remote termination.
-            with _deadline(_COMMAND_SECONDS + 1):
-                value = registry[f](name)
+            transport = _TRANSPORT_HOST.get()
+            if transport.legacy:
+                with _deadline(_COMMAND_SECONDS + 1):
+                    value = registry[f](name)
+            else:
+                value = transport.command(transport.host_end, f, lambda: registry[f](name))
             require(type(value) is dict and value.keys() == {'state', 'reason_code', 'rc', 'collection_ids'},
                     3, 'INVALID_ADAPTER_RESULT')
             row = {'collector_id': f, 'requested': True, **value}
             require(_valid_outcome(row, f, True) and row['state'] not in ('UNREACHABLE', 'NOT_SCANNED'),
                     3, 'INVALID_ADAPTER_RESULT')
         except _Deadline:
+            if not transport.legacy and not _remote_poisoned():
+                rows.append(_outcome(f, True, 'ERROR', 'OUTCOME_UNKNOWN'))
+                stop = 'CONTROLLER_TIMEOUT'
+                continue
             row = _outcome(f, True, 'ERROR', 'REMOTE_CLEANUP_UNCONFIRMED')
         except Exception:
-            row = _outcome(f, True, 'ERROR', 'INVALID_ADAPTER_RESULT')
+            row = _outcome(f, True, 'ERROR', 'REMOTE_CLEANUP_UNCONFIRMED' if _remote_poisoned()
+                           else 'INVALID_ADAPTER_RESULT')
         rows.append(row)
         if row['reason_code'] in _FATAL:
             stop = row['reason_code']
@@ -2662,7 +3053,7 @@ def _task(ctx, names):
 
 
 @contextlib.contextmanager
-def _worker_boundary(ctx, name, registry, collect=None, staged=None):
+def _worker_boundary(ctx, name, registry, collect=None, staged=None, transport=None):
     """Inherited only by the next native fork; never invoke original SSH _run."""
     from ansible.executor.task_executor import TaskExecutor
     from ansible.plugins.connection import ssh
@@ -2680,6 +3071,7 @@ def _worker_boundary(ctx, name, registry, collect=None, staged=None):
     def get_connection(executor, cvars, templar, current_connection):
         nonlocal native_builder, actual_executor
         require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
+        _require_remote_clean()
         require(current_connection in ('ssh', 'ansible.builtin.ssh') and executor._host.name == name
                 and executor._task.action == 'ansible.builtin.raw' and not executor._task.delegate_to
                 and not executor._task.loop and not executor._task.run_once
@@ -2700,6 +3092,7 @@ def _worker_boundary(ctx, name, registry, collect=None, staged=None):
         def exec_witness(cmd, in_data=None, sudoable=True):
             nonlocal guard_end, raw_proof
             require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
+            _require_remote_clean()
             require(cmd == COMMAND and in_data is None and connection.become is None,
                     4, 'BATCH_GUARD_DENIED')
             guard_end = time.monotonic() + _GUARD_SECONDS
@@ -2753,6 +3146,12 @@ def _worker_boundary(ctx, name, registry, collect=None, staged=None):
                 finally:
                     conn._build_command = builder
                 _terminal_snapshot_witness(binding, expected[2])
+            transport_host = None
+            if transport is not None:
+                task_id, host_end, transport_lease, run_id = transport
+                require(actual_executor._task._uuid == task_id, 4, 'BATCH_GUARD_DENIED')
+                transport_host = _TransportHost(binding, name, task_id, run_id, host_end, transport_lease)
+                lifetime.callback(_TRANSPORT_HOST.reset, _TRANSPORT_HOST.set(transport_host))
             if staged is None:
                 result = _collect(name, flags, registry) if collect is None else collect(name, flags, registry)
             else:
@@ -2805,6 +3204,10 @@ def _worker_boundary(ctx, name, registry, collect=None, staged=None):
                     result = collect(name, flags, registry)
                 finally:
                     _PLATFORM_WORKER.reset(token)
+            if transport_host is not None and not transport_host.legacy:
+                if transport_host.lease.strict_pending(name):
+                    _latch_remote_cleanup()
+                _require_remote_clean()
             require(binding.used, 4, 'BATCH_GUARD_DENIED')
             binding.snapshot.check()
             raw = json.dumps(result, sort_keys=True, separators=(',', ':')).encode('ascii')
@@ -2863,7 +3266,7 @@ def _make_queue(receipt_validator=None):
                         row = None
                 except (KeyError, TypeError, ValueError):
                     row = None
-            if _snapshot_poisoned():
+            if _snapshot_poisoned() or _remote_poisoned():
                 row = None
             msg = {'target_id': name, 'task_uuid': task_id, 'row': row}
             raw = json.dumps(msg, separators=(',', ':'), ensure_ascii=True).encode('ascii')
@@ -2902,13 +3305,18 @@ def _queue_strategy(tqm):
     return FixedQueue(tqm)
 
 
-def _drain(queue, ledger, after_accept=None):
-    while not _snapshot_ledger_stop(ledger) and queue._reader.poll(0):
+def _drain(queue, ledger, after_accept=None, *, end=float('inf')):
+    while ledger.stop is None and not _snapshot_ledger_stop(ledger) and queue._reader.poll(0):
         raw = queue.get()
         if _snapshot_ledger_stop(ledger):
             break
         require(type(raw) is bytes and len(raw) <= _QUEUE_BYTES, 3, 'INVALID_NATIVE_RESULT')
-        ledger.accept(_scope.strict_json(raw))
+        previous_end = ledger._accept_end
+        ledger._accept_end = min(previous_end, end)
+        try:
+            ledger.accept(_scope.strict_json(raw))
+        finally:
+            ledger._accept_end = previous_end
         if _snapshot_ledger_stop(ledger) or (after_accept is not None and after_accept() is False):
             break
 
@@ -2972,12 +3380,15 @@ class _WorkerWave:
     def __init__(self, ledger, queue):
         self.ledger, self.queue = ledger, queue
         self.lease = None
+        self.transport_lease = None
         self.workers, self.ends, self.grace = {}, {}, {}
         self.confirmed, self.faults = set(), {}
 
     def track(self, name, worker, task_uuid, end):
         self.ledger.start(name, task_uuid)
         self.workers[name], self.ends[name] = worker, end
+        if self.transport_lease is not None:
+            self.transport_lease.sync(self)
 
     def limit(self):
         return min((min(end, self.grace.get(n, end)) for n, end in self.ends.items()
@@ -2988,20 +3399,35 @@ class _WorkerWave:
         self.ledger.fail(reason)
 
     def _drain_receipts(self):
-        _drain(self.queue, self.ledger)
+        _drain(self.queue, self.ledger, end=self.limit())
 
     def _grace_changed(self):
         pass
 
     def _observe_snapshot_stop(self):
+        # Dead native worker + strict pending is independent of the result
+        # queue. Do not let a null/lost callback erase the active operation.
+        if self.transport_lease is not None:
+            for name, worker in self.workers.items():
+                if name not in self.confirmed and (self.transport_lease.expired_strict(name)
+                        or (not worker.is_alive() and self.transport_lease.strict_pending(name))):
+                    _latch_remote_cleanup()
         if not _snapshot_ledger_stop(self.ledger):
             return False
-        if self.lease is not None:
+        lease = self.transport_lease or self.lease
+        if lease is not None:
             try:
-                self.lease.stop()
+                lease.stop()
             except Denied:
                 self.ledger.fail('REMOTE_CLEANUP_UNCONFIRMED')
         return True
+
+    def _abandon_pending(self):
+        if self.transport_lease is not None:
+            for name in self.workers:
+                if name not in self.confirmed and self.transport_lease.strict_pending(name):
+                    _latch_remote_cleanup()
+            self._observe_snapshot_stop()
 
     def poll(self):
         if self._observe_snapshot_stop():
@@ -3032,10 +3458,14 @@ class _WorkerWave:
                     if self._observe_snapshot_stop():
                         return
                     self.confirmed.add(n)
+                    if self.transport_lease is not None:
+                        self.transport_lease.sync(self)
             else:
                 now = time.monotonic()
                 if n in self.ledger.rows:
                     self.grace.setdefault(n, min(self.ends[n], now + _WORKER_GRACE))
+                    if self.transport_lease is not None:
+                        self.transport_lease.sync(self)
                     self._grace_changed()
                 if now >= min(self.ends[n], self.grace.get(n, self.ends[n])):
                     self.fail(n, 'CONTROLLER_TIMEOUT')
@@ -3048,22 +3478,25 @@ class _WorkerWave:
             self.poll()
         except (Exception, SystemExit):
             self.ledger.fail('INVALID_NATIVE_RESULT')
+        self._abandon_pending()
         try:
             quiet = _stop_workers(workers)
         except (Exception, SystemExit):
             quiet = False
         try:
             if not self._observe_snapshot_stop():
-                _drain(self.queue, self.ledger)
+                _drain(self.queue, self.ledger, end=self.limit())
         except (Exception, SystemExit):
             self.ledger.fail('INVALID_NATIVE_RESULT')
-        self._observe_snapshot_stop()
+        self._abandon_pending()
         if not quiet:
             self.ledger.fail('CONTROLLER_CLEANUP_UNCONFIRMED')
         for n in self.workers:
             if not quiet or n not in self.confirmed:
                 reason = ('CONTROLLER_CLEANUP_UNCONFIRMED' if not quiet else
                           self.faults.get(n, 'CONTROLLER_WORKER_FAILED'))
+                if self.transport_lease is not None and self.transport_lease.strict_pending(n):
+                    reason = 'REMOTE_CLEANUP_UNCONFIRMED'
                 self.ledger.worker_failed(n, reason)
         return quiet
 
@@ -3077,7 +3510,7 @@ class _ProducerWorkerWave(_WorkerWave):
 
     def track(self, name, worker, task_uuid, end):
         super().track(name, worker, task_uuid, end)
-        if self.lease is not None:
+        if self.lease is not None and self.lease is not self.transport_lease:
             self.lease.sync(self)
 
     def _drain_receipts(self):
@@ -3086,7 +3519,7 @@ class _ProducerWorkerWave(_WorkerWave):
         if self.lease is not None and self.ledger.stop is not None:
             return
         with self.phase():
-            _drain(self.queue, self.ledger, self._receipt_accepted)
+            _drain(self.queue, self.ledger, self._receipt_accepted, end=self.limit())
 
     def _receipt_accepted(self):
         # Establish grace before another queued receipt can start expensive
@@ -3099,7 +3532,9 @@ class _ProducerWorkerWave(_WorkerWave):
         return None if self.lease is None else self.ledger.stop is None
 
     def _grace_changed(self):
-        if self.lease is not None:
+        if self.transport_lease is not None:
+            self.transport_lease.sync(self)
+        elif self.lease is not None:
             self.lease.sync(self)
         with self.phase():
             pass
@@ -3109,7 +3544,9 @@ class _ProducerWorkerWave(_WorkerWave):
             return
         with self.phase():
             super().poll()
-            if self.lease is not None:
+            if self.transport_lease is not None:
+                self.transport_lease.sync(self)
+            elif self.lease is not None:
                 self.lease.sync(self)
 
     def finish(self, workers):
@@ -3125,6 +3562,7 @@ class _ProducerWorkerWave(_WorkerWave):
         except (Exception, SystemExit):
             self.ledger.fail('INVALID_NATIVE_RESULT')
         finally:
+            self._abandon_pending()
             if self.lease is not None:
                 try:
                     self.lease.stop()
@@ -3137,7 +3575,7 @@ class _ProducerWorkerWave(_WorkerWave):
                 quiet = _stop_workers(workers)
             except (Exception, SystemExit):
                 quiet = False
-        self._observe_snapshot_stop()
+        self._abandon_pending()
         if not quiet:
             self.ledger.fail('CONTROLLER_CLEANUP_UNCONFIRMED')
         for n in self.workers:
@@ -3146,7 +3584,8 @@ class _ProducerWorkerWave(_WorkerWave):
                 reason = ('CONTROLLER_CLEANUP_UNCONFIRMED' if not quiet else
                           self.faults.get(n, stopped if stopped in ('CONTROLLER_TIMEOUT', 'INTERRUPTED')
                                           else 'CONTROLLER_WORKER_FAILED'))
-                if self.lease is not None and self.lease.pending(n):
+                if ((self.lease is not None and self.lease.pending(n)) or
+                        (self.transport_lease is not None and self.transport_lease.strict_pending(n))):
                     # Controller-group exit is not independent P1 target
                     # cleanup. A missing trusted completion remains fatal.
                     reason = 'REMOTE_CLEANUP_UNCONFIRMED'
@@ -3181,6 +3620,7 @@ def _execute_batch(ctx, producer_session=None, *, workflow=None):
                 and type(producer_session) is _ProducerSession
                 and workflow.session is producer_session, 3, 'NATIVE_CONTEXT_UNVERIFIED')
     _prepare_snapshot_latch()
+    _prepare_remote_latch()
     ctx._batch_used = True
     started = time.monotonic()
     deadline = started + _GUARD_SECONDS
@@ -3332,8 +3772,7 @@ def _execute_batch(ctx, producer_session=None, *, workflow=None):
                         require(worker is tqm._workers[slot], 3, 'INVALID_NATIVE_RESULT')
                         if not poll():
                             raise _Cancelled() if interrupted else Denied(3, 'INVALID_NATIVE_RESULT')
-                    if producer_session is not None and producer_session.staged:
-                        wave.lease.reserve(name, end)
+                    wave.transport_lease.reserve(name, end)
                     isolation = (contextlib.nullcontext() if workflow is None else
                                  workflow.isolate_child(worker))
                     with isolation:
@@ -3362,9 +3801,12 @@ def _execute_batch(ctx, producer_session=None, *, workflow=None):
                     if time.monotonic() >= launch_end:
                         raise _Deadline()
                 BaseProcess.start = start_worker
-                boundary = (_worker_boundary(ctx, name, registry) if producer_session is None else
+                transport = (task._uuid, end, wave.transport_lease,
+                             ctx._request['run_id'] if producer_session is None else producer_session.run_id)
+                boundary = (_worker_boundary(ctx, name, registry, transport=transport) if producer_session is None else
                             _worker_boundary(ctx, name, registry, producer_session.collect,
-                                             (task._uuid, end, wave.lease) if producer_session.staged else None))
+                                             (task._uuid, end, wave.lease) if producer_session.staged else None,
+                                             transport=transport))
                 with boundary:
                     strategy._queue_task(host, task, vals, pc)
         finally:
@@ -3454,6 +3896,7 @@ def _execute_batch(ctx, producer_session=None, *, workflow=None):
                     wave = (_WorkerWave(ledger, queue) if producer_session is None else
                             _ProducerWorkerWave(ledger, queue, phase,
                                 _PlatformLease(selected, deadline) if producer_session.staged else None))
+                    wave.transport_lease = wave.lease or _PlatformLease(selected, deadline)
                     try:
                         for n in selected:
                             if not poll():
@@ -3529,7 +3972,7 @@ def _execute_batch(ctx, producer_session=None, *, workflow=None):
                     if not quiet:
                         ledger.fail('CONTROLLER_CLEANUP_UNCONFIRMED')
                     if wave is not None:
-                        wave._observe_snapshot_stop()
+                        wave._abandon_pending()
                     else:
                         _snapshot_ledger_stop(ledger)
                 # Native local queue/lockfile closure is bounded separately
@@ -3732,6 +4175,7 @@ class _ProducerLedger(_Ledger):
         self.metrics = {}
         self.wires = {}
         self.wire_total = 0
+        self._accept_end = float('inf')
 
     def accept(self, message):
         require(type(message) is dict and message.keys() == {'target_id', 'task_uuid', 'row'}
@@ -3779,24 +4223,16 @@ class _ProducerLedger(_Ledger):
         merged_ids = self.ids | ids
         metrics = {'typed_bytes': receipt['byte_count'],
                    'ipc_bytes': len(json.dumps(message, separators=(',', ':'), ensure_ascii=True).encode('ascii'))}
-        # Publish the validated observation and its terminal/metric together.
-        # Mask only these in-memory assignments, never read/normalize or stop
-        # workers. An interrupted projection must not leave partial bindings.
-        mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM, signal.SIGINT, signal.SIGTERM))
-        try:
-            if signal.getitimer(signal.ITIMER_REAL)[0] <= 0:
-                raise _Deadline()
-            self.ids = merged_ids
-            self.projections[n] = projection
-            self.metrics[n] = metrics
-            if wire is not None:
-                self.wires[n] = wire
-                self.wire_total += len(wire)
-            self.rows[n] = row
-            if row['reason_code'] in _FATAL:
-                self.fail(row['reason_code'])
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        # Prepare all replacement containers outside the masked acceptance
+        # section, including retained wire accounting. Rollback restores the
+        # original objects, never clears an earlier accepted observation.
+        changes = [('ids', merged_ids), ('projections', {**self.projections, n: projection}),
+                   ('metrics', {**self.metrics, n: metrics})]
+        if wire is not None:
+            changes.extend((('wires', {**self.wires, n: wire}),
+                            ('wire_total', self.wire_total + len(wire))))
+        changes.append(('rows', {**self.rows, n: row}))
+        self._accept_observation(tuple(changes), row['reason_code'], timed=True)
 
     def worker_failed(self, name, reason):
         old = self.rows.get(name, {}).get('platform')
@@ -3910,10 +4346,11 @@ class _ProducerSession:
         if self.staged:
             require(type(worker) is _PlatformWorker and worker.name == name, 3, 'INVALID_NATIVE_RESULT')
         try:
-            seconds = _SSH_SECONDS if worker is None else worker.limit(time.monotonic() + _SSH_SECONDS) - time.monotonic()
-            with _deadline(seconds):
-                connected = _restricted_connection(name)
-        except (_Deadline, Exception):
+            connected = _connection_witness(name)
+        except _Deadline:
+            connected = ('CONNECTION_TIMEOUT' if not _TRANSPORT_HOST.get().legacy
+                         and not _remote_poisoned() else 'REMOTE_CLEANUP_UNCONFIRMED')
+        except Exception:
             connected = 'REMOTE_CLEANUP_UNCONFIRMED'
         if connected not in b.CONNECTIONS:
             connected = 'INVALID_ADAPTER_RESULT'
@@ -3988,14 +4425,25 @@ class _ProducerSession:
                         seconds = _COMMAND_SECONDS + 1
                         if worker is not None:
                             seconds = worker.limit(time.monotonic() + seconds) - time.monotonic()
-                        with _deadline(seconds):
-                            gap = producer != b.PLATFORM and b._platform_status(platform_snapshot) != 'UNVERIFIED'
-                            if gap:
-                                value = dict(reason_code='PLATFORM_GAP', rc=None, cleanup_confirmed=True,
-                                             snapshot=b._gap_snapshot(producer, flags, b._platform_status(platform_snapshot)))
-                            else:
-                                value = registry[producer](name, copy.deepcopy(flags), copy.deepcopy(platform_snapshot))
-                            row = b.record(producer, value, flags, platform_snapshot, self.run_id, name, gap=gap)
+                        transport = _TRANSPORT_HOST.get()
+                        gap = producer != b.PLATFORM and b._platform_status(platform_snapshot) != 'UNVERIFIED'
+                        if not transport.legacy and not gap and transport.connection_failure is not None:
+                            # Earlier confirmed connection failure cannot grant
+                            # another connection or any later producer command.
+                            row = b.failed_record(producer, 'COMMAND_START_FAILED', cleanup=True)
+                        elif not transport.legacy and not gap:
+                            horizon = transport.host_end if worker is None else worker.limit(worker.host_end)
+                            value = transport.command(horizon, producer, lambda: registry[producer](
+                                name, copy.deepcopy(flags), copy.deepcopy(platform_snapshot)))
+                            row = b.record(producer, value, flags, platform_snapshot, self.run_id, name, gap=False)
+                        else:
+                            with _deadline(seconds):
+                                if gap:
+                                    value = dict(reason_code='PLATFORM_GAP', rc=None, cleanup_confirmed=True,
+                                                 snapshot=b._gap_snapshot(producer, flags, b._platform_status(platform_snapshot)))
+                                else:
+                                    value = registry[producer](name, copy.deepcopy(flags), copy.deepcopy(platform_snapshot))
+                                row = b.record(producer, value, flags, platform_snapshot, self.run_id, name, gap=gap)
                         if worker is not None:
                             worker.limit(worker.host_end)
                         if (ssh_requested or cert_requested) and producer == b.OPENSSL:
@@ -4003,13 +4451,17 @@ class _ProducerSession:
                             # not authorization to invoke a generic callable.
                             worker.note_openssl_gap(row, flags, platform_snapshot)
                 except _Deadline:
-                    clean = (staged_producer and not worker.lease.pending(name))
+                    transport = _TRANSPORT_HOST.get()
+                    clean = (not _remote_poisoned() and not transport.lease.strict_pending(name)
+                             if not transport.legacy else staged_producer and not worker.lease.pending(name))
                     row = b.failed_record(producer, 'CONTROLLER_TIMEOUT' if clean else 'REMOTE_CLEANUP_UNCONFIRMED', cleanup=clean)
                 except Exception:
                     # A malformed projection is not a successful acquisition.
                     # Only a genuine adapter cleanup receipt permits the less
                     # severe invalid-result classification.
-                    clean = (not worker.lease.pending(name) if staged_producer else
+                    transport = _TRANSPORT_HOST.get()
+                    clean = ((not _remote_poisoned() and not transport.lease.strict_pending(name))
+                             if not transport.legacy else not worker.lease.pending(name) if staged_producer else
                              type(value) is dict and value.get('cleanup_confirmed') is True)
                     row = b.failed_record(producer, 'INVALID_ADAPTER_RESULT' if clean else 'REMOTE_CLEANUP_UNCONFIRMED', cleanup=clean)
                 records.append(row)
