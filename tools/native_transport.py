@@ -1,0 +1,655 @@
+"""Private AC-TQ-R2 native Platform task transport.
+
+Not a registry or CLI grant. The controller owns the fixed context, snapshots,
+worker groups and result bindings; Ansible owns normal module execution.
+The old independent-receipt transport remains separate.
+"""
+import contextlib
+import ctypes
+import hashlib
+import inspect
+import json
+import os
+import re
+import shlex
+import signal
+import uuid
+import tempfile
+import threading
+import time
+from multiprocessing import get_context
+from pathlib import Path
+
+from tools import batch_execution as batch, platform, scan_collectors as bridge
+
+MODULE = 'security.compliance_pqc_readiness.pqc_platform_acquire'
+STAGES = bridge._PLATFORM_STAGES
+STAGE_SECONDS = 76
+CLEANUP_SECONDS = 2
+SSH_SECONDS = 15
+FRAME_BYTES = bridge._STAGE_FRAME_BYTES
+_COLLECTION = batch.ROOT / 'ansible_collections/security/compliance_pqc_readiness'
+_MODULE = _COLLECTION / 'plugins/modules/pqc_platform_acquire.py'
+_HELPER = _COLLECTION / 'plugins/module_utils/pqc_bounded_execution.py'
+_DENIED = 'CONNECTION_POLICY_DENIED'
+
+
+def _require(ok, reason=_DENIED):
+    batch.require(ok, 4, reason)
+
+
+def _file_identity(path):
+    # Only shipped controller code, never a private key or remote file.
+    path = Path(path)
+    _require(path.resolve(strict=True) == path and path.is_file())
+    return batch._source_identity(str(path)), hashlib.sha256(path.read_bytes()).digest()
+
+
+def _code_identity():
+    from ansible.plugins import loader
+    from ansible.plugins.action import normal
+    resolved = loader.module_loader.find_plugin_with_context(MODULE)
+    action = loader.action_loader.find_plugin_with_context('ansible.legacy.normal')
+    _require(resolved.resolved and Path(resolved.plugin_resolved_path).resolve() == _MODULE
+             and not resolved.action_plugin and action.resolved
+             and Path(action.plugin_resolved_path).resolve() == Path(normal.__file__).resolve()
+             and not loader.action_loader.has_plugin(MODULE), 'NATIVE_MODULE_UNVERIFIED')
+    bridge._bound_stage_validator()
+    return _file_identity(_MODULE), _file_identity(_HELPER)
+
+
+def _task_contract(task, stage, prepared=False):
+    args = dict(task.args)
+    if prepared and any(k.startswith('_ansible_') for k in args):
+        # Normal Action adds these private fields after fixed task resolution.
+        # They are never accepted as original task arguments.
+        fields = {'check_mode', 'no_log', 'debug', 'diff', 'verbosity', 'version',
+                  'module_name', 'syslog_facility', 'selinux_special_fs', 'socket',
+                  'shell_executable', 'keep_remote_files', 'tmpdir', 'remote_tmp',
+                  'ignore_unknown_opts', 'target_log_info', 'tracebacks_for', 'string_conversion_action'}
+        _require(set(args) <= {'stage', *('_ansible_' + k for k in fields)}
+                 and args.get('_ansible_no_log') is True and not args.get('_ansible_debug')
+                 and not args.get('_ansible_diff') and not args.get('_ansible_check_mode')
+                 and not args.get('_ansible_keep_remote_files') and not args.get('_ansible_socket')
+                 and args.get('_ansible_shell_executable') == '/bin/sh'
+                 and args.get('_ansible_module_name') == MODULE)
+        args = {k: v for k, v in args.items() if not k.startswith('_ansible_')}
+    _require(stage in STAGES and task.action == MODULE and args == {'stage': stage}
+             and not task.delegate_to and not task.run_once and not task.loop
+             and not task.become and task.no_log is True and not task.async_val
+             and not task.until and not task.retries and all(not x for x in (task.environment or []))
+             and not task.check_mode and not task.diff)
+
+
+def _vars_contract(values):
+    _require(values.get('ansible_connection', 'ssh') in ('ssh', 'ansible.builtin.ssh')
+             and not batch._scope.flag(batch._scalar(values.get('ansible_become', False)), 4)
+             and not values.get('ansible_delegated_vars')
+             and values.get('ansible_shell_type', 'sh') in ('sh', 'ansible.builtin.sh')
+             and values.get('ansible_shell_executable', '/bin/sh') == '/bin/sh')
+    for k, v in values.items():
+        if isinstance(k, str) and k.startswith('ansible_') and isinstance(v, str):
+            batch._literal(v)
+    interpreter = values.get('ansible_python_interpreter', 'auto')
+    _require(isinstance(interpreter, str) and (interpreter in ('auto', 'auto_silent', 'auto_legacy', 'auto_legacy_silent')
+             or bool(re.fullmatch(r'/(?:[A-Za-z0-9_.+-]+/)*python[0-9.]*', interpreter))
+             and '..' not in interpreter.split('/')))
+    # The normal action may make a private remote work directory, but not
+    # a caller-provided executable, shell script, or templated work path.
+    tmp = values.get('ansible_remote_tmp', '~/.ansible/tmp')
+    _require(isinstance(tmp, str) and bool(re.fullmatch(r'(?:/|~/)[A-Za-z0-9_./+-]+', tmp))
+             and '..' not in tmp.split('/'))
+    _require(not any(values.get(k) for k in ('ansible_password', 'ansible_ssh_pass', 'ansible_ssh_password',
+             'ansible_private_key', 'ansible_ssh_private_key', 'ansible_private_key_passphrase',
+             'ansible_ssh_private_key_passphrase', 'ansible_pkcs11_provider', 'ansible_ssh_pkcs11_provider')))
+    # Disallow runtime injection into normal action / shell or interpreter
+    # discovery. Inventory values are inputs, not dispatch grants.
+    for k in ('ansible_module_defaults', 'ansible_action_plugins', 'ansible_module_utils',
+              'ansible_network_os', 'ansible_transfer_method', 'ansible_environment'):
+        _require(not values.get(k))
+
+
+def _connection_contract(conn):
+    from ansible.plugins.connection import ssh
+    from ansible.plugins.shell import sh
+    _require(Path(inspect.getfile(type(conn))).resolve() == Path(ssh.__file__).resolve()
+             and Path(inspect.getfile(type(conn._shell))).resolve() == Path(sh.__file__).resolve()
+             and conn.become is None and not conn.force_persistence
+             and conn._play_context.become is False)
+    options = conn.get_options()
+    _require(options.get('host_key_checking') is True
+             and not any(options.get(k) for k in ('password', 'private_key', 'private_key_passphrase', 'pkcs11_provider')))
+    host = batch._address(options.get('host') or conn._play_context.remote_addr)
+    user, port = batch._scalar(options.get('remote_user')), batch._scalar(options.get('port'))
+    if user:
+        batch._option('user', user)
+    if port is not None:
+        _require(type(port) is int and 1 <= port <= 65535)
+    for binary in ('ssh', 'sftp', 'scp'):
+        _require(options.get(binary + '_executable') in (binary, '/usr/bin/' + binary))
+    if options.get('private_key_file'):
+        batch._option('identityfile', options['private_key_file'])
+    _require(all(not options.get(k) or options[k] == options.get('ssh_extra_args')
+                 for k in ('scp_extra_args', 'sftp_extra_args')))
+    shell = conn._shell.get_options()
+    tmp = shell.get('remote_tmp')
+    _require(isinstance(tmp, str) and bool(re.fullmatch(r'(?:/|~/)[A-Za-z0-9_./+-]+', tmp))
+             and '..' not in tmp.split('/') and not shell.get('world_readable_temp'))
+    _require(options.get('ssh_transfer_method') in ('smart', 'sftp', 'scp', 'piped'))
+    raw, groups, path = batch._native_raw(conn)
+    _, directives = batch._args([x for group in groups for x in group])
+    # Native option precedence must not silently send a task as a different
+    # user/port than the resolved inventory identity.
+    _require(all((k != 'user' or user is None or v == user)
+                 and (k != 'port' or port is None or int(v) == port) for k, v in directives))
+    closure = batch._config_closure(path, native_transport=True)
+    return options, shell, raw, groups, path, closure.fingerprint, host
+
+
+def _prepare(ctx, name, stage):
+    from ansible import constants as C
+    from ansible.executor.task_executor import TaskExecutor
+    from ansible.playbook.play import Play
+    from ansible.playbook.play_context import PlayContext
+    from ansible.plugins.loader import connection_loader
+    from ansible.template import Templar
+    _require(name in ctx._targets and stage in STAGES)
+    play = Play.load({'hosts': list(ctx._targets), 'gather_facts': False,
+                      'connection': 'ssh', 'become': False, 'serial': 2,
+                      'tasks': [{MODULE: {'stage': stage}, 'connection': 'ssh',
+                                 'become': False, 'no_log': True}]},
+                     variable_manager=ctx._variables, loader=ctx._loader)
+    task = play.tasks[0].block[0]
+    _task_contract(task, stage)
+    host = ctx._inventory.hosts[name]
+    values = ctx._variables.get_vars(play=play, host=host, task=task, include_hostvars=False, use_cache=False)
+    _vars_contract(values)
+    templar = Templar(loader=ctx._loader, variables=values)
+    pc = PlayContext(play=play).set_task_and_variable_override(task=task, variables=values, templar=templar)
+    pc.post_validate(templar=templar)
+    if not pc.remote_addr:
+        pc.remote_addr = host.address
+    _require(pc.connection in ('ssh', 'ansible.builtin.ssh') and pc.become is False and not pc.password)
+    batch._address(pc.remote_addr)
+    conn = connection_loader.get_with_context('ansible.builtin.ssh', pc, new_stdin=None,
+                         task_uuid=task._uuid, ansible_playbook_pid=os.getpid()).object
+    conn.set_become_plugin(None)
+    consumed = set(C.config.get_plugin_vars('connection', conn._load_name))
+    consumed.update(C.config.get_plugin_vars('shell', conn._shell._load_name))
+    _require(all(batch._scalar(values[k]) is None or type(batch._scalar(values[k])) in (str, bool, int)
+                 for k in consumed & values.keys()))
+    executor = TaskExecutor.__new__(TaskExecutor)
+    executor._task, executor._play_context, executor._connection = task, pc, conn
+    executor._set_connection_options(values, templar)
+    return host, task, values, pc, _connection_contract(conn)
+
+
+def _normalize(conn, expected, snapshot):
+    options, _, _, groups, _, _, _ = expected
+    protected = {k.lower() for k, _ in batch._NATIVE_SCAN_PROFILE}
+    # Preserve admitted argument order, replace only per-scan protections and
+    # the verified config selection. Transfer and SSH consume the same route.
+    cleaned = []
+    for group in groups:
+        args = []
+        i = 0
+        while i < len(group):
+            flag = group[i]
+            if flag == '-C':
+                args.append(flag); i += 1; continue
+            value = group[i+1]; i += 2
+            if flag != '-F' and value.partition('=')[0].lower() not in protected:
+                args.extend((flag, value))
+        cleaned.append(args)
+    extra = shlex.join(cleaned[2])
+    changed = dict(ssh_args=shlex.join([*batch._NATIVE_SCAN_ARGS, '-F', str(snapshot), *cleaned[0]]),
+                   ssh_common_args=shlex.join(cleaned[1]), ssh_extra_args=extra,
+                   scp_extra_args=extra, sftp_extra_args=extra, host_key_checking=True,
+                   timeout=SSH_SECONDS, reconnection_retries=0, use_tty=False,
+                   control_path=None, sftp_batch_mode=True,
+                   ssh_transfer_method='sftp' if options['ssh_transfer_method'] == 'smart' else options['ssh_transfer_method'])
+    for binary in ('ssh', 'scp', 'sftp'):
+        changed[binary + '_executable'] = '/usr/bin/' + binary
+    if 'verbosity' in options:
+        changed['verbosity'] = 0
+    for key, value in changed.items():
+        conn.set_option(key, value)
+    _require(all(conn.get_option(k) == v for k, v in changed.items()))
+    return changed
+
+
+def _checked_receipt(result, stage):
+    # Normal native task completion, not a manufactured _StageCompletion.
+    # Ansible adds private callback/transport metadata; none is exported.
+    _require(isinstance(result, dict) and result.get('changed') is False
+             and not any(result.get(k) for k in ('failed', 'unreachable', 'skipped', 'exception', 'diff'))
+             and result.get('invocation') == {'module_args': {'stage': stage}}, 'INVALID_NATIVE_RESULT')
+    raw = json.dumps(result.get('receipt'), separators=(',', ':'), ensure_ascii=True, allow_nan=False).encode('ascii')
+    _require(len(raw) <= bridge._STAGE_RECEIPT_BYTES, 'INVALID_NATIVE_RESULT')
+    return bridge._bound_stage_validator()(batch._scope.strict_json(raw), stage)
+
+
+class _ResultSlot:
+    """Fixed-size single-writer result; parent reads only after worker join."""
+    def __init__(self, run_id, name, task_id, stage):
+        self.run_id, self.name, self.task_id, self.stage = run_id, name, task_id, stage
+        ctx = get_context('fork')
+        self.data = ctx.RawArray('B', FRAME_BYTES)
+        self.length = ctx.RawValue('i', 0)
+        self.started = ctx.RawValue('B', 0)
+        self.denied = ctx.RawValue('B', 0)
+
+    def send_task_result(self, *args, **kwargs):
+        try:
+            _require(self.length.value == 0 and not self.denied.value and self.started.value == 1)
+            if len(args) == 1 and not kwargs:
+                result = args[0].as_wire_task_result()
+                name, task_id, data = result.host_name, result.task_uuid, result.return_data
+            else:
+                name, task_id, data = args[:3]
+                _require(len(args) in (3, 4) and set(kwargs) <= {'task_fields'})
+            _require(name == self.name and task_id == self.task_id)
+            receipt = _checked_receipt(data, self.stage)
+            raw = json.dumps(dict(run_id=self.run_id, target_id=name, task_uuid=task_id,
+                                  stage=self.stage, receipt=receipt),
+                             separators=(',', ':'), ensure_ascii=True).encode('ascii')
+            _require(0 < len(raw) <= FRAME_BYTES)
+            self.data[:len(raw)] = raw
+            self.length.value = len(raw)
+        except Exception:
+            self.length.value = -1
+            if self.started.value:
+                batch._latch_remote_cleanup()
+
+    def send_display(self, *args, **kwargs):
+        pass
+
+    def send_callback(self, *args, **kwargs):
+        pass
+
+    def send_prompt(self, *args, **kwargs):
+        self.denied.value = 1
+        raise batch.Denied(4, _DENIED)
+
+    def read(self):
+        n = self.length.value
+        _require(0 < n <= FRAME_BYTES and self.started.value == 1 and not self.denied.value, 'INVALID_NATIVE_RESULT')
+        frame = batch._scope.strict_json(bytes(self.data[:n]))
+        _require(type(frame) is dict and frame.keys() == {'run_id', 'target_id', 'task_uuid', 'stage', 'receipt'}
+                 and (frame['run_id'], frame['target_id'], frame['task_uuid'], frame['stage'])
+                 == (self.run_id, self.name, self.task_id, self.stage), 'INVALID_NATIVE_RESULT')
+        return bridge._bound_stage_validator()(frame['receipt'], self.stage)
+
+
+def _native_io(original, argv, in_data, *args, **kwargs):
+    # The only test I/O seam: the real native command builder, TaskExecutor,
+    # normal Action and SSH plugin run before this internal boundary.
+    return original(argv, in_data, *args, **kwargs)
+
+
+def _install_worker_guard(ctx, prepared, stage, snapshot, slot, end, identity):
+    from ansible.executor.task_executor import TaskExecutor
+    from ansible.plugins.action import normal
+    host, task, _, _, expected = prepared
+    get_connection = TaskExecutor._get_connection
+    set_options = TaskExecutor._set_connection_options
+    get_action = TaskExecutor._get_action_handler_with_module_context
+    selected = []
+
+    def check(executor):
+        try:
+            _require(time.monotonic() < end and not batch._remote_poisoned() and not batch._snapshot_poisoned())
+            _require(executor._host.name == host.name and executor._task._uuid == task._uuid)
+            _task_contract(executor._task, stage, prepared=bool(selected))
+            _require(batch._source_identity(ctx._source) == ctx._source_id
+                     and _code_identity() == identity
+                     and batch._config_closure(expected[-3], native_transport=True).fingerprint == expected[-2]
+                     and batch._project(ctx._inventory, ctx._variables, ctx._request)
+                     == (ctx._targets, ctx._flags, ctx._decisions), 'CONNECTION_CONTEXT_DRIFT')
+            snapshot.check()
+        except Exception:
+            slot.denied.value = 1
+            raise batch.Denied(4, _DENIED) from None
+
+    def connection(executor, cvars, templar, current_connection):
+        check(executor)
+        _vars_contract(cvars)
+        _require(current_connection in ('ssh', 'ansible.builtin.ssh') and not selected)
+        conn = get_connection(executor, cvars, templar, current_connection)
+        selected.append(conn)
+        return conn
+
+    def options(executor, variables, templar):
+        check(executor)
+        _vars_contract(variables)
+        result = set_options(executor, variables, templar)
+        conn = executor._connection
+        _require(selected == [conn] and _connection_contract(conn) == expected, 'CONNECTION_CONTEXT_DRIFT')
+        changed = _normalize(conn, expected, snapshot)
+        resolved_options = dict(expected[0], **changed)
+        builder = conn._build_command
+        # Transfer methods call _bare_run directly; guarding only _run would
+        # leave the native module-transfer subprocess unbound.
+        bare_run = conn._bare_run
+        issued = []
+        # Ansible plugins may be loaded under their canonical loader name.
+        # Patch only the globals of the actual native Popen call, in this
+        # worker, not the subprocess module or the controller.
+        import sys
+        module = sys.modules[type(conn).__module__]
+        native_subprocess = module.subprocess
+        active = []
+
+        class OwnedSubprocess:
+            def __getattr__(self, key):
+                return getattr(native_subprocess, key)
+
+            def Popen(self, argv, *args, **kwargs):
+                _require(active == [tuple(argv)] and not kwargs.get('shell')
+                         and not kwargs.get('start_new_session') and not kwargs.get('preexec_fn')
+                         and kwargs.get('process_group', -1) in (-1, None))
+                return native_subprocess.Popen(argv, *args, **kwargs)
+
+        module.subprocess = OwnedSubprocess()
+
+        def build(binary, subsystem, *other):
+            check(executor)
+            _require(conn.become is None and not issued and subsystem in ('ssh', 'sftp', 'scp')
+                     and binary == '/usr/bin/' + subsystem
+                     and conn.get_options() == resolved_options
+                     and conn._shell.get_options() == expected[1])
+            if subsystem == 'ssh':
+                _require(len(other) == 2 and os.fsdecode(other[0]) == expected[-1])
+            elif subsystem == 'sftp':
+                _require(len(other) == 1 and os.fsdecode(other[0]).strip('[]') == expected[-1])
+            else:
+                _require(len(other) == 2 and any(os.fsdecode(x).startswith((expected[-1]+':', '['+expected[-1]+']:')) for x in other))
+            argv = builder(binary, subsystem, *other)
+            _require(argv[0] == os.fsencode(binary) and argv.count(b'-F') == 1
+                     and argv[argv.index(b'-F')+1] == os.fsencode(snapshot))
+            issued.append(tuple(argv))
+            return argv
+
+        def run(argv, in_data, *args, **kwargs):
+            check(executor)
+            _require(issued == [tuple(argv)] and conn.become is None
+                     and conn.get_options() == resolved_options and conn._shell.get_options() == expected[1])
+            issued.clear()
+            slot.started.value = 1
+            active.append(tuple(argv))
+            try:
+                rc, out, err = _native_io(bare_run, argv, in_data, *args, **kwargs)
+            finally:
+                active.clear()
+            _require(type(rc) is int and isinstance(out, bytes) and isinstance(err, bytes)
+                     and len(out) + len(err) <= batch._scope.OUT_BYTES)
+            return rc, out, err
+
+        conn._build_command, conn._bare_run = build, run
+        return result
+
+    def action(executor, templar):
+        check(executor)
+        handler, module = get_action(executor, templar)
+        _require(Path(inspect.getfile(type(handler))).resolve() == Path(normal.__file__).resolve()
+                 and handler._connection is selected[0], 'NATIVE_MODULE_UNVERIFIED')
+        # Native Action may use the selected account's private module work
+        # directory. Never transfer/delete at an arbitrary path returned by
+        # a target, and do not accept success after a failed native removal.
+        shell = handler._connection._shell
+        make_tmp, expand, remove = handler._make_tmp_path, handler._remote_expand_user, handler._remove_tmp_path
+        generate = shell._generate_temp_dir_name
+        root = expected[1]['remote_tmp']
+        parent, names, owned = [], [], []
+
+        def valid_path(value):
+            return (isinstance(value, str) and len(value) <= 4096
+                    and bool(re.fullmatch(r'/(?:[A-Za-z0-9_.+-]+/)*[A-Za-z0-9_.+-]+/?', value))
+                    and not any(x in ('.', '..') for x in value.strip('/').split('/')))
+
+        def expand_user(path, *args, **kwargs):
+            value = expand(path, *args, **kwargs)
+            _require(path == root and valid_path(value)
+                     and (value.rstrip('/') == root.rstrip('/') if not root.startswith('~/')
+                          else value.rstrip('/').endswith(root[1:].rstrip('/'))))
+            parent[:] = [value.rstrip('/')]
+            return value
+
+        def generate_name():
+            value = generate()
+            _require(isinstance(value, str) and re.fullmatch(r'ansible-tmp-[0-9.]+-[0-9]+-[0-9]+', value))
+            names.append(value)
+            return value
+
+        def create_tmp(*args, **kwargs):
+            _require(not owned and not names)
+            try:
+                value = make_tmp(*args, **kwargs)
+                _require(len(parent) == len(names) == 1 and valid_path(value)
+                         and value.rstrip('/') == parent[0] + '/' + names[0]
+                         and shell.tmpdir == value)
+                owned.append(value.rstrip('/'))
+                return value
+            except Exception:
+                shell.tmpdir = None
+                handler._cleanup_remote_tmp = False
+                raise
+
+        def remove_tmp(path, *args, **kwargs):
+            if path is None and shell.tmpdir is None:
+                _require(not owned)
+                return remove(path, *args, **kwargs)
+            _require(len(owned) == 1 and valid_path(path) and path.rstrip('/') == owned[0])
+            result = remove(path, *args, **kwargs)
+            _require(shell.tmpdir is None, 'REMOTE_CLEANUP_UNCONFIRMED')
+            owned.clear()
+            return result
+
+        shell._generate_temp_dir_name = generate_name
+        handler._remote_expand_user, handler._make_tmp_path = expand_user, create_tmp
+        handler._remove_tmp_path = remove_tmp
+        return handler, module
+
+    TaskExecutor._get_connection = connection
+    TaskExecutor._set_connection_options = options
+    TaskExecutor._get_action_handler_with_module_context = action
+
+
+def _worker(ctx, prepared, stage, snapshot, slot, end, identity, local_tmp):
+    import ansible
+    from ansible import constants as C, context
+    from ansible.executor.process.worker import WorkerProcess
+    from ansible.plugins import loader
+    legacy = ansible.__version__ == '2.18.3'
+    host, task, values, pc, _ = prepared
+
+    class PlatformWorker(WorkerProcess):
+        def run(self):
+            # 2.19 detaches in WorkerProcess.run; 2.18 does not.
+            if legacy:
+                os.setsid()
+                fd = os.open(os.devnull, os.O_RDWR)
+                for n in (0, 1, 2):
+                    os.dup2(fd, n)
+                os.close(fd)
+            import resource
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            _, hard = resource.getrlimit(resource.RLIMIT_AS)
+            limit = 768 * 1024 * 1024
+            if hard != resource.RLIM_INFINITY:
+                limit = min(limit, hard)
+            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+            C.DEFAULT_LOCAL_TMP = local_tmp
+            _install_worker_guard(ctx, prepared, stage, snapshot, slot, end, identity)
+            super().run()
+
+    kwargs = dict(final_q=slot, task_vars=values, host=host, task=task, play_context=pc,
+                  loader=ctx._loader, variable_manager=ctx._variables, worker_id=0,
+                  shared_loader_obj=loader if legacy else loader.get_plugin_loader_namespace())
+    if not legacy:
+        kwargs['cliargs'] = context.CLIARGS
+    return PlatformWorker(**kwargs)
+
+
+def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled):
+    start = time.monotonic()
+    end = min(start + STAGE_SECONDS, horizon)
+    work_end = end - CLEANUP_SECONDS
+    worker = slot = receipt = None
+    launching = False
+    reason = 'CONTROLLER_TIMEOUT'
+    local_clean = False
+    stack = contextlib.ExitStack()
+    try:
+        try:
+            with batch._deadline(work_end - time.monotonic(), defer=lambda: launching):
+                _require(not cancelled() and batch._source_identity(ctx._source) == ctx._source_id
+                         and batch._project(ctx._inventory, ctx._variables, ctx._request)
+                         == (ctx._targets, ctx._flags, ctx._decisions)
+                         and _code_identity() == identity)
+                prepared = _prepare(ctx, name, stage)
+                _require(prepared[-1] == expected, 'CONNECTION_CONTEXT_DRIFT')
+                snapshot = stack.enter_context(batch._validated_snapshot(expected[-3], expected[-2], native_transport=True))
+                local_tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix='pqc-native-'))
+                slot = _ResultSlot(run_id, name, prepared[1]._uuid, stage)
+                worker = _worker(ctx, prepared, stage, snapshot, slot, work_end, identity, local_tmp)
+                _require(not cancelled() and time.monotonic() < work_end)
+                launching = True
+                try:
+                    worker.start()
+                finally:
+                    launching = False
+                while worker.is_alive() and not cancelled() and not batch._remote_poisoned():
+                    worker.join(min(.02, max(0, work_end-time.monotonic())))
+                    if time.monotonic() >= work_end:
+                        break
+                if not worker.is_alive():
+                    worker.join(0)
+                    batch._scope.reap_group(worker.pid)
+                    local_clean = not batch._scope.group_exists(worker.pid)
+                    if local_clean and worker.exitcode == 0 and not cancelled() and not batch._remote_poisoned():
+                        checked = slot.read()
+                        snapshot.check()
+                        _require(_code_identity() == identity and time.monotonic() < work_end)
+                        receipt = checked
+                        reason = receipt['reason_code']
+        except batch._Deadline:
+            receipt = None
+            reason = 'CONTROLLER_TIMEOUT'
+        except (Exception, SystemExit):
+            receipt = None
+            reason = 'GUARD_REJECTED' if not slot or not slot.started.value else 'INVALID_NATIVE_RESULT'
+        finally:
+            if worker is not None and worker.pid is not None and not local_clean:
+                local_clean = batch._stop_workers([worker], deadline=end)
+            elif worker is None or worker.pid is None:
+                local_clean = True
+    except Exception:
+        local_clean = False
+    finally:
+        try:
+            with batch._deadline(end-time.monotonic()):
+                stack.close()
+        except (Exception, batch._Deadline):
+            local_clean = False
+            receipt = None
+            batch._latch_snapshot_cleanup()
+    if cancelled():
+        reason, receipt = 'INTERRUPTED', None
+    if (not local_clean or time.monotonic() >= end or batch._snapshot_poisoned()
+            or (slot and slot.started.value and (receipt is None or not receipt['cleanup_confirmed']))):
+        batch._latch_remote_cleanup()
+        return 'REMOTE_CLEANUP_UNCONFIRMED', None
+    return reason, receipt
+
+
+def _execute(ctx):
+    """Fixed private Platform-only native path, independent of public gates."""
+    _require(type(ctx) is batch._NativePlatformContext and not ctx._batch_used
+             and threading.current_thread() is threading.main_thread() and threading.active_count() == 1
+             and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0))
+    ctx._batch_used = True
+    run_id = ctx._request['run_id'] or 'native-' + uuid.uuid4().hex
+    from ansible import constants as C, context
+    _require(not context.CLIARGS.get('extra_vars') and not C.DEFAULT_KEEP_REMOTE_FILES
+             and C.DEFAULT_EXECUTABLE == '/bin/sh' and not os.environ.get('SSH_AUTH_SOCK'))
+    batch._prepare_snapshot_latch()
+    batch._prepare_remote_latch()
+    started = time.monotonic()
+    with batch._quiet(), batch._deadline(batch._GUARD_SECONDS):
+        _require(batch._source_identity(ctx._source) == ctx._source_id)
+        identity = _code_identity()
+        expected = {name: _prepare(ctx, name, STAGES[0])[-1] for name in ctx._targets}
+        eligible = {name: bool(bridge.requested(ctx._decisions[name]['requested_flags'])) for name in ctx._targets}
+    # Retain existing upper host/run horizons; dispatch serially inside the
+    # two-host wave cap. Never restart a stage or extend an absolute budget.
+    host_budget = batch._GUARD_SECONDS + SSH_SECONDS + batch._platform_budget() + batch._WORKER_GRACE + 5
+    horizon = started + 2 * batch._GUARD_SECONDS + sum(2 * batch._GUARD_SECONDS + host_budget for n in ctx._targets if eligible[n]) + 5
+    rows, stop, interrupted = [], None, False
+    libc, old = ctypes.CDLL(None, use_errno=True), ctypes.c_int()
+    _require(libc.prctl(37, ctypes.byref(old), 0, 0, 0) == 0 and libc.prctl(36, 1, 0, 0, 0) == 0)
+    handlers = {}
+
+    def cancel(*_):
+        nonlocal interrupted
+        interrupted = True
+
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            handlers[sig] = signal.signal(sig, cancel)
+        for name in ctx._targets:
+            row = dict(target_id=name, attempted=False, host_state='NOT_ATTEMPTED',
+                       reason_code=stop or 'NO_EXECUTABLE_COLLECTORS', snapshot=None)
+            rows.append(row)
+            if interrupted:
+                stop = 'INTERRUPTED'
+            if batch._remote_poisoned() or batch._snapshot_poisoned():
+                stop = 'REMOTE_CLEANUP_UNCONFIRMED'
+            if stop or not eligible[name]:
+                if stop:
+                    row['reason_code'] = stop
+                continue
+            end = min(horizon, time.monotonic()+host_budget)
+            row.update(attempted=True, host_state='ERROR')
+            for ordinal, stage in enumerate(STAGES):
+                reason, receipt = _stage(ctx, run_id, name, stage, expected[name], identity, end, lambda: interrupted)
+                row['reason_code'] = reason
+                if reason == 'REMOTE_CLEANUP_UNCONFIRMED' or interrupted:
+                    stop = reason if not interrupted else 'INTERRUPTED'
+                    break
+                if reason != 'COMMAND_OK':
+                    if ordinal and receipt is not None and reason in bridge._STAGE_RPM_FAILURES:
+                        row['snapshot']['rpms'][platform.PACKAGES[ordinal-1]] = dict(state='ERROR', reason=bridge._STAGE_RPM_FAILURES[reason], rows=[])
+                        continue
+                    if reason in batch._FATAL:
+                        stop = reason
+                    break
+                if ordinal == 0:
+                    row['snapshot'] = {**receipt['payload'], 'rpms': {}}
+                    if not bridge._rpm_eligible(row['snapshot']):
+                        row.update(host_state='COMPLETE', reason_code='COMMAND_OK')
+                        break
+                else:
+                    package = platform.PACKAGES[ordinal-1]
+                    try:
+                        platform.normalize_rpm(package, receipt['payload'])
+                    except Exception:
+                        stop = row['reason_code'] = 'INVALID_NATIVE_RESULT'
+                        break
+                    row['snapshot']['rpms'][package] = receipt['payload']
+            else:
+                row.update(host_state='COMPLETE', reason_code='COMMAND_OK')
+            if row['host_state'] != 'COMPLETE' and row['snapshot'] is not None and not stop:
+                row.update(host_state='PARTIAL', reason_code='INCOMPLETE_COLLECTION')
+            elif row['host_state'] == 'COMPLETE':
+                row['reason_code'] = 'COMPLETE'
+            elif row['reason_code'] not in batch._HOST_REASONS:
+                row['reason_code'] = 'NO_VALID_RESULT'
+    finally:
+        for sig, previous in handlers.items():
+            signal.signal(sig, previous)
+        if libc.prctl(36, old.value, 0, 0, 0) != 0:
+            batch._latch_remote_cleanup()
+            stop = 'CONTROLLER_CLEANUP_UNCONFIRMED'
+    state, reason, rc = batch._run_state(rows, stop)
+    return rc, dict(run_id=run_id, run_state=state, reason_code=reason, hosts=rows)
