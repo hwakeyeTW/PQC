@@ -1202,6 +1202,22 @@ connection and producer registry remain hard-denied/empty.
   fixed stage before dispatch. A private bounded result slot accepts only
   the matching native task completion and validated typed module receipt;
   it does not synthesize an independent legacy `_StageCompletion`.
+- Whole-batch preflight resolves effective `INTERPRETER_PYTHON` and
+  `INTERPRETER_PYTHON_FALLBACK` with Ansible's ConfigManager, preserving its
+  inventory/config/environment/default precedence. Every host's interpreter,
+  ordered fallback and cached interpreter fact are bound to the worker and
+  rechecked at actual native discovery/module packaging. The four native auto
+  modes and explicit literal absolute Python paths remain supported. Fallback
+  is a nonempty list of at most 64 literal Python executable paths or names
+  (4096 characters per candidate, 16384 total); relative paths, traversal,
+  non-Python executables, templates, shell syntax and non-string items fail
+  before dispatch. Bare candidate names may resolve to matching absolute
+  basenames. The actual native bootstrap response and selected interpreter
+  are checked before consumption, including 2.18's intermediate Python distro
+  probe and the final module shebang. A valid empty discovery retains Ansible's
+  own `/usr/bin/python3` fallback; invalid or drifted discovery is not used.
+  Discovery already started is not a no-dispatch or clean-remote receipt;
+  rejected post-start results retain cleanup uncertainty and sticky stop.
 - Installed, administrator-approved SSH configuration, legal enterprise
   authentication (including the admitted SSSD proxy form), and approved
   hops are trusted according to AC-TQ-R2. Vendor/ELF/RPM qualification and
@@ -1235,6 +1251,11 @@ connection and producer registry remain hard-denied/empty.
   supplies a successful native result. Invalid/missing results after a
   possible dispatch, uncertain cleanup, and cancellation/timeout after
   dispatch stop further unsafe dispatch; accepted earlier snapshots remain.
+  Observed cancellation takes run-level priority (`reason_code=INTERRUPTED`,
+  exit 7) even if another host is not attempted or final local cleanup fails.
+  The existing ERROR/PARTIAL coverage state, affected host cleanup reason,
+  shared cleanup-denial latch and accepted snapshots remain independent of
+  that exit code; an interruption is never proof of cleanup.
   The native internal return carries a run identity and per-target bounded
   Platform snapshot/terminal result, not a public legacy manifest or a
   completed full scan. Only the actual selected worker/stage may populate

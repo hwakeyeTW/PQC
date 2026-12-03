@@ -90,10 +90,8 @@ def _vars_contract(values):
     for k, v in values.items():
         if isinstance(k, str) and k.startswith('ansible_') and isinstance(v, str):
             batch._literal(v)
-    interpreter = values.get('ansible_python_interpreter', 'auto')
-    _require(isinstance(interpreter, str) and (interpreter in ('auto', 'auto_silent', 'auto_legacy', 'auto_legacy_silent')
-             or bool(re.fullmatch(r'/(?:[A-Za-z0-9_.+-]+/)*python[0-9.]*', interpreter))
-             and '..' not in interpreter.split('/')))
+    # Effective interpreter inputs are resolved separately with Ansible's
+    # config manager, including fallback and cached discovery facts.
     # The normal action may make a private remote work directory, but not
     # a caller-provided executable, shell script, or templated work path.
     tmp = values.get('ansible_remote_tmp', '~/.ansible/tmp')
@@ -109,7 +107,48 @@ def _vars_contract(values):
         _require(not values.get(k))
 
 
-def _connection_contract(conn):
+_AUTO_INTERPRETERS = frozenset(('auto', 'auto_silent', 'auto_legacy', 'auto_legacy_silent'))
+_INTERPRETER_FACT = 'discovered_interpreter_python'
+
+
+def _python_candidate(value, *, absolute=False):
+    # Fixed literal executable grammar, not a PATH search on the controller.
+    # Admit the normal distribution Python, platform-python and versioned
+    # CPython names in administrator-managed absolute paths or bare fallback
+    # names. No shell syntax, options, relative paths or traversal.
+    _require(isinstance(value, str) and 0 < len(value) <= 4096)
+    value = str(value)
+    _require(bool(re.fullmatch(r'(?:/(?:[A-Za-z0-9_.+-]+/)*)?(?:python(?:[0-9]+(?:\.[0-9]+)*t?)?|platform-python)', value))
+             and not any(part in ('.', '..') for part in value.split('/'))
+             and (not absolute or value.startswith('/')))
+    return value
+
+
+def _interpreter_contract(values):
+    from ansible import constants as C
+    # ConfigManager performs the real variable/config/env/default precedence.
+    # Do not let its coercion hide a malformed inventory list or scalar.
+    if 'ansible_python_interpreter' in values:
+        _require(isinstance(values['ansible_python_interpreter'], str))
+    if 'ansible_interpreter_python_fallback' in values:
+        _require(isinstance(values['ansible_interpreter_python_fallback'], list))
+    mode = C.config.get_config_value('INTERPRETER_PYTHON', variables=values)
+    _require(isinstance(mode, str))
+    mode = str(mode)
+    if mode not in _AUTO_INTERPRETERS:
+        mode = _python_candidate(mode, absolute=True)
+    fallback = C.config.get_config_value('INTERPRETER_PYTHON_FALLBACK', variables=values)
+    _require(isinstance(fallback, list) and 0 < len(fallback) <= 64)
+    candidates = tuple(_python_candidate(item) for item in fallback)
+    _require(sum(map(len, candidates)) <= 16384)
+    facts = values.get('ansible_facts', {})
+    _require(isinstance(facts, dict))
+    cached = (_python_candidate(facts[_INTERPRETER_FACT], absolute=True)
+              if _INTERPRETER_FACT in facts else None)
+    return mode, candidates, cached
+
+
+def _connection_contract(conn, values):
     from ansible.plugins.connection import ssh
     from ansible.plugins.shell import sh
     _require(Path(inspect.getfile(type(conn))).resolve() == Path(ssh.__file__).resolve()
@@ -143,7 +182,7 @@ def _connection_contract(conn):
     _require(all((k != 'user' or user is None or v == user)
                  and (k != 'port' or port is None or int(v) == port) for k, v in directives))
     closure = batch._config_closure(path, native_transport=True)
-    return options, shell, raw, groups, path, closure.fingerprint, host
+    return options, shell, raw, groups, _interpreter_contract(values), path, closure.fingerprint, host
 
 
 def _prepare(ctx, name, stage):
@@ -181,11 +220,11 @@ def _prepare(ctx, name, stage):
     executor = TaskExecutor.__new__(TaskExecutor)
     executor._task, executor._play_context, executor._connection = task, pc, conn
     executor._set_connection_options(values, templar)
-    return host, task, values, pc, _connection_contract(conn)
+    return host, task, values, pc, _connection_contract(conn, values)
 
 
 def _normalize(conn, expected, snapshot):
-    options, _, _, groups, _, _, _ = expected
+    options, _, _, groups, _, _, _, _ = expected
     protected = {k.lower() for k, _ in batch._NATIVE_SCAN_PROFILE}
     # Preserve admitted argument order, replace only per-scan protections and
     # the verified config selection. Transfer and SSH consume the same route.
@@ -295,10 +334,118 @@ def _install_worker_guard(ctx, prepared, stage, snapshot, slot, end, identity):
     set_options = TaskExecutor._set_connection_options
     get_action = TaskExecutor._get_action_handler_with_module_context
     selected = []
+    # Interpreter selection is bound independently of SSH options. Both
+    # versions call ConfigManager during normal Action packaging; 2.18 also
+    # executes the first discovered candidate for its native distro probe.
+    from ansible.executor import interpreter_discovery, module_common
+    from ansible.plugins import action as action_base
+    from ansible.errors import AnsibleError
+    original_discover = action_base.discover_interpreter
+    original_shebang = module_common._get_shebang
+    interpreter_expected = expected[4]
+    discovered = []
+
+    def interpreter_check(values):
+        actual = _interpreter_contract(values)
+        mode, fallback, cached = interpreter_expected
+        if discovered:
+            cached = discovered[0]
+        _require(actual == (mode, fallback, cached), 'CONNECTION_CONTEXT_DRIFT')
+        return actual
+
+    def interpreter_denied():
+        # Ansible 2.18/2.19 discovery catches ordinary exceptions and falls
+        # back. AnsibleError must propagate instead of enabling a new probe.
+        slot.denied.value = 1
+        raise AnsibleError('CONNECTION_POLICY_DENIED') from None
+
+    def discover(action, interpreter_name, discovery_mode, task_vars):
+        try:
+            mode, fallback, cached = interpreter_check(task_vars)
+            _require(action._connection is selected[0] and interpreter_name == 'python'
+                     and mode in _AUTO_INTERPRETERS and discovery_mode == mode
+                     and cached is None and not discovered)
+            execute = action._low_level_execute_command
+            import ansible
+            legacy = ansible.__version__ == '2.18.3'
+            prefix = 'echo PLATFORM; uname; echo FOUND; ' if legacy else 'echo FOUND; '
+            bootstrap = prefix + '; '.join("command -v '%s'" % item for item in fallback) + '; echo ENDFOUND'
+            found = []
+            probes = []
+
+            def guarded_probe(command, *args, **kwargs):
+                try:
+                    interpreter_check(task_vars)
+                    _require(not slot.denied.value and not args and kwargs.get('sudoable') is False
+                             and set(kwargs) <= {'sudoable', 'in_data'})
+                    if not probes:
+                        _require(command == bootstrap and not kwargs.get('in_data'))
+                    else:
+                        # 2.18's extended platform probe consumes the FIRST
+                        # returned path before discover_interpreter returns.
+                        import pkgutil
+                        _require(legacy and len(probes) == 1 and found and command == found[0]
+                                 and kwargs.get('in_data') == pkgutil.get_data('ansible.executor.discovery', 'python_target.py'))
+                    probes.append(command)
+                    result = execute(command, *args, **kwargs)
+                    if len(probes) == 1:
+                        stdout = result.get('stdout')
+                        _require(isinstance(stdout, str) and result.get('rc') == 0)
+                        match = interpreter_discovery.foundre.match(stdout)
+                        _require(match is not None)
+                        # Validate every candidate before upstream's second
+                        # probe or selection. Bare configured names resolve
+                        # to matching absolute basenames via native command -v.
+                        for line in match.groups()[-1].splitlines():
+                            if not line.strip():
+                                continue
+                            candidate = _python_candidate(line.strip(), absolute=True)
+                            _require(line.startswith('/') and any(
+                                candidate == item if item.startswith('/') else os.path.basename(candidate) == item
+                                for item in fallback))
+                            found.append(candidate)
+                    return result
+                except Exception:
+                    interpreter_denied()
+
+            action._low_level_execute_command = guarded_probe
+            try:
+                value = original_discover(action, interpreter_name, discovery_mode, task_vars)
+            finally:
+                action._low_level_execute_command = execute
+            _require(not slot.denied.value and probes)
+            value = _python_candidate(value, absolute=True)
+            _require(value in found or (not found and value == '/usr/bin/python3'))
+            discovered.append(value)
+            return value
+        except Exception:
+            interpreter_denied()
+
+    def shebang(interpreter, task_vars, templar, args=tuple(), remote_is_local=False):
+        try:
+            mode, _, cached = interpreter_check(task_vars)
+            _require(not slot.denied.value and os.path.basename(interpreter) == 'python'
+                     and not remote_is_local and not args)
+        except Exception:
+            interpreter_denied()
+        # Preserve the native InterpreterDiscoveryRequiredError so normal
+        # Action performs its usual discovery and retries module packaging.
+        line, chosen = original_shebang(interpreter, task_vars, templar, args, remote_is_local)
+        try:
+            chosen = _python_candidate(chosen, absolute=True)
+            _require(chosen == (cached if mode in _AUTO_INTERPRETERS else mode)
+                     and line == '#!' + chosen)
+            return line, chosen
+        except Exception:
+            interpreter_denied()
+
+    action_base.discover_interpreter = discover
+    module_common._get_shebang = shebang
 
     def check(executor):
         try:
-            _require(time.monotonic() < end and not batch._remote_poisoned() and not batch._snapshot_poisoned())
+            _require(time.monotonic() < end and not slot.denied.value
+                     and not batch._remote_poisoned() and not batch._snapshot_poisoned())
             _require(executor._host.name == host.name and executor._task._uuid == task._uuid)
             _task_contract(executor._task, stage, prepared=bool(selected))
             _require(batch._source_identity(ctx._source) == ctx._source_id
@@ -314,6 +461,7 @@ def _install_worker_guard(ctx, prepared, stage, snapshot, slot, end, identity):
     def connection(executor, cvars, templar, current_connection):
         check(executor)
         _vars_contract(cvars)
+        interpreter_check(cvars)
         _require(current_connection in ('ssh', 'ansible.builtin.ssh') and not selected)
         conn = get_connection(executor, cvars, templar, current_connection)
         selected.append(conn)
@@ -322,9 +470,10 @@ def _install_worker_guard(ctx, prepared, stage, snapshot, slot, end, identity):
     def options(executor, variables, templar):
         check(executor)
         _vars_contract(variables)
+        interpreter_check(variables)
         result = set_options(executor, variables, templar)
         conn = executor._connection
-        _require(selected == [conn] and _connection_contract(conn) == expected, 'CONNECTION_CONTEXT_DRIFT')
+        _require(selected == [conn] and _connection_contract(conn, variables) == expected, 'CONNECTION_CONTEXT_DRIFT')
         changed = _normalize(conn, expected, snapshot)
         resolved_options = dict(expected[0], **changed)
         builder = conn._build_command
@@ -603,7 +752,7 @@ def _execute(ctx):
             rows.append(row)
             if interrupted:
                 stop = 'INTERRUPTED'
-            if batch._remote_poisoned() or batch._snapshot_poisoned():
+            elif batch._remote_poisoned() or batch._snapshot_poisoned():
                 stop = 'REMOTE_CLEANUP_UNCONFIRMED'
             if stop or not eligible[name]:
                 if stop:
@@ -646,10 +795,16 @@ def _execute(ctx):
             elif row['reason_code'] not in batch._HOST_REASONS:
                 row['reason_code'] = 'NO_VALID_RESULT'
     finally:
-        for sig, previous in handlers.items():
-            signal.signal(sig, previous)
-        if libc.prctl(36, old.value, 0, 0, 0) != 0:
-            batch._latch_remote_cleanup()
-            stop = 'CONTROLLER_CLEANUP_UNCONFIRMED'
+        # Cancellation is a run-level priority, not proof of remote/local
+        # cleanup. Keep observing it through the final controller cleanup.
+        try:
+            if libc.prctl(36, old.value, 0, 0, 0) != 0:
+                batch._latch_remote_cleanup()
+                stop = 'CONTROLLER_CLEANUP_UNCONFIRMED'
+        finally:
+            for sig, previous in handlers.items():
+                signal.signal(sig, previous)
+    if interrupted:
+        stop = 'INTERRUPTED'
     state, reason, rc = batch._run_state(rows, stop)
     return rc, dict(run_id=run_id, run_state=state, reason_code=reason, hosts=rows)

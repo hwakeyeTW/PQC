@@ -2966,7 +2966,8 @@ def test_transport_t2c_earliest_peer_and_command_clock(transport_t2c_clock):
 
 
 # AC-TQ-R2: true normal Task/Action/SSH builder; only final I/O is substituted.
-@pytest.mark.parametrize('mode', ['normal', 'rpm', 'ordinary', 'bad-result', 'unknown', 'timeout', 'cancel', 'sssd', 'late-unknown'])
+@pytest.mark.parametrize('mode', ['normal', 'rpm', 'ordinary', 'bad-result', 'unknown', 'timeout', 'cancel', 'sssd', 'late-unknown',
+                                  'cancel-last', 'cancel-late', 'cancel-cleanup', 'cancel-final-cleanup'])
 def test_native_transport_normal_task(native, monkeypatch, mode):
     from tools import batch_execution as native_batch, native_transport as nt
     source, calls, request, cfg, marker, _ = native
@@ -2981,7 +2982,7 @@ def test_native_transport_normal_task(native, monkeypatch, mode):
                    facts={key: None for key in mod.FACT_NAMES},
                    tools={k: [dict(state='OK', exists=False, isreg=None, islnk=None, executable=None)
                               for _ in paths] for k, paths in mod.TOOL_PATHS.items()}))
-    if mode in ('rpm', 'late-unknown'):
+    if mode in ('rpm', 'late-unknown', 'cancel-late'):
         receipt['payload']['facts'].update(distribution='OracleLinux', os_family='RedHat',
             distribution_version='9.9', distribution_major_version='9', architecture='x86_64')
         for k in ('rpm', 'timeout'):
@@ -2991,6 +2992,31 @@ def test_native_transport_normal_task(native, monkeypatch, mode):
                        ('_SNAPSHOT_LATCH', None), ('_SNAPSHOT_POISONED', False)):
         monkeypatch.setattr(native_batch, key, value)
     original = cfg.read_bytes()
+    if mode == 'cancel-cleanup':
+        stop_workers = native_batch._stop_workers
+        def failed_cleanup(*args, **kwargs):
+            assert stop_workers(*args, **kwargs)  # actual group removed first
+            return False  # synthetic failure of local cleanup confirmation
+        monkeypatch.setattr(native_batch, '_stop_workers', failed_cleanup)
+    if mode == 'cancel-final-cleanup':
+        # Preserve real subreaper setup/restoration; inject a failure report
+        # and a real cancellation during the final controller cleanup.
+        import signal
+        from types import SimpleNamespace
+        lib = nt.ctypes.CDLL(None, use_errno=True)
+        changes = []
+        def prctl(op, *args):
+            rc = lib.prctl(op, *args)
+            if op == 36:
+                changes.append(op)
+            if len(changes) == 2:
+                assert rc == 0
+                os.kill(os.getpid(), signal.SIGTERM)
+                return -1
+            return rc
+        monkeypatch.setattr(nt, 'ctypes', SimpleNamespace(
+            CDLL=lambda *a, **k: SimpleNamespace(prctl=prctl),
+            c_int=nt.ctypes.c_int, byref=nt.ctypes.byref))
     if mode == 'timeout':
         # Shorten only the test horizon, not any product timing constant.
         monkeypatch.setattr(nt, 'STAGE_SECONDS', 3)
@@ -3029,10 +3055,12 @@ def test_native_transport_normal_task(native, monkeypatch, mode):
                 child = subprocess.Popen([sys.executable, '-I', '-B', '-c', 'import time; time.sleep(30)'])
                 marker.with_suffix('.pid').write_text(str(child.pid))
                 time.sleep(10)
-            elif mode == 'cancel':
-                import signal
-                os.kill(os.getppid(), signal.SIGTERM)
-                time.sleep(10)
+        if ((mode in ('cancel', 'cancel-cleanup') and target == A)
+                or (mode == 'cancel-last' and target == B)
+                or (mode == 'cancel-late' and target == A and stage == nt.STAGES[1])):
+            import signal
+            os.kill(os.getppid(), signal.SIGTERM)
+            time.sleep(10)
         return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': stage}}, receipt=value)).encode(), b''
 
     monkeypatch.setattr(nt, '_native_io', io)
@@ -3048,6 +3076,23 @@ def test_native_transport_normal_task(native, monkeypatch, mode):
     elif mode == 'ordinary':
         assert rc == 5 and rows[0]['host_state'] == 'ERROR' and rows[1]['host_state'] == 'COMPLETE'
         assert marker.read_text().splitlines() == [A, B]
+    elif mode.startswith('cancel'):
+        assert rc == 7 and result['reason_code'] == 'INTERRUPTED', result
+        assert native_batch._remote_poisoned()
+        assert result['run_state'] == ('PARTIAL' if mode in ('cancel-last', 'cancel-final-cleanup') else 'ERROR')
+        if mode == 'cancel-final-cleanup':
+            assert all(r['host_state'] == 'COMPLETE' and r['snapshot'] is not None for r in rows)
+            assert marker.read_text().splitlines() == [A, B]
+        elif mode == 'cancel-last':
+            assert rows[0]['host_state'] == 'COMPLETE' and rows[0]['snapshot'] is not None
+            assert rows[1]['reason_code'] == 'REMOTE_CLEANUP_UNCONFIRMED'
+            assert marker.read_text().splitlines() == [A, B]
+        else:
+            assert rows[0]['reason_code'] == 'REMOTE_CLEANUP_UNCONFIRMED'
+            assert rows[1]['host_state'] == 'NOT_ATTEMPTED' and rows[1]['reason_code'] == 'INTERRUPTED'
+            assert marker.read_text().splitlines() == ([A, A] if mode == 'cancel-late' else [A])
+            if mode == 'cancel-late':
+                assert rows[0]['snapshot']['facts']['distribution'] == 'OracleLinux'
     else:
         assert rc == 6 and rows[0]['reason_code'] == 'REMOTE_CLEANUP_UNCONFIRMED', result
         assert rows[1]['host_state'] == 'NOT_ATTEMPTED'
@@ -3136,3 +3181,126 @@ def test_native_transport_normal_transfer(native, monkeypatch, fault):
         assert result['hosts'][1]['host_state'] == 'NOT_ATTEMPTED'
         assert count == (0 if fault == 'bad-path' else 1)
     assert calls() == [['--list']]
+
+
+@pytest.mark.parametrize('mode', ['auto', 'auto_silent', 'auto_legacy', 'auto_legacy_silent',
+                                  'default', 'empty-discovery', 'explicit-env', 'inventory-over-env', 'cached',
+                                  'invalid-result', 'foreign-python',
+                                  'drift-worker', 'drift-after-discovery'])
+def test_native_transport_interpreter_consumed(native, monkeypatch, mode):
+    """Actual Task/Action/WorkerProcess, native discovery and module packing.
+
+    Only the final SSH I/O is synthetic; no alternate interpreter is executed.
+    """
+    from tools import batch_execution as native_batch, native_transport as nt
+    from ansible import constants as ac
+    source, calls, request, cfg, marker, _ = native
+    common = {'ansible_pipelining': True}
+    if mode != 'default':
+        common['ansible_interpreter_python_fallback'] = ['/opt/pqc/bin/python3.12', 'python3.11']
+    if mode not in ('default', 'explicit-env'):
+        common['ansible_python_interpreter'] = mode if mode in nt._AUTO_INTERPRETERS else 'auto'
+    chosen = '/usr/bin/python3' if mode in ('default', 'empty-discovery') else '/opt/pqc/bin/python3.12'
+    if mode == 'auto_silent':
+        chosen = '/opt/other/bin/python3.11'  # native resolution of a bare name
+    if mode == 'explicit-env':
+        monkeypatch.setenv('ANSIBLE_PYTHON_INTERPRETER', chosen)
+    elif mode == 'inventory-over-env':
+        common['ansible_python_interpreter'] = chosen
+        monkeypatch.setenv('ANSIBLE_PYTHON_INTERPRETER', '/bin/sh')
+    else:
+        monkeypatch.delenv('ANSIBLE_PYTHON_INTERPRETER', raising=False)
+    ctx = native_batch._NativePlatformContext(source(overrides={A: common, B: common}), request())
+    from ansible_collections.security.compliance_pqc_readiness.plugins.modules import pqc_platform_acquire as mod
+    for key, value in (('_REMOTE_LATCH', None), ('_REMOTE_POISONED', False),
+                       ('_SNAPSHOT_LATCH', None), ('_SNAPSHOT_POISONED', False)):
+        monkeypatch.setattr(native_batch, key, value)
+    if mode == 'cached':
+        for name in (A, B):
+            ctx._variables.set_host_facts(name, {'discovered_interpreter_python': chosen})
+    parent = os.getpid()
+    if mode in ('drift-worker', 'drift-after-discovery'):
+        resolve = ac.config.get_config_value
+        def drift(key, *args, **kwargs):
+            if (key == 'INTERPRETER_PYTHON_FALLBACK' and os.getpid() != parent
+                    and (mode == 'drift-worker' or marker.exists())):
+                return ['python3.10']  # legal but not the preflight value
+            return resolve(key, *args, **kwargs)
+        monkeypatch.setattr(ac.config, 'get_config_value', drift)
+    receipt = dict(format=1, stage='metadata', reason_code='COMMAND_OK', rc=0,
+                   cleanup_confirmed=True, rpm_rc=None, payload=dict(facts_state='OK',
+                   facts={key: None for key in mod.FACT_NAMES},
+                   tools={k: [dict(state='OK', exists=False, isreg=None, islnk=None, executable=None)
+                              for _ in paths] for k, paths in mod.TOOL_PATHS.items()}))
+    def io(original, argv, in_data, *args, **kwargs):
+        assert argv[0] == b'/usr/bin/ssh' and b'StrictHostKeyChecking=yes' in argv
+        assert b'ControlMaster=no' in argv and b'ConnectTimeout=15' in argv
+        target = A if b'a-address.example.invalid' in argv else B
+        command = os.fsdecode(argv[-1])
+        if 'echo FOUND' in command:
+            assert not in_data and 'command -v' in command
+            if mode != 'default':
+                assert '/opt/pqc/bin/python3.12' in command and 'python3.11' in command
+            with marker.open('a') as f:
+                f.write(target + ':discover\n')
+            path = {'empty-discovery': '', 'invalid-result': '/opt/pqc/bin/python3.12; :',
+                    'foreign-python': '/opt/unselected/bin/python3.10'}.get(mode, chosen)
+            return 0, ('FOUND\n' + path + '\nENDFOUND\n').encode(), b''
+        assert in_data and b'ANSIBALLZ' in in_data.upper()
+        assert chosen in command
+        with marker.open('a') as f:
+            f.write(target + ':collector\n')
+        return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': 'metadata'}}, receipt=receipt)).encode(), b''
+    monkeypatch.setattr(nt, '_native_io', io)
+    rc, result = native_batch._execute_native_platform(ctx)
+    seen = marker.read_text().splitlines() if marker.exists() else []
+    assert calls() == [['--list']]
+    if mode == 'drift-worker':
+        assert rc == 6 and result['hosts'][0]['reason_code'] == 'GUARD_REJECTED', result
+        assert seen == [] and result['hosts'][1]['host_state'] == 'NOT_ATTEMPTED'
+    elif mode in ('invalid-result', 'foreign-python', 'drift-after-discovery'):
+        assert rc == 6 and result['hosts'][0]['reason_code'] == 'REMOTE_CLEANUP_UNCONFIRMED', result
+        assert seen == [A + ':discover'] and result['hosts'][1]['host_state'] == 'NOT_ATTEMPTED'
+        assert native_batch._remote_poisoned()
+    else:
+        assert rc == 0 and result['run_state'] == 'COMPLETE', result
+        expected = [A + ':collector', B + ':collector'] if mode in ('cached', 'explicit-env', 'inventory-over-env') else [
+            A + ':discover', A + ':collector', B + ':discover', B + ':collector']
+        assert seen == expected
+        assert not native_batch._remote_poisoned()
+
+
+@pytest.mark.parametrize('fallback', [['python3; :'], ['/bin/sh'], ['{{ unresolved }}'],
+                                      ['/opt/../bin/python3'], [7], 'python3', {}, [], ['python3'] * 65])
+def test_native_transport_interpreter_later_host_fallback_denied(native, monkeypatch, fallback):
+    from tools import batch_execution as native_batch, native_transport as nt
+    source, calls, request, _, marker, _ = native
+    for key, value in (('_REMOTE_LATCH', None), ('_REMOTE_POISONED', False),
+                       ('_SNAPSHOT_LATCH', None), ('_SNAPSHOT_POISONED', False)):
+        monkeypatch.setattr(native_batch, key, value)
+    monkeypatch.setattr(nt, '_native_io', lambda *a, **k: pytest.fail('FORBIDDEN_IO'))
+    ctx = native_batch._NativePlatformContext(source(overrides={A: {'ansible_python_interpreter': '/usr/bin/python3'},
+        B: {'ansible_interpreter_python_fallback': fallback}}), request())
+    with pytest.raises(native_batch.Denied) as denied:
+        native_batch._execute_native_platform(ctx)
+    assert denied.value.reason == 'CONNECTION_POLICY_DENIED'
+    assert not marker.exists() and calls() == [['--list']]
+
+
+@pytest.mark.parametrize('fault', ['env', 'cached', 'cached-type'])
+def test_native_transport_interpreter_effective_preflight_denied(native, monkeypatch, fault):
+    from tools import batch_execution as native_batch, native_transport as nt
+    source, calls, request, _, marker, _ = native
+    for key, value in (('_REMOTE_LATCH', None), ('_REMOTE_POISONED', False),
+                       ('_SNAPSHOT_LATCH', None), ('_SNAPSHOT_POISONED', False)):
+        monkeypatch.setattr(native_batch, key, value)
+    monkeypatch.setattr(nt, '_native_io', lambda *a, **k: pytest.fail('FORBIDDEN_IO'))
+    if fault == 'env':
+        monkeypatch.setenv('ANSIBLE_PYTHON_INTERPRETER', '/bin/sh')
+    ctx = native_batch._NativePlatformContext(source(overrides={A: {'ansible_python_interpreter': '/usr/bin/python3'}}), request())
+    if fault != 'env':
+        ctx._variables.set_host_facts(B, {'discovered_interpreter_python': '/bin/sh' if fault == 'cached' else 7})
+    with pytest.raises(native_batch.Denied) as denied:
+        native_batch._execute_native_platform(ctx)
+    assert denied.value.reason == 'CONNECTION_POLICY_DENIED'
+    assert not marker.exists() and calls() == [['--list']]
