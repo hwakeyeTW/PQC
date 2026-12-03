@@ -1197,3 +1197,39 @@ def test_transport_t2c_fix_v1_acceptance_rollback(monkeypatch, transport_t2c_iso
         assert ledger.rows is old_rows and set(ledger.rows) == {a}
         assert ledger.finish()[0]['host_state'] == 'COMPLETE' and ledger.finish()[1]['host_state'] == 'ERROR'
     assert injected == [True]
+
+
+def test_native_transport_legacy_gate_separation(fixture):
+    from tools import batch_execution as native_batch, native_transport as nt
+    make, *_ = fixture
+    ctx, _ = make()
+    with pytest.raises(native_batch.Denied):
+        native_batch._execute_native_platform(ctx)
+    assert native_batch._passive_adapters() == {}
+    with pytest.raises(native_batch.Denied) as denied:
+        native_batch._restricted_connection('example.invalid')
+    assert denied.value.reason == 'LIVE_NOT_AVAILABLE'
+    assert nt.STAGE_SECONDS == 76 and nt.CLEANUP_SECONDS == 2 and nt.SSH_SECONDS == 15
+    assert batch._SSH_SECONDS == 15 and batch._COMMAND_SECONDS == 30
+
+
+@pytest.mark.parametrize('fault', ['foreign-host', 'foreign-task', 'wrong-stage', 'never-started'])
+def test_native_transport_result_binding(fault, monkeypatch):
+    from tools import batch_execution as native_batch, native_transport as nt
+    from ansible.plugins.loader import init_plugin_loader
+    from ansible.utils.collection_loader import AnsibleCollectionConfig
+    if AnsibleCollectionConfig.collection_finder is None:
+        init_plugin_loader()
+    for key, value in (('_REMOTE_LATCH', None), ('_REMOTE_POISONED', False)):
+        monkeypatch.setattr(native_batch, key, value)
+    slot = nt._ResultSlot('synthetic-run', 'host.example.invalid', 'task-1', 'metadata')
+    slot.started.value = int(fault != 'never-started')
+    host = 'other.example.invalid' if fault == 'foreign-host' else slot.name
+    task = 'task-2' if fault == 'foreign-task' else slot.task_id
+    data = dict(changed=False, invocation={'module_args': {'stage': nt.STAGES[1] if fault == 'wrong-stage' else 'metadata'}},
+                receipt=dict(format=1, stage='metadata', reason_code='COMMAND_FAILED', rc=7,
+                             cleanup_confirmed=True, payload=None, rpm_rc=None))
+    slot.send_task_result(host, task, data, task_fields={})
+    with pytest.raises(native_batch.Denied):
+        slot.read()
+    assert native_batch._remote_poisoned() == (fault != 'never-started')

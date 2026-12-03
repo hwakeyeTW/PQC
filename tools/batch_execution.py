@@ -75,7 +75,7 @@ def _source_identity(path):
         raise Denied(4, 'UNSAFE_INVENTORY_SOURCE') from None
 
 
-def _native(source):
+def _native(source, *, native_transport=False):
     # Fatal controls must be established before importing Ansible in the worker.
     require(all(os.environ.get(k) == v for k, v in _scope.FATAL_ENV.items()),
             3, 'INVENTORY_CONFIG_UNVERIFIED')
@@ -87,7 +87,8 @@ def _native(source):
     from ansible.vars.manager import VariableManager
     from ansible.plugins.inventory import script
 
-    require(ansible.__version__ == CORE and C.INVENTORY_ENABLED == ['script']
+    legacy = native_transport and ansible.__version__ == '2.18.3'
+    require((ansible.__version__ == CORE or legacy) and C.INVENTORY_ENABLED == ['script']
             and C.INVENTORY_ANY_UNPARSED_IS_FAILED is True and C.INVENTORY_UNPARSED_IS_FAILED is True
             and C.CACHE_PLUGIN == 'memory' and not C.DEFAULT_LOG_PATH and not C.DEFAULT_DEBUG
             and not context.CLIARGS.get('extra_vars'), 3, 'NATIVE_CONTEXT_UNVERIFIED')
@@ -106,9 +107,9 @@ def _native(source):
     remaining_bytes = _scope.OUT_BYTES
     calls = set()
     failure = []
-    original = script.run_command
+    original = script.subprocess if legacy else script.run_command
 
-    def call_provider(path, options, origin):
+    def provider_bytes(path, options):
         nonlocal remaining_bytes
         key = tuple(options)
         require(path == source and _source_identity(source) == before
@@ -130,19 +131,37 @@ def _native(source):
             meta = raw.get('_meta', {})
             require(type(meta) is dict and meta.get('profile', 'inventory_legacy') == 'inventory_legacy',
                     3, 'INVALID_INVENTORY_STRUCTURE')
-        # Feed original validated bytes into the real script parser. Keep its
-        # native tags, group graph, --host lookup and vars machinery intact.
-        return script.TrustedAsTemplate().tag(origin.tag(out.decode('utf-8'))), '', None
+        return out
 
-    def bounded(path, options, origin):
+    def checked_provider(path, options):
         try:
-            return call_provider(path, options, origin)
+            return provider_bytes(path, options)
         except Denied as exc:
             failure.append(exc)
             raise
 
+    def bounded(path, options, origin):
+        # 2.19 preserves the native origin/trust tags.
+        out = checked_provider(path, options)
+        return script.TrustedAsTemplate().tag(origin.tag(out.decode('utf-8'))), '', None
+
+    def legacy_popen(argv, *, stdout, stderr):
+        # The approved 2.18.3 script plugin calls its module-local Popen
+        # for --list/--host. Keep its real parser and vars precedence;
+        # substitute only that exact bounded subprocess boundary.
+        from types import SimpleNamespace
+        require(type(argv) is list and len(argv) in (2, 3)
+                and stdout == original.PIPE and stderr == original.PIPE,
+                3, 'INVENTORY_SOURCE_DRIFT')
+        out = checked_provider(argv[0], argv[1:])
+        return SimpleNamespace(returncode=0, communicate=lambda: (out, b''))
+
     try:
-        script.run_command = bounded
+        if legacy:
+            from types import SimpleNamespace
+            script.subprocess = SimpleNamespace(Popen=legacy_popen, PIPE=original.PIPE)
+        else:
+            script.run_command = bounded
         try:
             inventory = InventoryManager(loader=loader, sources=[source], cache=False)
         except Exception:
@@ -150,7 +169,10 @@ def _native(source):
                 raise failure[0] from None
             raise
     finally:
-        script.run_command = original
+        if legacy:
+            script.subprocess = original
+        else:
+            script.run_command = original
     if failure:
         raise failure[0] from None
     require(('--list',) in calls and _source_identity(source) == before,
@@ -304,6 +326,13 @@ _SCAN_PROFILE = (('ControlMaster', 'no'), ('ControlPersist', 'no'),
                  ('GSSAPIDelegateCredentials', 'no'), ('PermitLocalCommand', 'no'))
 _SCAN_PROFILE_ARGS = tuple(x for k, v in _SCAN_PROFILE for x in ('-o', k + '=' + v))
 _SCAN_PROFILE_CONFIG = ''.join(k + ' ' + v + '\n' for k, v in _SCAN_PROFILE).encode('ascii')
+# Native module transfer uses the same per-invocation protections at the
+# destination and the trusted configured jump chain. Strict fixture bytes
+# and its qualification path are unchanged.
+_NATIVE_SCAN_PROFILE = (*_SCAN_PROFILE, ('ClearAllForwardings', 'yes'),
+                        ('ConnectionAttempts', '1'), ('ConnectTimeout', '15'))
+_NATIVE_SCAN_ARGS = tuple(x for k, v in _NATIVE_SCAN_PROFILE for x in ('-o', k + '=' + v))
+_NATIVE_SCAN_CONFIG = ''.join(k + ' ' + v + '\n' for k, v in _NATIVE_SCAN_PROFILE).encode('ascii')
 _OPTION = frozenset(('port', 'user', 'identityfile', 'identitiesonly', 'stricthostkeychecking',
                      'userknownhostsfile', 'globalknownhostsfile', 'connecttimeout', 'batchmode',
                      'controlmaster', 'controlpersist', 'controlpath', 'proxyjump', 'canonicalizehostname',
@@ -769,17 +798,23 @@ def _config_name(path):
 
 
 class _ConfigClosure:
-    def __init__(self, path):
+    def __init__(self, path, *, native_transport=False):
         self.path = path
         self.events, self.files, self.roots = [], {}, []
         self.proxy_options = []
         self.total = self.expansions = self.enumerated = self.links = self.sendenv = 0
-        self.overlay = path is None
+        self.overlay = path is None or native_transport
         self.managed, self.managed_owner = _managed_config_roots()
         user = _passwd_ssh_dir()
         if path is None:
-            user, system, binding = _implicit_roots()
-            self.events.append(('implicit-client', binding, str(user), str(system)))
+            if native_transport:
+                # AC-TQ-R2 trusts the installed administrator-managed
+                # configuration, not a particular vendor RPM/ELF proof.
+                system = self.managed[0]
+                self.events.append(('native-admin-roots', str(user), str(system)))
+            else:
+                user, system, binding = _implicit_roots()
+                self.events.append(('implicit-client', binding, str(user), str(system)))
             roots = ((user / 'config', user, True), (system / 'ssh_config', system, True))
         else:
             p = _config_path(path)
@@ -987,9 +1022,9 @@ class _ConfigClosure:
         return node
 
 
-def _config_closure(path):
+def _config_closure(path, *, native_transport=False):
     try:
-        return _ConfigClosure(path)
+        return _ConfigClosure(path, native_transport=True) if native_transport else _ConfigClosure(path)
     except (OSError, UnicodeError, ValueError):
         raise Denied(4, 'SSH_CONFIG_UNVERIFIED') from None
 
@@ -1273,9 +1308,11 @@ class _SnapshotPath(str):
 
 
 @contextlib.contextmanager
-def _validated_snapshot(path, fingerprint):
+def _validated_snapshot(path, fingerprint, *, native_transport=False):
     require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
-    closure = _config_closure(path)
+    closure = (_config_closure(path, native_transport=True) if native_transport
+               else _config_closure(path))
+    profile_config = _NATIVE_SCAN_CONFIG if native_transport else _SCAN_PROFILE_CONFIG
     require(closure.fingerprint == fingerprint, 4, 'CONNECTION_CONTEXT_DRIFT')
     try:
         temporary = tempfile.TemporaryDirectory(prefix='pqc-ssh-', dir='/tmp')
@@ -1323,13 +1360,13 @@ def _validated_snapshot(path, fingerprint):
                                     if children else os.fsencode(directory/'empty-*')) + b'\n')
                         plan.append(('include', tuple(x.name for x in children)))
                 if names[node] == snapshot:
-                    data.insert(0, _SCAN_PROFILE_CONFIG)
-                    plan.insert(0, _SCAN_PROFILE_CONFIG)
+                    data.insert(0, profile_config)
+                    plan.insert(0, profile_config)
                 write(names[node], b''.join(data), tuple(plan))
             if snapshot not in names.values():
                 roots = [names[x] for x in closure.roots if x is not None]
-                write(snapshot, _SCAN_PROFILE_CONFIG + b''.join(b'Include ' + os.fsencode(p) + b'\n' for p in roots),
-                      (_SCAN_PROFILE_CONFIG, ('roots', tuple(p.name for p in roots))))
+                write(snapshot, profile_config + b''.join(b'Include ' + os.fsencode(p) + b'\n' for p in roots),
+                      (profile_config, ('roots', tuple(p.name for p in roots))))
             snapshot_binding = _SnapshotPath(snapshot, fd, files,
                 hashlib.sha256(repr((fingerprint, logical)).encode('ascii')).hexdigest(),
                 _proxy_source(closure))
@@ -1801,11 +1838,15 @@ class _Context:
                  '_request', '_targets', '_flags', '_decisions', '_bound', '_proofs', '_batch_used')
 
     def __init__(self, source, request):
+        self._initialize(source, request)
+
+    def _initialize(self, source, request, *, native_transport=False):
         self._batch_used = False
         self._request = _request(request)
         self._source = _scope.inventory_source(source)
         with _quiet():
-            self._loader, self._inventory, self._variables, self._source_id = _native(self._source)
+            self._loader, self._inventory, self._variables, self._source_id = (
+                _native(self._source, native_transport=True) if native_transport else _native(self._source))
             self._targets, self._flags, self._decisions = _project(self._inventory, self._variables, self._request)
         self._bound = {}
         self._proofs = {}
@@ -1894,6 +1935,21 @@ class _Context:
                     return conn.exec_command(COMMAND, sudoable=False)
             finally:
                 conn._run = original
+
+
+class _NativePlatformContext(_Context):
+    """Private first native slice, never selected by the public plan-only path."""
+    __slots__ = ()
+
+    def __init__(self, source, request):
+        self._initialize(source, request, native_transport=True)
+
+
+def _execute_native_platform(ctx):
+    # Only this fixed internal context is eligible. No registry, arbitrary
+    # task, callable, serialized grant, environment or public CLI switch.
+    from tools import native_transport
+    return native_transport._execute(ctx)
 
 
 def _stop_s1():
@@ -3321,9 +3377,11 @@ def _drain(queue, ledger, after_accept=None, *, end=float('inf')):
             break
 
 
-def _stop_workers(workers):
+def _stop_workers(workers, *, deadline=None):
     """Bounded controller-side group termination and join, not remote proof."""
     end = time.monotonic() + _WORKER_GRACE
+    if deadline is not None:
+        end = min(end, deadline)
     try:
         for sig, until in ((signal.SIGTERM, min(end, time.monotonic() + 1.25)), (signal.SIGKILL, end)):
             for worker in workers:

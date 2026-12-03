@@ -1182,3 +1182,89 @@ qualification. Q2-B requires separate Owner authorization and actual vendor
 before-connect, independent termination, exact scope and side-effect evidence;
 no Live Gate, Production, original `_run`, Cache exemption or release QA PASS
 is implied by this engineering slice.
+
+## AC-TQ-R2 / NATIVE-TRANSPORT (Issue #8)
+
+The approved native path is separate from the strict synthetic T1-T2c path.
+`_NativePlatformContext` uses the same one-time native Inventory/Variable
+Manager and frozen scope/flag projection. Its private, one-use
+`_execute_native_platform` entry dispatches only the canonical collection's
+`pqc_platform_acquire` module (metadata and, when the existing Platform
+eligibility predicate permits, the two fixed release RPM stages). No public
+execution switch, external task/registry, arbitrary argument, new evidence
+source kind, or Store/CLI change is introduced. The legacy restricted
+connection and producer registry remain hard-denied/empty.
+
+- The native option resolver, normal Action, SSH Connection and native
+  WorkerProcess perform task setup, packaging, module transfer and execution.
+  Controller-side code binds the selected task/host, canonical module and
+  helper source, effective connection/shell options, source closure and
+  fixed stage before dispatch. A private bounded result slot accepts only
+  the matching native task completion and validated typed module receipt;
+  it does not synthesize an independent legacy `_StageCompletion`.
+- Whole-batch preflight resolves effective `INTERPRETER_PYTHON` and
+  `INTERPRETER_PYTHON_FALLBACK` with Ansible's ConfigManager, preserving its
+  inventory/config/environment/default precedence. Every host's interpreter,
+  ordered fallback and cached interpreter fact are bound to the worker and
+  rechecked at actual native discovery/module packaging. The four native auto
+  modes and explicit literal absolute Python paths remain supported. Fallback
+  is a nonempty list of at most 64 literal Python executable paths or names
+  (4096 characters per candidate, 16384 total); relative paths, traversal,
+  non-Python executables, templates, shell syntax and non-string items fail
+  before dispatch. Bare candidate names may resolve to matching absolute
+  basenames. The actual native bootstrap response and selected interpreter
+  are checked before consumption, including 2.18's intermediate Python distro
+  probe and the final module shebang. A valid empty discovery retains Ansible's
+  own `/usr/bin/python3` fallback; invalid or drifted discovery is not used.
+  Discovery already started is not a no-dispatch or clean-remote receipt;
+  rejected post-start results retain cleanup uncertainty and sticky stop.
+- Installed, administrator-approved SSH configuration, legal enterprise
+  authentication (including the admitted SSSD proxy form), and approved
+  hops are trusted according to AC-TQ-R2. Vendor/ELF/RPM qualification and
+  independent proof of every SSSD operation are not prerequisites for this
+  new path. Existing supported literal/config closure restrictions and
+  the private config snapshot still apply. Unknown/changed host keys must
+  fail, prompts/extra privilege/agent/general forwarding and mux reuse are
+  forbidden, and no original configuration is modified. Legitimate service
+  IPC/cache updates and normal private module transfer are not asserted to
+  be independently qualified. SSH/SFTP/SCP use fixed installed executable
+  paths and the same checked snapshot/route. The native transport explicitly
+  chooses SFTP for the default smart transfer setting (no fallback retries);
+  explicit sftp/scp/piped settings are retained when their arguments fit the
+  fixed connection contract. Incompatible subsystem-specific arguments are
+  rejected rather than silently sent to a different destination. Existing
+  admin-managed paths and key references are not read as credential data.
+- Native SSH timeout is 15 seconds, reconnect retries zero, one native
+  connection attempt per operation. It is not an aggregate 15-second SSH
+  chain guarantee. Each module stage has a 76-second absolute controller
+  wall-clock bound, including preparation, transfer, authentication, result
+  handling and local cleanup, reserving the final two seconds. The earlier
+  host/run horizon wins. The module's existing bounded remote helper retains
+  its 30-second limit, including cleanup. The former strict fixture's
+  15/30/31-second contract and independent cleanup proof remain unchanged.
+  The new path conservatively dispatches one native worker at a time within
+  the existing 10-host, forks<=2, serial=2 cap and original host/run budgets.
+  Worker-local result size is bounded; native child subprocesses must remain
+  within the owned worker group (no new session or arbitrary shell launch).
+- A returned, validated clean module receipt may record an ordinary failure
+  and allow the next selected host; no worker exit alone or remote Boolean
+  supplies a successful native result. Invalid/missing results after a
+  possible dispatch, uncertain cleanup, and cancellation/timeout after
+  dispatch stop further unsafe dispatch; accepted earlier snapshots remain.
+  Observed cancellation takes run-level priority (`reason_code=INTERRUPTED`,
+  exit 7) even if another host is not attempted or final local cleanup fails.
+  The existing ERROR/PARTIAL coverage state, affected host cleanup reason,
+  shared cleanup-denial latch and accepted snapshots remain independent of
+  that exit code; an interruption is never proof of cleanup.
+  The native internal return carries a run identity and per-target bounded
+  Platform snapshot/terminal result, not a public legacy manifest or a
+  completed full scan. Only the actual selected worker/stage may populate
+  its one-time result slot. Raw native diagnostics, connection vars, and
+  private paths are not returned.
+- The 2.19.11 native runtime and the 2.18.3 script inventory/WorkerProcess
+  adapter branches are explicit. 2.18.3 is not claimed verified merely by
+  code inspection. Actual controller, installation, enterprise SSH,
+  credentials, remote execution/termination and OL9.7/9.8/9.9 support are
+  NOT_TESTED until the fixed candidate receives authorized #28 release QA.
+  The new engineering tests substitute only isolated synthetic I/O, not
+  the native executor. Historical Q2-B NOT_RUN/BLOCKED is not changed to PASS.
