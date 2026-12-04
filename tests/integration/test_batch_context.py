@@ -4259,3 +4259,470 @@ def test_native_transport_a2_joined_proof(native, monkeypatch, fault):
     assert a['records'][0]['reason_code'] == 'COMMAND_OK'
     assert a['records'][1]['reason_code'] == 'REMOTE_CLEANUP_UNCONFIRMED' and a['records'][1]['snapshot'] is None
     assert b['host_state'] == 'NOT_ATTEMPTED' and not b['records'] and not b['native_receipts']
+
+
+@pytest.mark.parametrize('mode', ['all', 'large', 'disabled', 'unknown', 'outside', 'ssh-halt-timeout',
+    'policy-ordinary-reader', 'cancel-platform', 'cancel-accepted', 'cancel-last', 'guard',
+    'start-uncertain', 'no-io', 'bad-callback', 'unknown-cleanup', 'unknown-cancel', 'deadline',
+    'policy-no-timeout', 'policy-sbin', 'cert-gap', 'cert-unavailable', 'cert-ordinary',
+    'ordinary-platform', 'ordinary-rpm', 'mixed', 'source-drift', 'rule-file-drift'])
+def test_native_transport_b1_lifecycle(native, monkeypatch, mode):
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    import signal
+    source, calls, request, cfg, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    flags = _a1_flags(*(() if mode == 'disabled' else (br.POLICY_FLAG, br.CERT_FLAG) if mode == 'mixed' else
+                      (br.PACKAGES, br.SSL, br.POLICY_FLAG, br.SSHD, br.KEYS, br.CERT_FLAG)))
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True)
+    ctx = nb._NativeCollectorA2Context(source(overrides={A: dict(common, **flags),
+        B: dict(common, **_a1_flags())}), request())
+    original = cfg.read_bytes()
+    sessions = []
+    init = nt._B1Session.__init__
+    def capture(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        sessions.append(self)
+    monkeypatch.setattr(nt._B1Session, '__init__', capture)
+    def io(original_run, argv, in_data, *args, **kwargs):
+        assert argv[0] == b'/usr/bin/ssh' and b'StrictHostKeyChecking=yes' in argv
+        assert b'ControlMaster=no' in argv and b'ConnectionAttempts=1' in argv
+        assert b'a-address.example.invalid' in argv
+        producer, stage = _a1_packaged(in_data, nt, a2=True)
+        with marker.open('a') as stream:
+            stream.write(json.dumps([producer, stage])+'\n')
+        selected = ('unknown-cleanup' if mode in ('unknown-cleanup', 'unknown-cancel') and producer == br.CERT
+                    else mode if mode in ('large', 'unknown', 'outside', 'ssh-halt-timeout', 'policy-ordinary-reader',
+                        'policy-no-timeout', 'policy-sbin', 'cert-gap', 'cert-unavailable', 'cert-ordinary') else 'all')
+        if producer == br.PLATFORM and ((mode == 'ordinary-platform' and stage == 'metadata') or
+                (mode == 'ordinary-rpm' and stage == nt.STAGES[1])):
+            r = _a1_receipt(nt, producer, stage, failure='ordinary')
+        else:
+            r = _a2_receipt(nt, producer, stage, selected)
+        return 0, json.dumps(dict(changed=False, invocation={'module_args':{'stage':stage}}, receipt=r)).encode(), b''
+    monkeypatch.setattr(nt, '_native_io', io)
+    commit = nt._B1Session.commit
+    def committed(self, name, record, cancelled):
+        answer = commit(self, name, record, cancelled)
+        if answer and ((mode in ('cancel-platform', 'deadline') and record['producer_id'] == br.PLATFORM)
+                       or (mode == 'cancel-last' and record['producer_id'] == br.CERT)):
+            if mode == 'deadline':
+                raise nb._Deadline()
+            os.kill(os.getpid(), signal.SIGTERM)
+        return answer
+    monkeypatch.setattr(nt._B1Session, 'commit', committed)
+    accept = nt._B1Session.accept
+    def accepted(self, name, proof, receipt):
+        accept(self, name, proof, receipt)
+        if mode == 'cancel-accepted' and proof.producer_id == br.PLATFORM and proof.stage == nt.STAGES[-1]:
+            os.kill(os.getpid(), signal.SIGTERM)
+    monkeypatch.setattr(nt._B1Session, 'accept', accepted)
+    if mode == 'source-drift':
+        identity = nt._file_identity
+        def drift(path):
+            value = identity(path)
+            if path == nt._CERT.path and marker.exists():
+                return value[0], b'\0' * 32
+            return value
+        monkeypatch.setattr(nt, '_file_identity', drift)
+    if mode == 'rule-file-drift':
+        # Read the one approved source once. A second read would return
+        # different bytes; neither host projection may reread it.
+        rules_path = nb.ROOT / 'config/assessment_rules.yml'
+        original_open = Path.open
+        reads = []
+        def guarded_open(path, *args, **kwargs):
+            if path == rules_path:
+                reads.append(path)
+                assert len(reads) == 1
+            return original_open(path, *args, **kwargs)
+        monkeypatch.setattr(Path, 'open', guarded_open)
+    if mode == 'guard':
+        prepare = nt._prepare
+        def denied(*a, **kw):
+            if sessions:
+                raise nb.Denied(3, 'GUARD_REJECTED')
+            return prepare(*a, **kw)
+        monkeypatch.setattr(nt, '_prepare', denied)
+    if mode == 'start-uncertain':
+        worker = nt._worker
+        def uncertain(*a, **kw):
+            instance = worker(*a, **kw)
+            def failed():
+                raise OSError('synthetic start uncertainty')
+            instance.start = failed
+            return instance
+        monkeypatch.setattr(nt, '_worker', uncertain)
+    if mode == 'no-io':
+        def denied_worker(*a, **kw):
+            raise nb.Denied(3, 'GUARD_REJECTED')
+        monkeypatch.setattr(nt, '_install_worker_guard', denied_worker)
+    if mode == 'bad-callback':
+        send = nt._ResultSlot.send_task_result
+        def invalid(slot, *args, **kwargs):
+            raw = args[0]
+            wire = raw.as_wire_task_result()
+            fields = dict(wire.task_fields)
+            del fields['action']
+            return send(slot, type(raw)(host=raw.host, task=raw.task, return_data=wire.return_data,
+                                        task_fields=fields))
+        monkeypatch.setattr(nt._ResultSlot, 'send_task_result', invalid)
+    if mode == 'unknown-cancel':
+        stage = nt._stage
+        def cancellation(*a, **kw):
+            result = stage(*a, **kw)
+            if result[0] == 'REMOTE_CLEANUP_UNCONFIRMED':
+                os.kill(os.getpid(), signal.SIGTERM)
+            return result
+        monkeypatch.setattr(nt, '_stage', cancellation)
+    rc, result = nb._execute_native_collectors_b1(ctx)
+    assert len(sessions) == 1 and sessions[0].finished
+    sessions[0].validate(result, rc)
+    assert calls() == [['--list']] and cfg.read_bytes() == original
+    run = result['run_facts']; row, other = result['hosts']
+    facts = row['facts']; records = row['prefix']['records']; stages = facts['stages']
+    assert [r['terminal']['target_id'] for r in result['hosts']] == [A, B]
+    assert not other['terminal']['attempted'] and not other['prefix']['records']
+    assert not other['evidence']['collections']
+    assert row['evidence']['run']['source']['source_kind'] == 'NATIVE_COLLECTOR'
+    assert row['evidence']['run']['source']['origin_ref'] == 'i2-native-a2'
+    assert all(c['source']['source_kind'] == 'NATIVE_COLLECTOR' for c in row['evidence']['collections'])
+    trace = [tuple(json.loads(s)) for s in marker.read_text().splitlines()] if marker.exists() else []
+    assert trace == [(s['producer_id'], s['stage']) for s in stages if s['io_state'] == 'ENTERED']
+    if mode in ('all', 'large'):
+        assert [r['producer_id'] for r in records] == list(br.PRODUCERS)
+        assert len(stages) == 16 and len(trace) == 15
+        assert sum(s['receipt_sha256'] is not None for s in stages) == 15
+        assert all(s['record_index'] is not None for s in stages if s['receipt_sha256'])
+    elif mode == 'disabled':
+        assert rc == 6 and not stages and not records and not trace
+        assert not row['terminal']['attempted']
+    elif mode in ('cancel-platform', 'deadline'):
+        assert rc == (7 if mode == 'cancel-platform' else 6)
+        assert [r['producer_id'] for r in records] == [br.PLATFORM]
+        assert row['evidence']['collections'] and len(trace) == 3
+    elif mode == 'cancel-accepted':
+        assert rc == 7 and not records and not row['evidence']['collections']
+        assert sum(s['receipt_sha256'] is not None for s in stages) == 3
+        assert all(s['record_index'] is None for s in stages)
+    elif mode == 'cancel-last':
+        assert rc == 7 and len(records) == 5 and row['terminal']['host_state'] != 'COMPLETE'
+    elif mode == 'guard':
+        assert rc == 6 and not trace and not records and not row['terminal']['attempted']
+        assert stages[0]['start_state'] == 'NOT_STARTED'
+    elif mode == 'start-uncertain':
+        assert rc == 6 and not trace and not records and row['terminal']['attempted']
+        assert stages[0]['start_state'] == 'START_UNCERTAIN' and run['cleanup_unconfirmed']
+    elif mode == 'no-io':
+        assert rc == 6 and not trace and not records and row['terminal']['attempted']
+        assert stages[0]['start_state'] == 'STARTED' and stages[0]['io_state'] == 'NOT_ENTERED'
+    elif mode == 'bad-callback':
+        assert rc == 6 and len(trace) == 1 and not records and run['cleanup_unconfirmed']
+        assert stages[0]['receipt_sha256'] is None
+    elif mode in ('unknown-cleanup', 'unknown-cancel'):
+        assert rc == (7 if mode == 'unknown-cancel' else 6) and run['cleanup_unconfirmed']
+        assert len(records) == 4 and facts['cleanup_unconfirmed']
+    elif mode == 'ssh-halt-timeout':
+        assert facts['ssh_local_halt'] and not any(p == br.CERT for p, _ in trace)
+    elif mode in ('unknown', 'outside'):
+        assert len(records) == 5 and len(trace) == 1 and row['terminal']['host_state'] != 'COMPLETE'
+    if mode == 'ordinary-platform':
+        assert len(records) == 1 and records[0]['snapshot'] is None and not row['evidence']['collections']
+        assert stages[0]['receipt_sha256'] and stages[0]['record_index'] == 0
+    elif mode == 'ordinary-rpm':
+        assert len(records) == 5 and records[0]['snapshot']['rpms'][nt.platform.PACKAGES[0]]['state'] == 'ERROR'
+        assert row['terminal']['host_state'] != 'COMPLETE'
+    elif mode == 'policy-no-timeout':
+        assert not any(p == br.POLICY for p, _ in trace)
+        assert records[2]['snapshot'] == br._policy_timeout_gap()
+    elif mode == 'policy-sbin':
+        assert (br.POLICY, 'show-sbin') in trace and (br.POLICY, 'show-bin') not in trace
+    elif mode == 'cert-gap':
+        assert not any(p == br.CERT for p, _ in trace) and records[-1]['reason_code'] == 'P1_TOOL_GAP'
+    elif mode == 'cert-unavailable':
+        assert records[-1]['reason_code'] == 'TOOL_UNAVAILABLE' and stages[-1]['record_index'] == 4
+    elif mode == 'cert-ordinary':
+        assert records[-1]['reason_code'] == 'COMMAND_FAILED' and records[-1]['snapshot'] is None
+        assert stages[-1]['receipt_sha256'] and stages[-1]['record_index'] == 4
+    elif mode == 'mixed':
+        assert [r['producer_id'] for r in records] == [br.PLATFORM, br.POLICY, br.CERT]
+    elif mode == 'source-drift':
+        assert rc == 6 and not records and len(trace) == 1
+        assert run['cleanup_unconfirmed'] and stages[0]['receipt_sha256'] is None
+    elif mode == 'rule-file-drift':
+        assert len(reads) == 1 and len(records) == 5
+    if mode.startswith('cancel') or mode == 'unknown-cancel':
+        assert run['interrupted'] is True and run['stop_reason'] == 'INTERRUPTED'
+    with pytest.raises(nb.Denied):
+        nb._execute_native_collectors_b1(ctx)
+
+
+@pytest.mark.parametrize('mode', ['normal', 'last-host-cancel', 'run-final-cancel', 'run-final-cleanup'])
+def test_native_transport_b1_multi_host_terminal(native, monkeypatch, mode):
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    import signal
+    from types import SimpleNamespace
+    source, calls, request, cfg, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    flags = _a1_flags(br.PACKAGES)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True, **flags)
+    # Fixed run_id makes the ordered snapshots comparable across legal stops.
+    ctx = nb._NativeCollectorA2Context(source(overrides={A: common, B: common}),
+                                       request(pqc_run_id='b1-two-hosts'))
+    def io(original, argv, in_data, *args, **kwargs):
+        producer, stage = _a1_packaged(in_data, nt, a2=True)
+        target = A if b'a-address.example.invalid' in argv else B
+        with marker.open('a') as out:
+            out.write(json.dumps([target, producer, stage])+'\n')
+        receipt = _a2_receipt(nt, producer, stage)
+        return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': stage}}, receipt=receipt)).encode(), b''
+    monkeypatch.setattr(nt, '_native_io', io)
+    if mode == 'last-host-cancel':
+        original_commit = nt._B1Session.commit
+        def commit(self, name, record, cancelled):
+            result = original_commit(self, name, record, cancelled)
+            if result and name == B and record['producer_id'] == br.OPENSSL:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return result
+        monkeypatch.setattr(nt._B1Session, 'commit', commit)
+    if mode.startswith('run-final'):
+        original = nt.ctypes.CDLL(None, use_errno=True)
+        changes = []
+        def prctl(op, *args):
+            result = original.prctl(op, *args)
+            if op == 36:
+                changes.append(op)
+                if len(changes) == 2:
+                    assert result == 0  # actual restoration completed
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    return -1 if mode == 'run-final-cleanup' else result
+            return result
+        monkeypatch.setattr(nt, 'ctypes', SimpleNamespace(CDLL=lambda *a, **k: SimpleNamespace(prctl=prctl),
+            c_int=nt.ctypes.c_int, byref=nt.ctypes.byref))
+    rc, result = nb._execute_native_collectors_b1(ctx)
+    run, first, last = result['run_facts'], *result['hosts']
+    assert calls() == [['--list']]
+    assert all(len(r['prefix']['records']) == 2 and r['terminal']['attempted'] for r in (first, last))
+    # Equal complete record sequences (same typed payloads, different times
+    # and target bindings) still admit distinct terminal dispositions.
+    assert [{k:v for k,v in r.items() if k != 'observed_at'} for r in first['prefix']['records']] == [
+        {k:v for k,v in r.items() if k != 'observed_at'} for r in last['prefix']['records']]
+    assert first['terminal']['host_state'] == 'COMPLETE'
+    assert first['facts']['stop_reason'] is None and first['evidence']['collections']
+    if mode == 'normal':
+        assert rc == 0 and result['manifest']['run_state'] == 'COMPLETE'
+    else:
+        assert rc == 7 and run['interrupted'] and run['stop_reason'] == 'INTERRUPTED'
+        assert result['manifest']['run_state'] != 'COMPLETE'
+    assert run['cleanup_unconfirmed'] == (mode == 'run-final-cleanup')
+    assert last['terminal']['host_state'] == ('ERROR' if mode == 'last-host-cancel' else 'COMPLETE')
+    assert len(marker.read_text().splitlines()) == 2 * (len(nt.STAGES) + len(br._openssl_plan(flags)))
+
+
+def test_native_transport_b1_facts_capacity_and_substitution(native, monkeypatch):
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    import copy
+    source, calls, request, cfg, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    flags = _a1_flags(br.PACKAGES, br.SSL, br.POLICY_FLAG, br.SSHD, br.KEYS, br.CERT_FLAG)
+    # Ten targets at the actual frozen host cap, first with the full plan;
+    # nine disabled still require their own genuine empty-prefix facts.
+    names = ['node-%02d.example.invalid' % i for i in range(10)]
+    raw = {'all': {'vars': {'ansible_user': 'dummy', 'ansible_connection': 'ssh',
+                'ansible_python_interpreter': '/usr/bin/python3', 'ansible_pipelining': True,
+                'ansible_ssh_args': f'-F {cfg} -o ControlMaster=no -o ControlPath=none',
+                'ansible_ssh_common_args': '-o ProxyJump=jump.example.invalid'}},
+           'pqc_targets': {'hosts': names}, '_meta': {'hostvars': {n: (flags if i == 0 else _a1_flags())
+                                                                  for i,n in enumerate(names)}}}
+    path = cfg.with_name('ten-provider')
+    path.write_text(f'#!{sys.executable}\nimport json, sys\nassert sys.argv[1:]==["--list"]\nprint(json.dumps({raw!r}))\n')
+    path.chmod(0o700)
+    ctx = nb._NativeCollectorA2Context(str(path), request(pqc_max_hosts=10))
+    sessions = []
+    init = nt._B1Session.__init__
+    def capture(self, *a, **k):
+        init(self, *a, **k); sessions.append(self)
+    monkeypatch.setattr(nt._B1Session, '__init__', capture)
+    def io(original, argv, in_data, *args, **kwargs):
+        assert os.fsencode(names[0]) in argv
+        producer, stage = _a1_packaged(in_data, nt, a2=True)
+        receipt = _a2_receipt(nt, producer, stage, 'large')
+        return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': stage}}, receipt=receipt)).encode(), b''
+    monkeypatch.setattr(nt, '_native_io', io)
+    rc, result = nb._execute_native_collectors_b1(ctx)
+    session, = sessions
+    session.validate(result, rc)
+    run, hosts = result['run_facts'], result['hosts']
+    assert len(hosts) == len(run['host_facts_sha256s']) == 10
+    assert [r['terminal']['target_id'] for r in hosts] == names
+    host = hosts[0]; stages = host['facts']['stages']; prefix = host['prefix']
+    assert len(stages) == 16 and sum(s['start_state'] == 'STARTED' for s in stages) == 15
+    assert len(br.wire_bytes(run)) <= 4096
+    assert all(len(br.wire_bytes(r['facts'])) <= 16384 for r in hosts)
+    assert len(br.wire_bytes(run)) + sum(len(br.wire_bytes(r['facts'])) for r in hosts) <= 164*1024
+    assert all(not r['terminal']['attempted'] and not r['evidence']['collections'] for r in hosts[1:])
+    env = br._native_prefix_envelope(prefix, result['run_id'], names[0], flags)
+    assert max(len(br.wire_bytes(prefix)), len(br.wire_bytes(env))) <= 1048576
+    assert len(br.evidence._encode(host['evidence'])) <= 32*1024*1024
+    assert len(br.wire_bytes(prefix['records'][-1]['snapshot'])) == 196608
+    # Recomputed hashes are not authority. Compare to the parent journal
+    # even if an untrusted replacement is syntactically valid.
+    def rejected(change):
+        value = copy.deepcopy(result)
+        change(value)
+        with pytest.raises((nb.Denied, br.BridgeError, br.evidence.EvidenceError)):
+            session.validate(value, rc)
+    rejected(lambda v: v['scope']['flags'][names[0]].update({br.PACKAGES:False}))
+    rejected(lambda v: v['run_facts'].update(rules_sha256='0'*64))
+    rejected(lambda v: v['run_facts'].update(finished_at=run['started_at']))
+    rejected(lambda v: v['run_facts'].update(interrupted=True, stop_reason='INTERRUPTED'))
+    rejected(lambda v: v['run_facts']['host_facts_sha256s'].append('0'*64))
+    rejected(lambda v: v['hosts'][0]['prefix']['records'].pop())
+    rejected(lambda v: v['hosts'][0]['prefix'].update(target_id=names[1]))
+    rejected(lambda v: v['hosts'][0]['facts'].update(cleanup_unconfirmed=True))
+    rejected(lambda v: v['hosts'][0]['facts']['stages'][0].update(receipt_sha256='0'*64))
+    rejected(lambda v: v['hosts'][0]['facts']['stages'][0].update(task_uuid=stages[1]['task_uuid']))
+    rejected(lambda v: v['hosts'][0]['terminal'].update(
+        host_state='COMPLETE' if host['terminal']['host_state'] != 'COMPLETE' else 'ERROR'))
+    rejected(lambda v: v['hosts'][0]['evidence']['run']['source'].update(source_kind='SYNTHETIC'))
+    rejected(lambda v: v['hosts'][0]['companions'].clear())
+    rejected(lambda v: v['hosts'][0]['outcomes'].reverse())
+    rejected(lambda v: v['manifest'].update(reason_code='COMPLETE'))
+    def forged(v):
+        h = v['hosts'][0]
+        h['prefix']['records'].pop()
+        h['facts']['prefix_sha256'] = nt._b1_sha(h['prefix'])
+        h['facts']['stop_reason'] = 'INTERRUPTED'
+        v['run_facts']['host_facts_sha256s'][0] = nt._b1_sha(h['facts'])
+    rejected(forged)
+    with pytest.raises(nb.Denied):
+        br._normalize_native_prefix(prefix, result['run_id'], names[0], flags, run['started_at'],
+                                    session.rules, host['facts'])
+    with pytest.raises(nb.Denied):
+        session.begin(ctx, result['run_id'], names[0], br.PLATFORM, 'metadata')
+    # Pure closed-validator negatives; core acquisition above is not mocked.
+    for fault in ('extra', 'order', 'uuid', 'index', 'start', 'io', 'cleanup', 'count', 'sixteen-started'):
+        altered = copy.deepcopy(stages)
+        if fault == 'extra': altered[0]['argv'] = []
+        elif fault == 'order': altered[0], altered[1] = altered[1], altered[0]
+        elif fault == 'uuid': altered[1]['task_uuid'] = altered[0]['task_uuid']
+        elif fault == 'index': altered[0]['record_index'] = -1
+        elif fault == 'start': altered[0]['start_state'] = 'START_UNCERTAIN'
+        elif fault == 'io': altered[0]['io_state'] = 'NOT_ENTERED'
+        elif fault == 'cleanup': altered[0]['remote_cleanup'] = 'UNCONFIRMED'
+        elif fault == 'count': altered.append(copy.deepcopy(altered[-1]))
+        else:
+            row = next(r for r in altered if r['start_state'] == 'NOT_STARTED')
+            row.update(start_state='STARTED', io_state='ENTERED', local_cleanup='CONFIRMED',
+                       remote_cleanup='CONFIRMED', reason_code='COMMAND_OK',
+                       task_uuid='f'*8+'-'+'f'*4+'-'+'f'*4+'-'+'f'*4+'-'+'f'*12,
+                       receipt_sha256='0'*64, record_index=2)
+        with pytest.raises(nb.Denied):
+            nt._b1_validate_stages(altered, session.plans[names[0]], prefix['records'], set())
+    too_large = copy.deepcopy(prefix)
+    too_large['records'][-1]['snapshot'] = _a2_sized_cert(196609)
+    with pytest.raises(br.BridgeError):
+        br._native_prefix_envelope(too_large, result['run_id'], names[0], flags)
+    too_large['records'][-1]['snapshot'] = {'over': 'x'*1048576}
+    with pytest.raises(br.BridgeError, match='HANDOFF_SIZE_LIMIT'):
+        br._native_prefix_envelope(too_large, result['run_id'], names[0], flags)
+    with pytest.raises(br.evidence.EvidenceError):
+        br.evidence._encode({'oversize': 'x'*(32*1024*1024)})
+
+
+@pytest.mark.parametrize('mode', ['cancel', 'deadline', 'ordinary', 'unknown-cleanup'])
+def test_native_transport_b1_selected_later_host(native, monkeypatch, mode):
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    import signal
+    source, calls, request, cfg, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    flags = _a1_flags(br.PACKAGES)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True, **flags)
+    ctx = nb._NativeCollectorA2Context(source(overrides={A: common, B: common}), request())
+    def io(original, argv, in_data, *args, **kwargs):
+        producer, stage = _a1_packaged(in_data, nt, a2=True)
+        host = A if b'a-address.example.invalid' in argv else B
+        with marker.open('a') as out:
+            out.write(json.dumps([host, producer, stage])+'\n')
+        if host == A and producer == br.OPENSSL and mode == 'unknown-cleanup':
+            receipt = _a2_receipt(nt, producer, stage, 'all')
+            receipt.update(reason_code='REMOTE_CLEANUP_UNCONFIRMED', rc=None, cleanup_confirmed=False, payload=None)
+        elif host == A and mode == 'ordinary' and producer == br.PLATFORM and stage == 'metadata':
+            receipt = _a1_receipt(nt, producer, stage, failure='ordinary')
+        else:
+            receipt = _a2_receipt(nt, producer, stage)
+        return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': stage}}, receipt=receipt)).encode(), b''
+    monkeypatch.setattr(nt, '_native_io', io)
+    commit = nt._B1Session.commit
+    def boundary(self, host, record, cancelled):
+        answer = commit(self, host, record, cancelled)
+        if answer and host == A and record['producer_id'] == br.PLATFORM:
+            if mode == 'cancel': os.kill(os.getpid(), signal.SIGTERM)
+            if mode == 'deadline': os.kill(os.getpid(), signal.SIGALRM)
+        return answer
+    monkeypatch.setattr(nt._B1Session, 'commit', boundary)
+    rc, result = nb._execute_native_collectors_b1(ctx)
+    first, later = result['hosts']
+    assert calls() == [['--list']] and all(result['scope']['flags'][B][f] == flags[f] for f in br.FLAGS)
+    trace = [json.loads(x) for x in marker.read_text().splitlines()]
+    if mode == 'ordinary':
+        assert rc == 5 and later['terminal']['host_state'] == 'COMPLETE'
+        assert first['prefix']['records'][0]['snapshot'] is None and any(x[0] == B for x in trace)
+    else:
+        assert rc == (7 if mode == 'cancel' else 6) and first['evidence']['collections']
+        assert [r['producer_id'] for r in first['prefix']['records']] == [br.PLATFORM]
+        assert later['terminal']['host_state'] == 'NOT_ATTEMPTED' and not later['terminal']['attempted']
+        assert not later['prefix']['records'] and not later['evidence']['collections']
+        assert all(x[0] == A for x in trace)
+        assert result['run_facts']['cleanup_unconfirmed'] == (mode == 'unknown-cleanup')
+
+
+def test_native_transport_b1_identical_prefix_terminal_and_missing_stop(native, monkeypatch):
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    import copy
+    import signal
+    source, calls, request, cfg, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    flags = _a1_flags(br.PACKAGES)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True, **flags)
+    path = Path(source(overrides={A: common, B: dict(common, **_a1_flags())}))
+    fixed = '2026-12-04T00:00:00.000000Z'
+    monkeypatch.setattr(br, 'stamp', lambda: fixed)
+    def io(original, argv, in_data, *args, **kwargs):
+        producer, stage = _a1_packaged(in_data, nt, a2=True)
+        receipt = _a2_receipt(nt, producer, stage)
+        return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': stage}}, receipt=receipt)).encode(), b''
+    monkeypatch.setattr(nt, '_native_io', io)
+    project = br._normalize_native_prefix
+    rejected = []
+    def grammar(prefix, run_id, target, flags, started_at, rules, facts):
+        if target == A and len(prefix['records']) == 2:
+            # Pure validator negative in an active scheduler. Remove only a
+            # real committed suffix and do not supply a legal terminal fact.
+            short = copy.deepcopy(prefix); short['records'].pop()
+            altered = dict(facts, stop_reason=None, prefix_sha256=nt._b1_sha(short))
+            token = nt._B1_PROJECTION.set((short, altered, flags, rules, started_at))
+            try:
+                with pytest.raises(br.BridgeError, match='MISSING_PRODUCER_RESULT'):
+                    project(short, run_id, target, flags, started_at, rules, altered)
+                rejected.append(True)
+            finally:
+                nt._B1_PROJECTION.reset(token)
+        return project(prefix, run_id, target, flags, started_at, rules, facts)
+    monkeypatch.setattr(br, '_normalize_native_prefix', grammar)
+    req = request(pqc_run_id='b1-identical')
+    rc, first = nb._execute_native_collectors_b1(nb._NativeCollectorA2Context(str(path), req))
+    assert rc == 5 and first['hosts'][0]['terminal']['host_state'] == 'COMPLETE'
+    new_path = path.with_name('second-provider')
+    old_trace = path.with_name('trace'); new_trace = path.with_name('second-trace')
+    new_path.write_text(path.read_text().replace(repr(str(old_trace)), repr(str(new_trace))))
+    new_path.chmod(0o700)
+    finish = nt._B1Session.finish
+    def late(self, stop, cancelled, cleanup):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return finish(self, stop, cancelled, cleanup)
+    monkeypatch.setattr(nt._B1Session, 'finish', late)
+    rc, second = nb._execute_native_collectors_b1(nb._NativeCollectorA2Context(str(new_path), req))
+    assert rc == 7 and second['run_facts']['interrupted'] and len(rejected) == 2
+    assert br.wire_bytes(first['hosts'][0]['prefix']) == br.wire_bytes(second['hosts'][0]['prefix'])
+    assert first['hosts'][0]['terminal'] == second['hosts'][0]['terminal']
+    assert first['manifest']['reason_code'] != second['manifest']['reason_code'] == 'INTERRUPTED'

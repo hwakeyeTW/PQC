@@ -654,3 +654,86 @@ managed-host qualification. Native Evidence/Store binding (B), the public
 entry (ENTRY), actual Controller/Oracle Linux/SSH behavior and formal QA
 remain separate. Public live scanning, Production, Active and native SSH Q/T
 remain unavailable in this slice.
+
+## I2-LIVE-CONTRACT-B1: private native lifecycle and Evidence
+
+B1 adds `_execute_native_collectors_b1` for the exact A2 context. The existing
+Platform, A1, A2, strict and synthetic entry points retain their shapes. No
+public live mode, caller-provided registry, source label, serialized facts,
+Store writer or replay authority is introduced. The parent scheduler freezes
+one ordered target/flag/limit/profile scope, rules bytes/version/SHA256 and
+start time. Its private one-shot session alone can admit joined receipts and
+commit records; a hash, matching shape or Native-looking tuple is not a grant.
+The session and projection bindings are parent-only and do not grant a worker
+another dispatch. The original scope, code identity, stage and producer
+budgets, absolute host/run acquisition horizon, callback and cleanup checks
+remain in force. The preflight still denies unsupported input before dispatch.
+
+The original five-field wire v1 envelope and synthetic validator are unchanged.
+The separate private Native Prefix v1 contains exactly
+`native_prefix_version`, `run_id`, `target_id`, `records`. Records retain the
+original six-field typed grammar and order. Both this prefix and its equivalent
+wire-budget view must fit 1 MiB and the original Cert aggregate and producer
+caps. The wire-budget view is not a connection assertion. An empty prefix or a
+short prefix with a validated stop (including the original record stop or SSH
+local halt) is legal. An otherwise incomplete prefix is rejected. Only a
+committed producer record can create its Evidence collections and companions.
+Deterministic eligibility gaps reuse the existing closed gap grammar; they
+are not receipts or successful measurements.
+
+Lifecycle v1 is a bounded private value, not an acquisition token:
+
+- Run: `lifecycle_version`, `run_id`, `scope_sha256`, `rules_version`,
+  `rules_sha256`, `started_at`, `finished_at`, `stop_reason`, `interrupted`,
+  `cleanup_unconfirmed`, `host_facts_sha256s` (in frozen target order).
+- Host: `lifecycle_version`, `run_id`, `target_id`, `scope_sha256`,
+  `rules_sha256`, `prefix_sha256`, `stages`, `stop_reason`, `ssh_local_halt`,
+  `cleanup_unconfirmed`, `sealed_at`, `evidence_sha256`, `companions_sha256`,
+  `outcomes_sha256`, `terminal_sha256`.
+- Stage: `ordinal`, `producer_id`, `stage`, `module`, `start_state`,
+  `io_state`, `local_cleanup`, `remote_cleanup`, `reason_code`, `task_uuid`,
+  `receipt_sha256`, `record_index`. The potential A2 plan is fixed; at most
+  16 potential stages and 15 actual or uncertain worker starts per host.
+  Policy show alternatives remain mutually exclusive.
+
+Start is `NOT_STARTED`, `STARTED` or `START_UNCERTAIN`, from the actual
+Worker.start boundary. I/O is `NOT_ENTERED`, `ENTERED` or `UNKNOWN`, from the
+actual guarded native I/O marker and reliable worker cleanup. It does not
+assert successful remote execution. Each cleanup is `NOT_REQUIRED`,
+`CONFIRMED` or `UNCONFIRMED`. A task UUID does not prove launch. A receipt
+hash requires a joined actual task, checked identity, receipt validator,
+confirmed local/remote cleanup and acquire acceptance. Only a producer
+commit associates the receipts it used with a zero-based record index. No
+raw receipt, callback metadata, command line or connection data is added to
+lifecycle facts. Untouched potential slots are unselected or stopped;
+unknown cleanup and cancellation prevent further dispatch. An interrupted
+stage or producer retains previously committed records, without promoting an
+accepted but uncommitted receipt into Evidence.
+
+Use the canonical ASCII compact sorted bridge encoding for prefix, receipt
+and lifecycle hashes. Raw per-host Evidence 1.1 uses the existing bounded
+UTF-8 canonical encoder (32 MiB); typed companions, ordered outcomes and
+terminal rows are separately bound. The run source is `NATIVE_COLLECTOR`,
+`pqc-producer-bridge` / `1.0.0`, `i2-native-a2`, null input hash. Per-producer
+sources use the existing producer/version and the exact canonical snapshot
+hash. The five existing normalizers create these sources directly, not by
+rewriting synthetic output. Host identity remains RUN_SCOPED. Facts are
+bounded at 4 KiB/run, 16 KiB/host and 164 KiB/batch, with at most ten hosts.
+The existing 1 MiB typed handoff, Cert aggregate and all other caps remain.
+
+Native V2-compatible terminal rows use actual attempted status, the original
+coverage grammar, lifecycle stop facts and accepted record prefix. They do
+not pass through the old synthetic `_host` to upgrade coverage. Platform FULL
+and at least one non-Platform accepted receipt used in a committed record are
+necessary but not sufficient for COMPLETE. SSH remains file-only; confirmed
+host-local halt forbids later Certificate stages on that host, while unknown
+cleanup is sticky across the run. All expected targets are represented,
+including disabled and unattempted hosts. Late cancellation and unknown
+cleanup remain independent; INTERRUPTED / RC7 takes run priority without
+claiming cleanup success or erasing already safely sealed hosts. Normal
+finalization checks the run, host, stage, prefix, raw projections, refs,
+source hashes, terminal and capacity bindings against the same private session.
+
+B1 is in-process only. It does not write the V3 Store, change schemas or
+consumers, or enable the public entry. B2/B3/B4/ENTRY and actual Controller,
+Oracle Linux, SSH, resource and release acceptance remain separate.

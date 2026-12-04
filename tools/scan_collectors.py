@@ -973,13 +973,17 @@ def host_record(run_id, target, state='ERROR', reason='NO_VALID_RESULT'):
                 inventory_authority_id=None, identity_key=target)
 
 
-def document(run_id, started_at, hosts, state='PARTIAL', finished_at=None):
+def _document(run_id, started_at, hosts, source, state='PARTIAL', finished_at=None):
     return dict(schema_version='1.1.0', run=dict(run_id=run_id, run_state=state,
         recorded_at=finished_at or started_at, started_at=started_at, finished_at=finished_at,
-        source=dict(source_kind='SYNTHETIC', producer_id='pqc-producer-bridge', producer_version='1.0.0',
-                    origin_ref='i1a-synthetic', input_sha256=None),
-        expected_host_ids=sorted(h['host_id'] for h in hosts)), hosts=hosts,
+        source=source, expected_host_ids=sorted(h['host_id'] for h in hosts)), hosts=hosts,
         collections=[], assets=[], evidence=[], claims=[], findings=[])
+
+
+def document(run_id, started_at, hosts, state='PARTIAL', finished_at=None):
+    return _document(run_id, started_at, hosts,
+        dict(source_kind='SYNTHETIC', producer_id='pqc-producer-bridge', producer_version='1.0.0',
+             origin_ref='i1a-synthetic', input_sha256=None), state, finished_at)
 
 
 def _source(producer, snapshot):
@@ -1286,6 +1290,50 @@ def normalize_handoff(envelope, run_id, target, flags, started_at, rules, *,
     The optional private context comes only from the trusted staged session,
     never the handoff itself. The legacy synthetic contract is unchanged.
     """
+    return _normalize_records(envelope, run_id, target, flags, started_at, rules,
+        staged_openssl=staged_openssl, staged_policy=staged_policy,
+        staged_ssh=staged_ssh, staged_cert=staged_cert)
+
+
+# B1's native prefix has its own closed shape, not an extension of WIRE_VERSION.
+# It carries no source authority. Only the exact active scheduler commit can
+# enter the native projection below; callers cannot turn this into an adapter.
+def _native_prefix_envelope(prefix, run_id, target, flags):
+    shape(prefix, ('native_prefix_version', 'run_id', 'target_id', 'records'))
+    require(type(prefix['native_prefix_version']) is int and prefix['native_prefix_version'] == 1
+            and prefix['run_id'] == run_id and prefix['target_id'] == target
+            and type(prefix['records']) is list and len(prefix['records']) <= len(requested(flags)))
+    wire_bytes(prefix)
+    # This is a byte-budget and grammar view only, not a connection assertion.
+    envelope = dict(handoff_version=WIRE_VERSION, run_id=run_id, target_id=target,
+                    connection='CONNECTED', records=prefix['records'])
+    wire_bytes(envelope)
+    if flags[CERT_FLAG]:
+        _cert_handoff_budget(envelope)
+    return envelope
+
+
+def _normalize_native_prefix(prefix, run_id, target, flags, started_at, rules, facts):
+    from tools import native_transport
+    native_transport._require_native_projection(prefix, run_id, target, flags, started_at, rules, facts)
+    envelope = _native_prefix_envelope(prefix, run_id, target, flags)
+    return _normalize_records(envelope, run_id, target, flags, started_at, rules,
+        staged_openssl=any(flags[f] for f in (PACKAGES, SSL)), staged_policy=flags[POLICY_FLAG],
+        staged_ssh=any(flags[f] for f in (SSHD, KEYS)), staged_cert=flags[CERT_FLAG],
+        native=(prefix, facts))
+
+
+def _normalize_records(envelope, run_id, target, flags, started_at, rules, *,
+                       staged_openssl=False, staged_policy=False, staged_ssh=False, staged_cert=False,
+                       native=None):
+    if native is not None:
+        from tools import native_transport
+        native_transport._require_native_projection(native[0], run_id, target, flags,
+                                                     started_at, rules, native[1])
+        require(envelope == _native_prefix_envelope(native[0], run_id, target, flags)
+                and staged_openssl == any(flags[f] for f in (PACKAGES, SSL))
+                and staged_policy == flags[POLICY_FLAG]
+                and staged_ssh == any(flags[f] for f in (SSHD, KEYS)) and staged_cert == flags[CERT_FLAG])
     require(type(staged_openssl) is bool and type(staged_policy) is bool and type(staged_ssh) is bool
             and type(staged_cert) is bool)
     require(not staged_cert or (flags[CERT_FLAG] is True
@@ -1301,12 +1349,18 @@ def normalize_handoff(envelope, run_id, target, flags, started_at, rules, *,
             and envelope['run_id'] == run_id and envelope['target_id'] == target)
     connection, records = envelope['connection'], envelope['records']
     required = requested(flags)
-    require(bool(required) and connection in CONNECTIONS and type(records) is list and len(records) <= len(required))
+    require((native is not None or bool(required)) and connection in CONNECTIONS
+            and type(records) is list and len(records) <= len(required))
     assessment.validate_rules(rules)
     host = host_record(run_id, target)
-    doc = document(run_id, started_at, [host])
+    if native is None:
+        doc = document(run_id, started_at, [host])
+    else:
+        doc = _document(run_id, started_at, [host], dict(source_kind='NATIVE_COLLECTOR',
+            producer_id='pqc-producer-bridge', producer_version='1.0.0',
+            origin_ref='i2-native-a2', input_sha256=None))
     outcomes = {f: outcome(f, flags[f], 'NOT_SCANNED', 'STOPPED' if flags[f] else 'DISABLED') for f in FLAGS}
-    outcomes[PLATFORM] = outcome(PLATFORM, True, 'NOT_SCANNED', 'STOPPED')
+    outcomes[PLATFORM] = outcome(PLATFORM, bool(required), 'NOT_SCANNED', 'STOPPED' if required else 'DISABLED')
     companions = {}
     p = 0
     if connection != 'CONNECTED':
@@ -1316,12 +1370,12 @@ def normalize_handoff(envelope, run_id, target, flags, started_at, rules, *,
             if outcomes[f]['requested']:
                 outcomes[f] = outcome(f, True, state, connection)
         return HostProjection(doc, outcomes, companions, p, connection)
-    require(bool(records))
+    require(native is not None or bool(records))
     platform_snapshot = None
     special = None
     stopped = False
     previous_time = evidence._timestamp_key(started_at)
-    now = evidence._timestamp_key(stamp())
+    now = evidence._timestamp_key(stamp() if native is None else native[1]['sealed_at'])
     for index, row in enumerate(records):
         shape(row, ('producer_id', 'observed_at', 'reason_code', 'rc', 'cleanup_confirmed', 'snapshot'))
         producer, observed_at = row['producer_id'], row['observed_at']
@@ -1353,7 +1407,9 @@ def normalize_handoff(envelope, run_id, target, flags, started_at, rules, *,
             if staged_ssh and producer == SSH:
                 _validate_staged_ssh(snapshot, flags, platform_snapshot)
             precheck(producer, snapshot, flags, platform_snapshot, run_id, target, observed_at)
-            source = _source(producer, snapshot)
+            source = (_source(producer, snapshot) if native is None else dict(
+                source_kind='NATIVE_COLLECTOR', producer_id=producer, producer_version=VERSIONS[producer],
+                origin_ref='i2-native-a2', input_sha256=hashlib.sha256(wire_bytes(snapshot)).hexdigest()))
             doc, detail = _normalize(doc, host, producer, snapshot, source, observed_at, rules, flags, platform_snapshot)
             by_flag = _bind(doc, producer, host, snapshot, source, observed_at, detail)
             companions[producer] = detail
@@ -1381,7 +1437,8 @@ def normalize_handoff(envelope, run_id, target, flags, started_at, rules, *,
                 stopped = True
         special = record_stop(row, staged_ssh=staged_ssh)
         stopped = stopped or special is not None or _host_local_stop(row, staged_ssh=staged_ssh)
-    require(stopped or len(records) == len(required), 'MISSING_PRODUCER_RESULT')
+    require(stopped or len(records) == len(required) or
+            (native is not None and native[1]['stop_reason'] is not None), 'MISSING_PRODUCER_RESULT')
     refs = [cid for r in outcomes.values() for cid in r['collection_ids']]
     require(len(refs) == len(set(refs)) == len(doc['collections']) and set(refs) == {c['collection_id'] for c in doc['collections']})
     caps = {PLATFORM: 10, PACKAGES: 2, SSL: 5 + p, POLICY_FLAG: 9, SSHD: 8, KEYS: 1, CERT_FLAG: 3, NGINX: 0, TLS: 0}
