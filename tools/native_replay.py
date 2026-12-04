@@ -151,9 +151,18 @@ def _stage_semantics(facts, plan, records, flags):
         _require(tuple(s['stage'] for s in touched) == selected[:len(touched)]
                  and (prior_open or not touched and record is None)
                  and tuple(accepted) == tuple(touched[:len(accepted)]))
-        for s in accepted:
+        for i, s in enumerate(accepted):
             _require(s['reason_code'] in _RECEIPT_REASONS
                      or producer == bridge.CERT and s['reason_code'] == 'TOOL_UNAVAILABLE')
+            if i + 1 < len(touched):
+                # An accepted predecessor constrains any later touched slot,
+                # even before commit or before the next receipt is accepted.
+                # Do not infer an uncommitted payload or a global stop.
+                if producer == bridge.PLATFORM and s['stage'] == native.STAGES[0]:
+                    _require(s['reason_code'] == 'COMMAND_OK')
+                if producer == bridge.SSH:
+                    _require(bridge._SSH_ORDINARY_FAILURES.get(s['reason_code']) not in
+                             ('TIMEOUT', 'EXECUTION_ERROR'))
         if record is None:
             _require(not any(s['record_index'] is not None for s in own))
             prior_open = False
@@ -247,6 +256,7 @@ def _replay_run(result, rc, *, rules_raw):
                  and type(run['interrupted']) is bool and run['interrupted'] == (stop == 'INTERRUPTED')
                  and type(run['cleanup_unconfirmed']) is bool and (stop is None or stop in batch._FATAL)
                  and (not run['cleanup_unconfirmed'] or stop in _CLEANUP_STOPS | {'INTERRUPTED'})
+                 and (stop not in _CLEANUP_STOPS or run['cleanup_unconfirmed'] is True)
                  and type(hosts) is list and len(hosts) == len(targets)
                  and type(run['host_facts_sha256s']) is list and len(run['host_facts_sha256s']) == len(targets)
                  and all(native._b1_digest(h) for h in run['host_facts_sha256s'])
