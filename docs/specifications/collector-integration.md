@@ -596,3 +596,61 @@ separate work. Native synthetic I/O exercises the controller/worker path and
 canonical packaging without connecting to a managed host. Actual supported
 Controller versions, Oracle Linux hosts, SSH transfer/cleanup and formal
 release acceptance remain subject to the approved QA scope.
+
+## I2-LIVE-CONTRACT-A2: five fixed native collectors
+
+A2 adds only the private `_NativeCollectorA2Context` and
+`_execute_native_collectors_a2` entry. It shares the A1 scheduler, guarded
+TaskExecutor, normal Action, SSH Connection, owned WorkerProcess and joined
+native receipt path. Platform-only, A1, strict and synthetic entries retain
+their existing contracts. No caller-selected module, stage, argument, source
+kind, adapter registry or live/active entry is introduced.
+
+The five descriptors bind the canonical collection module, bounded helper,
+fixed stages and original receipt validator. Their receipt/frame capacities
+(bytes) and per-producer Controller budget (seconds) are:
+
+| Producer | Stages | Receipt / frame | Budget |
+| --- | --- | ---: | ---: |
+| Platform | metadata and eligible release RPMs | 16384 / 32768 | 258 |
+| OpenSSL | selected package and runtime stages | 16384 / 32768 | 182 / 410 / 562 |
+| Crypto Policy | reader and at most one fixed show | 67584 / 131072 | 182 |
+| SSH file-only | config and/or keys | 262243 / 524483 | 106 / 182 |
+| Certificate | system | 196707 / 393411 | 106 |
+
+The whole selected batch is preflighted before dispatch, including both
+possible Policy show tasks. Execution is ordered per host: Platform, OpenSSL,
+Crypto Policy, SSH, Certificate. Only the actual same-host Platform record
+qualifies the dependent plans. Policy chooses bin first, otherwise sbin from
+validated tool metadata, and never retries or falls back after a command
+failure. Missing timeout or show capability produces the existing typed gaps.
+SSH remains file-only; native Q/T are disabled. A confirmed closed SSH local
+TIMEOUT or EXECUTION_ERROR stops later stages and Certificate on that host,
+not other hosts. Certificate keeps the fixed roots, tool qualification,
+public metadata and original capacity limits. Unknown cleanup is not a
+host-local gap and cannot grant another dispatch.
+
+Producer horizons are fixed once within the original host/run limits. The
+maximum selected plan is 15 actual stages and 1290 seconds of producer
+budgets, not a new end-to-end deadline. The 30-second batch guard, 15-second
+SSH plugin timeout, no reconnect, fixed remote helper limits (Policy 30,
+SSH 28, Cert 29 seconds), 76-second Controller stage limit including cleanup,
+and existing scope and safety guards are unchanged.
+
+Every actual stage must return its joined native receipt, with exact run,
+target, unique task UUID, producer, stage and module identity and the actual
+callback action. The shared typed projection helpers do not authorize a
+launch or manufacture a strict completion. A2 validates the original closed
+record grammar and compact handoff capacity, including the existing Cert
+payload/structure/wire bounds (1015808/32768/1048576 bytes). The internal
+terminal validation does not promote the synthetic normalizer's Evidence or
+persist its document. The private native proof list is not duplicated in the
+old handoff envelope. Valid gaps and confirmed ordinary failures are not
+successful acquired observations; previous validated records and receipts
+remain available across a later stop. Cancellation retains RC7.
+
+This is private Controller integration using synthetic native I/O, not a
+managed-host qualification. Native Evidence/Store binding (B), the public
+entry (ENTRY), actual Controller/Oracle Linux/SSH behavior and formal QA
+remain separate. Public live scanning, Production, Active and native SSH Q/T
+remain unavailable in this slice.
