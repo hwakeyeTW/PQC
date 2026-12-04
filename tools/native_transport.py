@@ -880,6 +880,8 @@ class _B1Session:
         self.pending = None
         self.accepted = []  # single actual receipt references until record commit
         self.sealed = {}
+        # Accepted remote interruption is independent of Controller signals.
+        self.run_interrupted = False
         self.finished = False
         self.run_digest = None
 
@@ -908,7 +910,8 @@ class _B1Session:
     def begin(self, ctx, run_id, name, producer, stage):
         self.active()
         self.check_frozen()
-        _require(not self.finished and ctx is self.ctx and run_id == self.run_id
+        _require(not self.finished and not self.run_interrupted
+                 and ctx is self.ctx and run_id == self.run_id
                  and name not in self.sealed and self.pending is None
                  and batch._native_b1_scope(ctx, {n: ctx._decisions[n]['requested_flags']
                      for n in ctx._targets}) == self.scope, 'INVALID_NATIVE_RESULT')
@@ -966,6 +969,8 @@ class _B1Session:
                 raise batch._Deadline()
             fact.update(receipt_sha256=digest, remote_cleanup='CONFIRMED', reason_code=receipt['reason_code'])
             self.accepted.append((name, fact, proof))
+            if receipt['reason_code'] == 'INTERRUPTED':
+                self.run_interrupted = True
             self.pending = None
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -1177,7 +1182,7 @@ class _B1Session:
         if cleanup and stop not in ('REMOTE_CLEANUP_UNCONFIRMED', 'CONTROLLER_CLEANUP_UNCONFIRMED'):
             stop = 'REMOTE_CLEANUP_UNCONFIRMED'
         while True:
-            interrupted = cancelled()
+            interrupted = self.run_interrupted or cancelled()
             reason = 'INTERRUPTED' if interrupted else stop
             rc, manifest = batch._native_b1_manifest(self.scope, [r['terminal'] for r in rows], reason)
             facts = dict(lifecycle_version=1, run_id=self.run_id, scope_sha256=self.scope_sha,
@@ -1406,6 +1411,7 @@ def _collect_a1_host(ctx, run_id, name, row, plan, expected, identity, end, canc
 
     def acquire(producer, stage):
         remaining()
+        _require(session is None or not session.run_interrupted, 'INVALID_NATIVE_RESULT')
         if a2:
             _require(stage in planned[producer] and (producer, stage) not in acquired
                      and not cancelled() and not batch._remote_poisoned()
@@ -1760,6 +1766,8 @@ def _run(ctx, *, a1, b1=False):
     def cancel(*_):
         nonlocal interrupted
         interrupted = True
+        if session is not None:
+            session.run_interrupted = True
 
     try:
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -1770,7 +1778,7 @@ def _run(ctx, *, a1, b1=False):
             if a1:
                 row.update(records=[], native_receipts=[], requested_flags=flags[name])
             rows.append(row)
-            if interrupted:
+            if interrupted or (session is not None and session.run_interrupted):
                 stop = 'INTERRUPTED'
             elif batch._remote_poisoned() or batch._snapshot_poisoned():
                 stop = 'REMOTE_CLEANUP_UNCONFIRMED'
@@ -1789,6 +1797,14 @@ def _run(ctx, *, a1, b1=False):
                 stop = _collect_a1_host(ctx, run_id, name, row, plans[name], expected[name],
                                         identity, end, lambda: interrupted, used_task_ids, session=session)
                 if session is not None:
+                    # This stop comes from the actual trusted scheduler,
+                    # not an unvalidated receipt or serialized fact. Keep
+                    # it before seal/final cleanup can change the reason.
+                    if stop == 'INTERRUPTED':
+                        session.run_interrupted = True
+                    if session.run_interrupted and stop not in (
+                            'REMOTE_CLEANUP_UNCONFIRMED', 'CONTROLLER_CLEANUP_UNCONFIRMED'):
+                        stop = 'INTERRUPTED'
                     session.seal(name, stop, lambda: interrupted)
                 continue
             for ordinal, stage in enumerate(STAGES):

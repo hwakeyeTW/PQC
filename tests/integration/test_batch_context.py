@@ -4726,3 +4726,174 @@ def test_native_transport_b1_identical_prefix_terminal_and_missing_stop(native, 
     assert br.wire_bytes(first['hosts'][0]['prefix']) == br.wire_bytes(second['hosts'][0]['prefix'])
     assert first['hosts'][0]['terminal'] == second['hosts'][0]['terminal']
     assert first['manifest']['reason_code'] != second['manifest']['reason_code'] == 'INTERRUPTED'
+
+
+@pytest.mark.parametrize('mode', ['metadata', 'openssl', 'accepted-deadline',
+                                  'invalid-payload', 'replaced-proof',
+                                  'prior-sealed', 'final-cleanup'])
+def test_native_transport_b1_remote_interruption(native, monkeypatch, mode):
+    """An actual joined remote interruption is not a Controller signal."""
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    import copy
+    import signal
+    from types import SimpleNamespace
+    source, calls, request, cfg, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    flags = _a1_flags(br.PACKAGES, br.SSL, br.POLICY_FLAG, br.SSHD, br.KEYS, br.CERT_FLAG)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True, **flags)
+    ctx = nb._NativeCollectorA2Context(source(overrides={A: common, B: common}), request())
+    original_cfg = cfg.read_bytes()
+    prior = mode in ('prior-sealed', 'final-cleanup')
+    negative = mode in ('invalid-payload', 'replaced-proof')
+    victim = B if prior else A
+    pair = ((br.PLATFORM, 'metadata') if mode in ('metadata', 'invalid-payload', 'replaced-proof')
+            else (br.OPENSSL, br._openssl_plan(flags)[0][1]))
+    accepted_receipt = None
+    dispatches, actual_seals, final_cancelled, commit_cancelled, sessions = [], {}, [], [], []
+
+    def io(original, argv, in_data, *args, **kwargs):
+        producer, stage = _a1_packaged(in_data, nt, a2=True)
+        host = A if b'a-address.example.invalid' in argv else B
+        with marker.open('a') as out:
+            out.write(json.dumps([host, producer, stage])+'\n')
+        receipt = _a2_receipt(nt, producer, stage)
+        if (host, producer, stage) == (victim, *pair):
+            receipt.update(reason_code='INTERRUPTED', rc=-15, payload=None)
+            if producer == br.PLATFORM:
+                receipt['rpm_rc'] = None
+            # Positive control: the exact canonical validator accepts the
+            # clean interruption. The negative corrupts it only afterwards.
+            nt._validator(producer, a2=True)(receipt, stage)
+            if mode == 'invalid-payload':
+                receipt['payload'] = {'unvalidated': True}
+        return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': stage}}, receipt=receipt)).encode(), b''
+    monkeypatch.setattr(nt, '_native_io', io)
+
+    original_stage = nt._stage
+    def observe_stage(ctx, run_id, host, stage, *args, **kwargs):
+        dispatches.append((host, kwargs.get('producer', br.PLATFORM), stage))
+        return original_stage(ctx, run_id, host, stage, *args, **kwargs)
+    monkeypatch.setattr(nt, '_stage', observe_stage)
+
+    original_accept = nt._B1Session.accept
+    def observe_accept(self, host, proof, receipt):
+        nonlocal accepted_receipt
+        if receipt['reason_code'] == 'INTERRUPTED':
+            assert host == victim and (proof.producer_id, proof.stage) == pair
+            if mode == 'replaced-proof':
+                # Same receipt bytes, but not the actual joined proof object.
+                substitute = proof._replace(receipt=copy.deepcopy(receipt))
+                return original_accept(self, host, substitute, substitute.receipt)
+        answer = original_accept(self, host, proof, receipt)
+        if receipt['reason_code'] == 'INTERRUPTED':
+            accepted_receipt = copy.deepcopy(receipt)
+            if mode == 'accepted-deadline':
+                # Real deadline handler, after the original atomic accept
+                # and before any failed record can commit.
+                os.kill(os.getpid(), signal.SIGALRM)
+        return answer
+    monkeypatch.setattr(nt._B1Session, 'accept', observe_accept)
+
+    original_commit = nt._B1Session.commit
+    def observe_commit(self, host, record, cancelled):
+        if record['reason_code'] == 'INTERRUPTED':
+            commit_cancelled.append(cancelled())
+        return original_commit(self, host, record, cancelled)
+    monkeypatch.setattr(nt._B1Session, 'commit', observe_commit)
+
+    original_seal = nt._B1Session.seal
+    def observe_seal(self, host, stop, cancelled):
+        terminal = original_seal(self, host, stop, cancelled)
+        actual_seals[host] = copy.deepcopy(self.sealed[host])
+        return terminal
+    monkeypatch.setattr(nt._B1Session, 'seal', observe_seal)
+
+    original_finish = nt._B1Session.finish
+    def observe_finish(self, stop, cancelled, cleanup):
+        sessions.append(self)
+        final_cancelled.append(cancelled())
+        return original_finish(self, stop, cancelled, cleanup)
+    monkeypatch.setattr(nt._B1Session, 'finish', observe_finish)
+
+    if mode == 'final-cleanup':
+        original = nt.ctypes.CDLL(None, use_errno=True)
+        changes = []
+        def prctl(op, *args):
+            result = original.prctl(op, *args)
+            if op == 36:
+                changes.append(op)
+                if len(changes) == 2:
+                    assert result == 0  # actual restoration, then fault seam
+                    return -1
+            return result
+        monkeypatch.setattr(nt, 'ctypes', SimpleNamespace(CDLL=lambda *a, **k: SimpleNamespace(prctl=prctl),
+            c_int=nt.ctypes.c_int, byref=nt.ctypes.byref))
+
+    rc, result = nb._execute_native_collectors_b1(ctx)
+    assert calls() == [['--list']] and cfg.read_bytes() == original_cfg
+    assert final_cancelled == [False] and len(sessions) == 1 and sessions[0].finished
+    sessions[0].validate(result, rc)
+    run, manifest = result['run_facts'], result['manifest']
+    assert manifest['run_state'] != 'COMPLETE'
+    assert [r['terminal']['target_id'] for r in result['hosts']] == [A, B]
+    trace = [tuple(json.loads(line)) for line in marker.read_text().splitlines()]
+    assert trace == dispatches == [(r['terminal']['target_id'], s['producer_id'], s['stage'])
+                                  for r in result['hosts'] for s in r['facts']['stages']
+                                  if s['io_state'] == 'ENTERED']
+    assert trace[-1] == (victim, *pair)
+    assert len(trace) == (15 if prior else 0) + (1 if pair[0] == br.PLATFORM else len(nt.STAGES)+1)
+    assert run['host_facts_sha256s'] == [nt._b1_sha(r['facts']) for r in result['hosts']]
+    for host, row in zip((A, B), result['hosts']):
+        assert actual_seals[host] == (row, nt._b1_sha(row['facts']))
+    row = result['hosts'][int(prior)]
+    records, stages = row['prefix']['records'], row['facts']['stages']
+    fact, = (s for s in stages if (s['producer_id'], s['stage']) == pair)
+    assert fact['start_state'] == 'STARTED' and fact['io_state'] == 'ENTERED'
+    assert fact['local_cleanup'] == 'CONFIRMED' and fact['task_uuid']
+    assert all(s['start_state'] == 'NOT_STARTED' and s['task_uuid'] is None
+               for s in stages[fact['ordinal']+1:])
+    if not prior:
+        later = result['hosts'][1]
+        assert later['terminal']['host_state'] == 'NOT_ATTEMPTED' and not later['terminal']['attempted']
+        assert all(s['start_state'] == 'NOT_STARTED' for s in later['facts']['stages'])
+        assert not later['prefix']['records'] and not later['evidence']['collections'] and not later['companions']
+    if negative:
+        assert rc == 6 and run['interrupted'] is False and run['stop_reason'] != 'INTERRUPTED'
+        assert manifest['reason_code'] != 'INTERRUPTED' and run['cleanup_unconfirmed']
+        assert accepted_receipt is None and fact['receipt_sha256'] is None and fact['record_index'] is None
+        assert fact['remote_cleanup'] == 'UNCONFIRMED' and not records and not row['evidence']['collections']
+        assert row['facts']['cleanup_unconfirmed'] and row['facts']['stop_reason'] == 'REMOTE_CLEANUP_UNCONFIRMED'
+        assert row['terminal']['reason_code'] == 'REMOTE_CLEANUP_UNCONFIRMED'
+        assert not commit_cancelled
+    else:
+        assert rc == 7 and run['interrupted'] is True and run['stop_reason'] == 'INTERRUPTED'
+        assert manifest['reason_code'] == 'INTERRUPTED' and row['facts']['stop_reason'] == 'INTERRUPTED'
+        assert run['cleanup_unconfirmed'] == (mode == 'final-cleanup')
+        assert not row['facts']['cleanup_unconfirmed'] and fact['remote_cleanup'] == 'CONFIRMED'
+        assert fact['reason_code'] == 'INTERRUPTED' and fact['receipt_sha256'] == nt._b1_sha(accepted_receipt)
+        if mode == 'accepted-deadline':
+            assert fact['record_index'] is None and not commit_cancelled
+            assert [r['producer_id'] for r in records] == [br.PLATFORM]
+        else:
+            assert commit_cancelled == [False] and fact['record_index'] == len(records)-1
+            assert records[-1]['producer_id'] == pair[0] and records[-1]['reason_code'] == 'INTERRUPTED'
+            assert records[-1]['snapshot'] is None and records[-1]['cleanup_confirmed'] is True
+        if pair[0] == br.PLATFORM:
+            assert not row['evidence']['collections'] and not row['companions']
+        else:
+            assert records[0]['producer_id'] == br.PLATFORM and records[0]['snapshot'] is not None
+            assert row['evidence']['collections'] and row['terminal']['platform']['collection_ids']
+            assert all(c['source']['source_kind'] == 'NATIVE_COLLECTOR' for c in row['evidence']['collections'])
+    if prior:
+        first = result['hosts'][0]
+        # The all-collector fixture has a known SSH coverage gap. A safe
+        # partial seal must be preserved just as a complete seal would be.
+        assert first['terminal']['host_state'] == 'PARTIAL' and first['facts']['stop_reason'] is None
+        assert first['evidence']['collections'] and first['companions']
+        assert first['terminal']['platform']['collection_ids']
+        assert all(first['facts'][key] for key in ('prefix_sha256', 'evidence_sha256',
+                                                   'companions_sha256', 'outcomes_sha256', 'terminal_sha256'))
+        # The whole prior seal (including evidence, refs, companions and all
+        # digests) was compared to its independent deep copy above.
+    with pytest.raises(nb.Denied):
+        nb._execute_native_collectors_b1(ctx)
