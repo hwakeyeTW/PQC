@@ -4897,3 +4897,164 @@ def test_native_transport_b1_remote_interruption(native, monkeypatch, mode):
         # digests) was compared to its independent deep copy above.
     with pytest.raises(nb.Denied):
         nb._execute_native_collectors_b1(ctx)
+
+
+def test_native_transport_b2a_dependency_actual_packaging(native, monkeypatch):
+    """Candidate's exact module and helper in actual B1 worker packaging."""
+    import ast
+    import base64
+    import io
+    import zipfile
+    from tools import scan_collectors as br
+    original_packaged = _a1_packaged
+
+    def packaged(data, transport, **kwargs):
+        producer, stage = original_packaged(data, transport, **kwargs)
+        if producer in (br.SSH, br.CERT):
+            tree = ast.parse(data.decode('utf-8'))
+            fields = {k.arg: k.value for k in tree.body[-1].body[0].value.keywords}
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(ast.literal_eval(fields['zip_data']), validate=True))) as archive:
+                assert 'ansible/module_utils/basic.py' in archive.namelist()
+        return producer, stage
+
+    # _a1_packaged runs inside a Worker. Assert the extra dependency in that
+    # process; the original lifecycle test checks actual join/record coverage.
+    monkeypatch.setitem(globals(), '_a1_packaged', packaged)
+    test_native_transport_b1_lifecycle(native, monkeypatch, 'all')
+
+
+def _b2a_observe_replay(monkeypatch, captures):
+    import copy
+    from tools import batch_execution as nb, native_transport as nt, native_replay as replay, scan_collectors as br
+    rules_raw = (ROOT / 'config/assessment_rules.yml').read_bytes()
+    execute = nb._execute_native_collectors_b1
+
+    def observed(ctx):
+        rc, result = execute(ctx)
+        assert nt._B1_ACTIVE.get() is None and nt._B1_PROJECTION.get() is None
+        before = copy.deepcopy(result)
+        def denied(*a, **kw):
+            raise AssertionError('Offline replay attempted execution or data I/O')
+        with monkeypatch.context() as m:
+            for name in ('_prepare', '_stage', '_worker', '_run', '_b1_rules', '_native_io'):
+                m.setattr(nt, name, denied)
+            m.setattr(Path, 'open', denied)
+            p = replay._replay_run(result, rc, rules_raw=rules_raw)
+            assert list(p) == result['scope']['target_ids']
+            for row in result['hosts']:
+                target = row['facts']['target_id']
+                kw = dict(run_id=result['run_id'], scope=result['scope'],
+                          started_at=result['run_facts']['started_at'], rules_raw=rules_raw, host=row)
+                q = replay._replay_host(**kw)
+                assert br.evidence._encode(p[target].document) == br.evidence._encode(q.document) == br.evidence._encode(row['evidence'])
+                assert p[target].companions == q.companions == row['companions']
+                assert p[target].outcomes == q.outcomes == {c['collector_id']: c for c in row['outcomes']}
+                assert p[target].document is not row['evidence'] and p[target].companions is not row['companions']
+                with pytest.raises(nb.Denied):
+                    br._normalize_native_prefix(row['prefix'], result['run_id'], target,
+                        result['scope']['flags'][target], result['run_facts']['started_at'],
+                        br.assessment.load_rules(rules_raw), row['facts'])
+        assert result == before
+        captures.append((rc, result))
+        return rc, result
+
+    monkeypatch.setattr(nb, '_execute_native_collectors_b1', observed)
+    return rules_raw
+
+
+@pytest.mark.parametrize('mode', ['all', 'disabled', 'unknown', 'ordinary-platform', 'ordinary-rpm',
+    'policy-ordinary-reader', 'policy-no-timeout', 'ssh-halt-timeout', 'cert-gap', 'cert-unavailable',
+    'cert-ordinary', 'cancel-platform', 'cancel-accepted', 'unknown-cleanup', 'unknown-cancel'])
+def test_native_transport_b2a_host_replay(native, monkeypatch, mode):
+    captures = []
+    _b2a_observe_replay(monkeypatch, captures)
+    test_native_transport_b1_lifecycle(native, monkeypatch, mode)
+    assert len(captures) == 1
+
+
+@pytest.mark.parametrize('mode', ['normal', 'last-host-cancel', 'run-final-cleanup'])
+def test_native_transport_b2a_run_replay(native, monkeypatch, mode):
+    captures = []
+    _b2a_observe_replay(monkeypatch, captures)
+    test_native_transport_b1_multi_host_terminal(native, monkeypatch, mode)
+    assert len(captures) == 1
+
+
+@pytest.mark.parametrize('mode', ['metadata', 'accepted-deadline', 'prior-sealed', 'final-cleanup'])
+def test_native_transport_b2a_remote_interruption(native, monkeypatch, mode):
+    captures = []
+    _b2a_observe_replay(monkeypatch, captures)
+    test_native_transport_b1_remote_interruption(native, monkeypatch, mode)
+    rc, run = captures[0]
+    assert rc == 7 and run['run_facts']['interrupted'] is True
+
+
+def test_native_transport_b2a_identical_prefix_terminal(native, monkeypatch):
+    captures = []
+    _b2a_observe_replay(monkeypatch, captures)
+    test_native_transport_b1_identical_prefix_terminal_and_missing_stop(native, monkeypatch)
+    assert [rc for rc, _ in captures] == [5, 7]
+
+
+def test_native_transport_b2a_capacity_replay(native, monkeypatch):
+    captures = []
+    _b2a_observe_replay(monkeypatch, captures)
+    test_native_transport_b1_facts_capacity_and_substitution(native, monkeypatch)
+    assert len(captures[0][1]['hosts']) == 10
+
+
+def test_native_transport_b2a_rehashed_rejections(native, monkeypatch):
+    import copy
+    from tools import native_replay as replay, native_transport as nt, scan_collectors as br
+    captures = []
+    rules_raw = _b2a_observe_replay(monkeypatch, captures)
+    test_native_transport_b1_lifecycle(native, monkeypatch, 'all')
+    rc, original = captures[0]
+    row = original['hosts'][0]
+    assert br.evidence._encode(row['evidence']) != br.evidence._canonical_bytes(row['evidence'])
+
+    def rejected(change, *, rehash=False, alternate_rc=rc, raw=rules_raw):
+        altered = copy.deepcopy(original)
+        change(altered)
+        if rehash:
+            for i, h in enumerate(altered['hosts']):
+                h['facts']['prefix_sha256'] = nt._b1_sha(h['prefix'])
+                h['facts']['evidence_sha256'] = nt._b1_hash(br.evidence._encode(h['evidence']))
+                for key in ('outcomes', 'companions', 'terminal'):
+                    h['facts'][key+'_sha256'] = nt._b1_sha(h[key])
+                altered['run_facts']['host_facts_sha256s'][i] = nt._b1_sha(h['facts'])
+        before = copy.deepcopy(altered)
+        with pytest.raises(br.BridgeError, match='^INVALID_NATIVE_RESULT$'):
+            replay._replay_run(altered, alternate_rc, rules_raw=raw)
+        assert altered == before
+
+    rejected(lambda r: r['scope']['flags'][A].update({br.SSL: False}))
+    rejected(lambda r: r['scope']['target_ids'].reverse())
+    rejected(lambda r: r['scope']['limits'].update(forks=True))
+    rejected(lambda r: r['hosts'].reverse())
+    rejected(lambda r: r['hosts'].pop())
+    rejected(lambda r: None, raw=rules_raw+b'\n')
+    rejected(lambda r: None, alternate_rc=True)
+    rejected(lambda r: r['run_facts'].update(finished_at='2000-01-01T00:00:00Z'))
+    rejected(lambda r: r['hosts'][0]['facts'].update(sealed_at='2000-01-01T00:00:00Z'), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts'].update(cleanup_unconfirmed=True), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts'].update(ssh_local_halt=True), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts']['stages'][0].update(record_index=None), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts']['stages'][0].update(reason_code='COMMAND_FAILED'), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts']['stages'][0].update(task_uuid=r['hosts'][0]['facts']['stages'][1]['task_uuid']), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts']['stages'][0].update(stage='keys'), rehash=True)
+    rejected(lambda r: r['hosts'][0]['prefix']['records'].pop(), rehash=True)
+    rejected(lambda r: r['hosts'][0]['prefix']['records'][0].update(observed_at='2000-01-01T00:00:00Z'), rehash=True)
+    rejected(lambda r: r['hosts'][0]['evidence']['run']['source'].update(source_kind='SYNTHETIC'), rehash=True)
+    rejected(lambda r: r['hosts'][0]['evidence']['collections'].reverse(), rehash=True)
+    rejected(lambda r: r['hosts'][0]['outcomes'].reverse(), rehash=True)
+    rejected(lambda r: r['hosts'][0]['companions'].clear(), rehash=True)
+    rejected(lambda r: r['hosts'][0]['terminal'].update(host_state='COMPLETE'), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts'].update(evidence_sha256=nt._b1_hash(br.evidence._canonical_bytes(row['evidence']))))
+    rejected(lambda r: r['manifest'].update(reason_code='COMPLETE'))
+    rejected(lambda r: next(s for s in r['hosts'][0]['facts']['stages'] if s['reason_code'] == 'NOT_SELECTED').update(reason_code='NOT_DISPATCHED'), rehash=True)
+    rejected(lambda r: next(s for s in r['hosts'][0]['facts']['stages'] if s['reason_code'] == 'NOT_SELECTED').update(reason_code='STOPPED'), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts'].update(extra='x'*16384), rehash=True)
+    rejected(lambda r: r['run_facts'].update(extra='x'*4096))
+    rejected(lambda r: r['run_facts']['host_facts_sha256s'].append('0'*64))
+    rejected(lambda r: r['scope']['target_ids'].extend('extra-%d.example.invalid' % i for i in range(9)))
