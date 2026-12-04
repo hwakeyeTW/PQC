@@ -3304,3 +3304,289 @@ def test_native_transport_interpreter_effective_preflight_denied(native, monkeyp
         native_batch._execute_native_platform(ctx)
     assert denied.value.reason == 'CONNECTION_POLICY_DENIED'
     assert not marker.exists() and calls() == [['--list']]
+
+
+# A1 uses the real native Task/normal Action/Worker/SSH builder. Only the final
+# I/O boundary returns bounded synthetic receipts; no remote module is run.
+def _a1_flags(*enabled):
+    return {flag: flag in enabled for flag in batch._scope.FLAGS}
+
+
+def _a1_packaged(in_data, nt):
+    import ast
+    import base64
+    import io
+    import zipfile
+    # Inspect the actual 2.19 AnsiballZ wrapper, without executing it.
+    tree = ast.parse(in_data.decode('utf-8'))
+    call = tree.body[-1].body[0].value
+    assert isinstance(call, ast.Call) and call.func.id == '_ansiballz_main'
+    fields = {k.arg: k.value for k in call.keywords}
+    fqcn = ast.literal_eval(fields['ansible_module'])
+    desc = next(d for d in (nt._PLATFORM, nt._OPENSSL) if d.module == fqcn)
+    params = json.loads(ast.literal_eval(fields['params']))['ANSIBLE_MODULE_ARGS']
+    stage = params['stage']
+    assert stage in desc.stages and params['_ansible_module_name'] == fqcn
+    assert {k for k in params if not k.startswith('_ansible_')} == {'stage'}
+    raw = base64.b64decode(ast.literal_eval(fields['zip_data']), validate=True)
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        for path in (desc.path, desc.helper):
+            name = path.relative_to(ROOT).as_posix()
+            assert archive.read(name) == path.read_bytes()
+    return desc.producer, stage
+
+
+def _a1_receipt(nt, producer, stage, *, gap=None, failure=None):
+    from ansible_collections.security.compliance_pqc_readiness.plugins.modules import pqc_platform_acquire as pm
+    from ansible_collections.security.compliance_pqc_readiness.plugins.modules import pqc_openssl_acquire as om
+    common = dict(format=1, stage=stage, reason_code='COMMAND_OK', rc=0,
+                  cleanup_confirmed=True, payload=None)
+    if producer == nt.bridge.PLATFORM:
+        common['rpm_rc'] = None
+        if stage == 'metadata':
+            facts = dict(distribution='OracleLinux', os_family='RedHat', distribution_version='9.9',
+                         distribution_major_version='9', architecture='x86_64')
+            if gap == 'unknown':
+                facts = {k: None for k in facts}
+            elif gap == 'outside':
+                facts.update(distribution='Debian', os_family='Debian', distribution_version='12',
+                             distribution_major_version='12')
+            common['payload'] = dict(facts_state='OK', facts=facts,
+                tools={k: [dict(state='OK', exists=True, isreg=True, islnk=False, executable=True)
+                           for _ in paths] for k, paths in pm.TOOL_PATHS.items()})
+        else:
+            common.update(rpm_rc=1, payload=dict(state='ABSENT', reason='PACKAGE_ABSENT', rows=[]))
+        validator = pm.validate_receipt
+    else:
+        rows = {'rpm-openssl': [['openssl', '3.5.1', '1.el9', 'x86_64']],
+                'rpm-openssl-libs': [['openssl-libs', '3.5.1', '1.el9', 'x86_64']],
+                'version': [['3.5.1', '3.5.1']], 'providers': [['default', '3.5.1', 'active']],
+                'kem': [['ML-KEM-768', ['ML-KEM-768']]],
+                'signature': [['ML-DSA-65', ['ML-DSA-65']]],
+                'tls-groups': [[None, ['X25519MLKEM768']]]}
+        common['payload'] = dict(state='COLLECTED', reason='OK', rc=0, rows=rows[stage])
+        validator = om.validate_receipt
+    if failure == 'ordinary':
+        common.update(reason_code='COMMAND_FAILED', rc=7, payload=None)
+        if producer == nt.bridge.PLATFORM:
+            common['rpm_rc'] = None
+    elif failure == 'unknown-cleanup':
+        common.update(reason_code='REMOTE_CLEANUP_UNCONFIRMED', rc=None,
+                      cleanup_confirmed=False, payload=None)
+        if producer == nt.bridge.PLATFORM:
+            common['rpm_rc'] = None
+    validator(common, stage)
+    return common
+
+
+@pytest.mark.parametrize('mode', ['packages', 'openssl', 'both', 'disabled', 'mixed',
+                                  'unknown', 'outside', 'ordinary-platform', 'ordinary-rpm',
+                                  'ordinary-openssl', 'unknown-cleanup', 'inner-cleanup', 'bad-result',
+                                  'source-drift', 'cancel'])
+def test_native_transport_a1_tasks(native, monkeypatch, mode):
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    import signal
+    source, calls, request, cfg, marker, _ = native
+    enabled = {'packages': (br.PACKAGES,), 'openssl': (br.SSL,), 'disabled': ()}.get(mode, (br.PACKAGES, br.SSL))
+    settings = _a1_flags(*enabled)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True)
+    a = dict(common, **(_a1_flags() if mode == 'mixed' else settings))
+    b = dict(common, **settings)
+    ctx = nb._NativeCollectorContext(source(overrides={A: a, B: b}), request())
+    assert ctx._decisions[A]['requested_flags'] == {k: v for k, v in a.items() if k in br.FLAGS}
+    assert ctx._decisions[B]['requested_flags'] == settings
+    for key, value in (('_REMOTE_LATCH', None), ('_REMOTE_POISONED', False),
+                       ('_SNAPSHOT_LATCH', None), ('_SNAPSHOT_POISONED', False)):
+        monkeypatch.setattr(nb, key, value)
+    original = cfg.read_bytes()
+    ends = {}
+    original_stage = nt._stage
+    def stage_call(c, run, target, stage, expected, identity, end, cancelled, **kw):
+        producer = kw['producer']
+        key = (target, producer)
+        if key in ends:
+            assert ends[key] == end
+        else:
+            bound = nb._platform_budget() if producer == br.PLATFORM else nb._native_a1_openssl_budget(br._native_a1_plan(settings))
+            assert end <= time.monotonic() + bound
+        ends[key] = end
+        return original_stage(c, run, target, stage, expected, identity, end, cancelled, **kw)
+    monkeypatch.setattr(nt, '_stage', stage_call)
+    if mode == 'source-drift':
+        identity = nt._file_identity
+        def drift(path):
+            value = identity(path)
+            if path == nt._OPENSSL.path and marker.exists():
+                return value[0], b'\x00' * 32
+            return value
+        monkeypatch.setattr(nt, '_file_identity', drift)
+
+    def io(original_run, argv, in_data, *args, **kwargs):
+        assert argv[0] == b'/usr/bin/ssh' and b'StrictHostKeyChecking=yes' in argv
+        assert b'ControlMaster=no' in argv and b'ConnectTimeout=15' in argv
+        assert b'ConnectionAttempts=1' in argv and b'ProxyJump=jump.example.invalid' in argv
+        assert argv.count(b'-F') == 1 and Path(os.fsdecode(argv[argv.index(b'-F')+1])).is_file()
+        target = A if b'a-address.example.invalid' in argv else B
+        producer, stage = _a1_packaged(in_data, nt)
+        with marker.open('a') as stream:
+            stream.write(json.dumps([target, producer, stage]) + '\n')
+        fail = None
+        if target == A:
+            if ((mode == 'ordinary-platform' and stage == 'metadata') or
+                    (mode == 'ordinary-rpm' and stage == nt.STAGES[1]) or
+                    (mode == 'ordinary-openssl' and stage == 'version')):
+                fail = 'ordinary'
+            elif mode == 'unknown-cleanup' and stage == 'version':
+                fail = 'unknown-cleanup'
+            elif mode == 'bad-result' and stage == 'version':
+                return 0, b'{"changed":true}', b''
+            elif mode == 'cancel' and stage == 'version':
+                os.kill(os.getppid(), signal.SIGTERM)
+                time.sleep(10)
+        receipt = _a1_receipt(nt, producer, stage,
+                              gap=mode if target == A and mode in ('unknown', 'outside') else None,
+                              failure=fail)
+        if mode == 'inner-cleanup' and target == A and stage == 'version':
+            receipt['payload'] = dict(state='ERROR', reason='EXECUTION_ERROR', rc=None, rows=[])
+        return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': stage}}, receipt=receipt)).encode(), b''
+    monkeypatch.setattr(nt, '_native_io', io)
+    rc, result = nb._execute_native_collectors(ctx)
+    rows = result['hosts']
+    trace = [json.loads(x) for x in marker.read_text().splitlines()] if marker.exists() else []
+    assert [r['target_id'] for r in rows] == [A, B]
+    assert calls() == [['--list']] and cfg.read_bytes() == original
+    for row in rows:
+        assert all(type(p) is nt._NativeStageReceipt and p.run_id == result['run_id']
+                   and p.target_id == row['target_id'] and p.module == nt._descriptor(p.producer_id).module
+                   and p.receipt['stage'] == p.stage and p.receipt['cleanup_confirmed'] is True
+                   for p in row['native_receipts'])
+    task_ids = [p.task_uuid for row in rows for p in row['native_receipts']]
+    assert len(task_ids) == len(set(task_ids))
+    full = [[name, p, stage] for name in (A, B)
+            for p, stages in br._native_a1_plan(settings) for stage in stages]
+    if mode == 'disabled':
+        assert rc == 6 and result['reason_code'] == 'NO_EXECUTABLE_COLLECTORS' and not trace
+        assert all(not r['attempted'] and not r['records'] and not r['native_receipts'] for r in rows)
+    elif mode in ('packages', 'openssl', 'both'):
+        assert rc == 0, result
+        assert trace == full and all(r['host_state'] == 'COMPLETE' for r in rows)
+    elif mode == 'mixed':
+        assert rc == 5 and not rows[0]['attempted'] and rows[1]['host_state'] == 'COMPLETE'
+        assert trace == [x for x in full if x[0] == B]
+    elif mode in ('unknown', 'outside'):
+        assert trace == [[A, br.PLATFORM, 'metadata']] + [x for x in full if x[0] == B]
+        assert rows[0]['records'][1]['reason_code'] == 'PLATFORM_GAP'
+        assert rows[0]['records'][1]['snapshot']['platform_status'] == ('UNKNOWN' if mode == 'unknown' else 'OUT_OF_SCOPE')
+        assert rc == (5 if mode == 'unknown' else 0)
+    elif mode == 'ordinary-platform':
+        assert rc == 5 and rows[0]['host_state'] == 'ERROR' and rows[1]['host_state'] == 'COMPLETE'
+        assert trace == [[A, br.PLATFORM, 'metadata']] + [x for x in full if x[0] == B]
+    elif mode in ('ordinary-rpm', 'ordinary-openssl'):
+        assert rc == 5 and rows[0]['host_state'] == 'PARTIAL' and rows[1]['host_state'] == 'COMPLETE'
+        assert trace == full
+    elif mode == 'source-drift':
+        assert rc == 6 and trace == [[A, br.PLATFORM, 'metadata']]
+        assert rows[1]['host_state'] == 'NOT_ATTEMPTED'
+    else:
+        assert rc == (7 if mode == 'cancel' else 6), result
+        assert rows[1]['host_state'] == 'NOT_ATTEMPTED' and nb._remote_poisoned()
+        assert rows[0]['records'][0]['producer_id'] == br.PLATFORM
+        assert rows[0]['records'][0]['snapshot'] == rows[0]['snapshot']
+        assert trace[-1] == [A, br.OPENSSL, 'version']
+        if mode == 'inner-cleanup':
+            assert rows[0]['records'][1]['snapshot'] is None
+            assert rows[0]['records'][1]['cleanup_confirmed'] is False
+    for row in rows:
+        if row['host_state'] == 'COMPLETE':
+            assert [r['producer_id'] for r in row['records']] == [br.PLATFORM, br.OPENSSL]
+            ssl = row['records'][1]['snapshot']
+            br.openssl_runtime.validate_snapshot(ssl)
+            if ssl['platform_status'] == 'UNVERIFIED':
+                for stage, value in ssl['slots'].items():
+                    assert (value['state'] == 'NOT_SCANNED') == (stage not in br._native_a1_plan(settings)[1][1])
+    with pytest.raises(nb.Denied):
+        nb._execute_native_collectors(ctx)
+    assert 'NATIVE_COLLECTOR' not in repr(result) and 'NATIVE_SCAN' not in repr(result)
+
+
+@pytest.mark.parametrize('fault', ['policy', 'ssh', 'cert', 'nginx', 'tls', 'bad-flag', 'bad-interpreter',
+                                  'wrong-module'])
+def test_native_transport_a1_full_preflight(native, monkeypatch, fault):
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    source, calls, request, cfg, marker, _ = native
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True, **_a1_flags(br.SSL))
+    later = dict(common)
+    if fault in ('policy', 'ssh', 'cert', 'nginx', 'tls'):
+        later[dict(policy=br.POLICY_FLAG, ssh=br.SSHD, cert=br.CERT_FLAG, nginx=br.NGINX, tls=br.TLS)[fault]] = True
+    elif fault == 'bad-flag':
+        later[br.SSL] = 'invalid'
+    elif fault == 'bad-interpreter':
+        later['ansible_python_interpreter'] = '/bin/sh -c id'
+    for key, value in (('_REMOTE_LATCH', None), ('_REMOTE_POISONED', False),
+                       ('_SNAPSHOT_LATCH', None), ('_SNAPSHOT_POISONED', False)):
+        monkeypatch.setattr(nb, key, value)
+    monkeypatch.setattr(nt, '_native_io', lambda *a, **k: pytest.fail('FORBIDDEN_IO'))
+    with pytest.raises(nb.Denied):
+        ctx = nb._NativeCollectorContext(source(overrides={A: common, B: later}), request())
+        if fault == 'wrong-module':
+            from ansible.plugins import loader
+            from types import SimpleNamespace
+            original = loader.module_loader.find_plugin_with_context
+            def wrong(name, *a, **k):
+                if name == nt._OPENSSL.module:
+                    return SimpleNamespace(resolved=True, plugin_resolved_path=str(nt._PLATFORM.path), action_plugin=None)
+                return original(name, *a, **k)
+            monkeypatch.setattr(loader.module_loader, 'find_plugin_with_context', wrong)
+        nb._execute_native_collectors(ctx)
+    assert not marker.exists() and calls() == [['--list']]
+
+
+@pytest.mark.parametrize('fault', ['none', 'foreign-host', 'foreign-task', 'wrong-stage', 'wrong-module',
+                                  'wrong-producer', 'foreign-run', 'wrong-receipt', 'not-packaged'])
+def test_native_transport_a1_result_binding(monkeypatch, fault):
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    from ansible.plugins.loader import init_plugin_loader
+    from ansible.utils.collection_loader import AnsibleCollectionConfig
+    if AnsibleCollectionConfig.collection_finder is None:
+        init_plugin_loader()
+    monkeypatch.setattr(nb, '_REMOTE_LATCH', None)
+    monkeypatch.setattr(nb, '_REMOTE_POISONED', False)
+    slot = nt._ResultSlot('a1-run', A, 'task-1', 'version', br.OPENSSL)
+    slot.started.value = 1
+    slot.packaged.value = int(fault != 'not-packaged')
+    receipt = _a1_receipt(nt, br.OPENSSL, 'version')
+    if fault == 'wrong-receipt':
+        receipt = _a1_receipt(nt, br.PLATFORM, 'metadata')
+    data = dict(changed=False, receipt=receipt,
+                invocation={'module_args': {'stage': 'providers' if fault == 'wrong-stage' else 'version'}})
+    slot.send_task_result(B if fault == 'foreign-host' else A,
+                          'task-2' if fault == 'foreign-task' else 'task-1', data,
+                          task_fields={'action': nt.MODULE if fault == 'wrong-module' else nt._OPENSSL.module})
+    if fault in ('wrong-producer', 'foreign-run'):
+        frame = json.loads(bytes(slot.data[:slot.length.value]))
+        frame['producer_id' if fault == 'wrong-producer' else 'run_id'] = br.PLATFORM if fault == 'wrong-producer' else 'other-run'
+        raw = json.dumps(frame).encode('ascii')
+        slot.data[:len(raw)] = raw
+        slot.length.value = len(raw)
+    if fault == 'none':
+        assert slot.read() == receipt
+    else:
+        with pytest.raises(nb.Denied):
+            slot.read()
+
+
+def test_native_transport_a1_budget_and_entry():
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    for enabled, count in (((), 0), ((br.PACKAGES,), 2), ((br.SSL,), 5), ((br.PACKAGES, br.SSL), 7)):
+        plan = br._native_a1_plan(_a1_flags(*enabled))
+        assert nb._native_a1_openssl_budget(plan) == (count*76+30 if count else 0)
+    assert nb._native_a1_openssl_budget(br._native_a1_plan(_a1_flags(br.PACKAGES, br.SSL))) == nb._openssl_budget()
+    for foreign in ({}, object(), lambda: None):
+        with pytest.raises(nb.Denied):
+            nb._execute_native_collectors(foreign)
+    with pytest.raises(nb.Denied) as err:
+        nt._descriptor(br.POLICY)
+    assert err.value.reason == 'UNSUPPORTED_PRODUCER'
+    with pytest.raises(nb.Denied) as err:
+        nb._stop_s1()
+    assert err.value.reason == 'LIVE_NOT_AVAILABLE'

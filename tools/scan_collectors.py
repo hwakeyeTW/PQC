@@ -382,6 +382,31 @@ def _openssl_plan(flags):
                  if flags[PACKAGES if stage in openssl_runtime.PACKAGES else SSL])
 
 
+def _native_a1_plan(flags):
+    """Closed native A1 scope; no registry, arbitrary stage or source grant."""
+    producers = requested(flags)
+    require(producers in ((), (PLATFORM, OPENSSL)), 'UNSUPPORTED_PRODUCER')
+    return ((PLATFORM, _PLATFORM_STAGES),
+            (OPENSSL, tuple(stage for _, stage in _openssl_plan(flags)))) if producers else ()
+
+
+def _native_a1_openssl_snapshot(flags, platform_snapshot, slots):
+    """Project already-validated joined native slots using the O2 grammar.
+
+    This is only a data validator, not a dispatch or provenance authority.
+    """
+    require(_platform_status(platform_snapshot) == 'UNVERIFIED')
+    enabled = tuple(stage for _, stage in _openssl_plan(flags))
+    require(type(slots) is dict and tuple(slots) == enabled and bool(enabled))
+    value = dict(flags={f: flags[f] for f in openssl_runtime.FLAGS}, platform_status='UNVERIFIED',
+                 slots={stage: copy.deepcopy(slots[stage]) if stage in slots else
+                        dict(state='NOT_SCANNED', reason='DISABLED_BY_USER', rc=None, rows=[])
+                        for stage in _OPENSSL_STAGES})
+    require(not _uncertain(value))
+    openssl_runtime.validate_snapshot(value)
+    return value
+
+
 def _policy_plan(flags, snapshot):
     """Derive an exact plan from validated same-host P1 data, never paths."""
     require(type(flags[POLICY_FLAG]) is bool)

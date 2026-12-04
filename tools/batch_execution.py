@@ -1952,6 +1952,19 @@ def _execute_native_platform(ctx):
     return native_transport._execute(ctx)
 
 
+class _NativeCollectorContext(_Context):
+    """Fixed A1 private context, never a public scope/adapter/source grant."""
+    __slots__ = ()
+
+    def __init__(self, source, request):
+        self._initialize(source, request, native_transport=True)
+
+
+def _execute_native_collectors(ctx):
+    from tools import native_transport
+    return native_transport._execute_collectors(ctx)
+
+
 def _stop_s1():
     raise Denied(2, 'LIVE_NOT_AVAILABLE')
 
@@ -1977,6 +1990,18 @@ def _platform_budget():
 
 def _openssl_budget():
     return 7 * (_GUARD_SECONDS + _SSH_SECONDS + _COMMAND_SECONDS + 1) + _GUARD_SECONDS
+
+
+def _native_a1_openssl_budget(plan):
+    # Only the frozen fixed plan from the A1 scheduler is used. Do not
+    # restart a producer budget after its predecessor or after each stage.
+    if not plan:
+        return 0
+    from tools import scan_collectors as bridge
+    require(plan[0] == (bridge.PLATFORM, bridge._PLATFORM_STAGES)
+            and len(plan) == 2 and plan[1][0] == bridge.OPENSSL
+            and 0 < len(plan[1][1]) <= len(bridge._OPENSSL_STAGES), 4, 'UNSUPPORTED_PRODUCER')
+    return min(_openssl_budget(), len(plan[1][1]) * (_GUARD_SECONDS + _SSH_SECONDS + _COMMAND_SECONDS + 1) + _GUARD_SECONDS)
 
 
 def _policy_budget():
