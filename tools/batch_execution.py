@@ -1965,6 +1965,19 @@ def _execute_native_collectors(ctx):
     return native_transport._execute_collectors(ctx)
 
 
+class _NativeCollectorA2Context(_Context):
+    """Fixed private five-producer context; not a CLI mode or source grant."""
+    __slots__ = ()
+
+    def __init__(self, source, request):
+        self._initialize(source, request, native_transport=True)
+
+
+def _execute_native_collectors_a2(ctx):
+    from tools import native_transport
+    return native_transport._execute_collectors_a2(ctx)
+
+
 def _stop_s1():
     raise Denied(2, 'LIVE_NOT_AVAILABLE')
 
@@ -2002,6 +2015,25 @@ def _native_a1_openssl_budget(plan):
             and len(plan) == 2 and plan[1][0] == bridge.OPENSSL
             and 0 < len(plan[1][1]) <= len(bridge._OPENSSL_STAGES), 4, 'UNSUPPORTED_PRODUCER')
     return min(_openssl_budget(), len(plan[1][1]) * (_GUARD_SECONDS + _SSH_SECONDS + _COMMAND_SECONDS + 1) + _GUARD_SECONDS)
+
+
+def _native_a2_producer_budget(producer, stages):
+    from tools import scan_collectors as bridge
+    if producer == bridge.PLATFORM:
+        require(stages == bridge._PLATFORM_STAGES, 4, 'UNSUPPORTED_PRODUCER')
+        return _platform_budget()
+    if producer == bridge.OPENSSL:
+        return _native_a1_openssl_budget(((bridge.PLATFORM, bridge._PLATFORM_STAGES),
+                                         (producer, stages)))
+    if producer == bridge.POLICY:
+        # The two show candidates are mutually exclusive at execution.
+        require(stages == bridge._POLICY_STAGES, 4, 'UNSUPPORTED_PRODUCER')
+        return _policy_budget()
+    if producer == bridge.SSH:
+        require(stages in (('config',), ('keys',), bridge._SSH_STAGES), 4, 'UNSUPPORTED_PRODUCER')
+        return min(_ssh_budget(), 76 * len(stages) + _GUARD_SECONDS)
+    require(producer == bridge.CERT and stages == bridge._CERT_STAGES, 4, 'UNSUPPORTED_PRODUCER')
+    return _cert_budget()
 
 
 def _policy_budget():

@@ -3312,7 +3312,7 @@ def _a1_flags(*enabled):
     return {flag: flag in enabled for flag in batch._scope.FLAGS}
 
 
-def _a1_packaged(in_data, nt):
+def _a1_packaged(in_data, nt, *, a2=False):
     import ast
     import base64
     import io
@@ -3323,7 +3323,8 @@ def _a1_packaged(in_data, nt):
     assert isinstance(call, ast.Call) and call.func.id == '_ansiballz_main'
     fields = {k.arg: k.value for k in call.keywords}
     fqcn = ast.literal_eval(fields['ansible_module'])
-    desc = next(d for d in (nt._PLATFORM, nt._OPENSSL) if d.module == fqcn)
+    descriptors = (nt._PLATFORM, nt._OPENSSL, nt._POLICY, nt._SSH, nt._CERT) if a2 else (nt._PLATFORM, nt._OPENSSL)
+    desc = next(d for d in descriptors if d.module == fqcn)
     params = json.loads(ast.literal_eval(fields['params']))['ANSIBLE_MODULE_ARGS']
     stage = params['stage']
     assert stage in desc.stages and params['_ansible_module_name'] == fqcn
@@ -3810,3 +3811,451 @@ def test_native_transport_a1_budget_and_entry():
     with pytest.raises(nb.Denied) as err:
         nb._stop_s1()
     assert err.value.reason == 'LIVE_NOT_AVAILABLE'
+
+
+def _a2_sized_ssh(size):
+    from ansible_collections.security.compliance_pqc_readiness.plugins.modules import pqc_ssh_acquire as acq
+    src = acq.digest('src', ['ssh-config-v1', ['etc', 'ssh'], 'sshd_config'])
+    main = dict(kind='SOURCE', order=0, source_ref=src, line=0, context_ref='global-default',
+                source_kind='MAIN', parent_ref=None, include_line=None, depth=0)
+    rows = [main] + [dict(kind='DIRECTIVE', order=i, source_ref=src, line=i, context_ref='global-default',
+                          setting='ciphers', operator='EXACT', values=['a']) for i in range(1, 10)]
+    slot = acq.result('COLLECTED', 'OK', rows=rows)
+    remaining = size - len(acq.canonical(slot))
+    for row in rows[1:]:
+        for j in range(255):
+            if remaining < 4:
+                rows[1]['values'][0] += 'z' * remaining
+                remaining = 0
+                break
+            token = ('b%03d' % j) + 'x' * 124
+            token = token[:min(128, remaining - 3)]
+            row['values'].append(token)
+            remaining -= len(token) + 3
+        if remaining == 0:
+            break
+    assert remaining == 0 and len(acq.canonical(slot)) == size
+    return slot
+
+
+def _a2_sized_cert(size):
+    from ansible_collections.security.compliance_pqc_readiness.plugins.modules import pqc_cert_acquire as acq
+    import hashlib
+    roots = {k: acq.empty() for k in acq.ROOTS}
+    for k in roots:
+        roots[k]['root_target_id'] = acq.source_id(acq.ROOTS[k])
+    row = roots['system-tls-certs']
+    row['entries'] = 128
+    certs = []
+    for i in range(128):
+        blocks = []
+        for j in range(2):
+            c = dict(fingerprint=hashlib.sha256(('fixture-%d-%d' % (i, j)).encode()).hexdigest(),
+                     public_key_algorithm='rsaEncryption', public_key_bits=2048,
+                     signature_inner='sha256WithRSAEncryption', signature_outer='sha256WithRSAEncryption',
+                     issuer='CN=a', subject='CN=b', not_before='2026-01-01T00:00:00Z',
+                     not_after='2026-01-02T00:00:00Z', gaps=[])
+            certs.append(c)
+            blocks.append(dict(rc=0, reason='OK', certificate=c))
+        sid = acq.source_id(acq.ROOTS['system-tls-certs'] + '/fixture-%03d.pem' % i)
+        row['sources'].append(dict(source_id=sid, target_id=sid, format='PEM', gaps=[], blocks=blocks))
+    row['sources'].sort(key=lambda x: x['source_id'])
+    payload = dict(system_python_available=True, roots=roots)
+    remaining = size - len(acq.canonical(payload))
+    assert remaining >= 0
+    for c in certs:
+        for k in ('subject', 'issuer'):
+            n = min(remaining, 512 - len(c[k]))
+            c[k] += 'a' * n
+            remaining -= n
+    assert remaining == 0 and len(acq.canonical(payload)) == size
+    return payload
+
+
+def _a2_policy_payload(br, stage, large=False):
+    policy = br.crypto_policy
+    if stage != 'reader':
+        return {'profile-show': policy.result('COLLECTED', 'OK', [['profile', 'DEFAULT']], rc=0)}
+    rows = {scope: policy.result('UNKNOWN', 'SOURCE_ABSENT') for scope in br._POLICY_READER_SCOPES}
+    rows.update({'profile-config': policy.result('COLLECTED', 'OK', [['profile', 'DEFAULT']]),
+                 'kernel-fips': policy.result('COLLECTED', 'OK', [['fips-enabled', False]]),
+                 'local-overrides': policy.result('COLLECTED', 'OK', [['entry-count', 0]])})
+    fields = {'current-policy': 'key-exchange', 'backend-openssh': 'pubkey-accepted-algorithms',
+              'backend-opensshserver': 'pubkey-accepted-algorithms', 'backend-openssl': 'cipher-suites',
+              'backend-opensslcnf': 'cipher-suites'}
+    for scope, field in fields.items():
+        count = 64 if large else 1
+        tokens = [('TLS_FIXTURE_%03d' % i).ljust(96, 'A') if field == 'cipher-suites'
+                  else ('fixture-%03d' % i).ljust(96, 'x') for i in range(count)]
+        rows[scope] = policy.result('COLLECTED', 'OK', [[field, token] for token in tokens])
+    if large:
+        overrides = [dict(override_id='ov-'+f'{i:064x}', backend='openssh',
+                          result=policy.result('COLLECTED', 'OK', [['pubkey-accepted-algorithms',
+                              ('fixture-%03d-%d' % (i,j)).ljust(96, 'x')] for j in range(2)])) for i in range(32)]
+        rows['local-overrides'] = policy.result('COLLECTED', 'OK', [['entry-count', 32]], overrides=overrides)
+    return rows
+
+
+def _a2_receipt(nt, producer, stage, mode='all'):
+    br = nt.bridge
+    if producer in (br.PLATFORM, br.OPENSSL):
+        receipt = _a1_receipt(nt, producer, stage, gap=mode if mode in ('unknown', 'outside') else None)
+        if producer == br.PLATFORM and stage == 'metadata':
+            tools = receipt['payload']['tools']
+            absent = dict(state='OK', exists=False, isreg=None, islnk=None, executable=None)
+            if mode == 'policy-sbin': tools['update-crypto-policies'][0] = absent
+            if mode == 'policy-reader': tools['update-crypto-policies'] = [absent, absent.copy()]
+            if mode == 'policy-no-timeout': tools['timeout'] = [absent]
+            if mode == 'cert-gap': tools['openssl'] = [absent]
+        return receipt
+    common = dict(format=1, stage=stage, reason_code='COMMAND_OK', rc=0, cleanup_confirmed=True, payload=None)
+    if producer == br.POLICY:
+        common['payload'] = _a2_policy_payload(br, stage, mode == 'large')
+        if (mode == 'policy-ordinary-reader' and stage == 'reader' or
+                mode == 'policy-ordinary-show' and stage != 'reader'):
+            common.update(reason_code='COMMAND_FAILED', rc=7, payload=None)
+        if mode == 'inner-policy-uncertain' and stage != 'reader':
+            common['payload']['profile-show'] = br.crypto_policy.result('ERROR', 'CLEANUP_FAILED')
+    elif producer == br.SSH:
+        if stage == 'config':
+            common['payload'] = (_a2_sized_ssh(262144) if mode == 'large' else
+                                 br._ssh_slot('UNKNOWN', 'SOURCE_MISSING'))
+            if mode in ('ssh-halt-timeout', 'ssh-halt-execution'):
+                common['payload'] = br._ssh_slot('ERROR', 'TIMEOUT' if mode.endswith('timeout') else 'EXECUTION_ERROR')
+        else:
+            common['payload'] = dict(state='COLLECTED', reason='OK', rc=None, gaps=[], rows=[dict(
+                source_ref='key-'+'a'*64, key_type='ssh-ed25519', bits=256, fingerprint_sha256='b'*64, grammar='KNOWN')])
+    else:
+        from ansible_collections.security.compliance_pqc_readiness.plugins.modules import pqc_cert_acquire as acq
+        if mode == 'cert-unavailable':
+            common.update(reason_code='TOOL_UNAVAILABLE', rc=None, payload=acq._python_unavailable())
+        elif mode == 'cert-ordinary':
+            common.update(reason_code='COMMAND_FAILED', rc=7, payload=None)
+        elif mode == 'large':
+            common['payload'] = _a2_sized_cert(196608)
+        else:
+            roots = {k: acq.empty() for k in acq.ROOTS}
+            for k in roots:
+                roots[k]['root_target_id'] = acq.source_id(acq.ROOTS[k])
+            root = roots['system-tls-certs']
+            sid = acq.source_id(acq.ROOTS['system-tls-certs']+'/fixture.pem')
+            metadata = dict(fingerprint='c'*64, public_key_algorithm='rsaEncryption', public_key_bits=2048,
+                            signature_inner='sha256WithRSAEncryption', signature_outer='sha256WithRSAEncryption',
+                            issuer='CN=fixture-ca', subject='CN=fixture-cert', not_before='2026-01-01T00:00:00Z',
+                            not_after='2027-01-01T00:00:00Z', gaps=[])
+            root.update(entries=1, sources=[dict(source_id=sid, target_id=sid, format='DER', gaps=[],
+                         blocks=[dict(rc=0, reason='OK', certificate=metadata)])])
+            common['payload'] = dict(system_python_available=True, roots=roots)
+    if mode == 'unknown-cleanup':
+        common.update(reason_code='REMOTE_CLEANUP_UNCONFIRMED', rc=None, cleanup_confirmed=False, payload=None)
+    nt._validator(producer, a2=True)(common, stage)
+    return common
+
+
+def _a2_reset(monkeypatch, nb):
+    for key, value in (('_REMOTE_LATCH', None), ('_REMOTE_POISONED', False),
+                       ('_SNAPSHOT_LATCH', None), ('_SNAPSHOT_POISONED', False)):
+        monkeypatch.setattr(nb, key, value)
+
+
+@pytest.mark.parametrize('mode', ['policy-bin', 'policy-sbin', 'policy-reader', 'policy-no-timeout',
+    'policy-ordinary-reader', 'policy-ordinary-show', 'ssh-config', 'ssh-keys', 'ssh-both',
+    'ssh-halt-timeout', 'ssh-halt-execution', 'cert', 'cert-gap', 'cert-unavailable', 'cert-ordinary',
+    'all', 'large', 'unknown', 'outside', 'disabled', 'mixed', 'missing-policy', 'wrong-ssh',
+    'missing-cert-cancel', 'unknown-cleanup', 'inner-policy-uncertain', 'source-drift', 'bad-cert'])
+def test_native_transport_a2_tasks(native, monkeypatch, mode):
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    import signal
+    source, calls, request, cfg, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    all_flags = (br.PACKAGES, br.SSL, br.POLICY_FLAG, br.SSHD, br.KEYS, br.CERT_FLAG)
+    enabled = ((br.POLICY_FLAG,) if mode.startswith('policy-') else
+               (br.SSHD,) if mode == 'ssh-config' else (br.KEYS,) if mode == 'ssh-keys' else
+               (br.SSHD, br.KEYS) if mode == 'ssh-both' else
+               (br.SSHD, br.KEYS, br.CERT_FLAG) if mode.startswith('ssh-halt') else
+               (br.CERT_FLAG,) if mode.startswith('cert') else () if mode == 'disabled' else all_flags)
+    settings = _a1_flags(*enabled)
+    second = (_a1_flags(br.CERT_FLAG) if mode.startswith('ssh-halt') or mode in (
+        'mixed', 'missing-policy', 'wrong-ssh', 'missing-cert-cancel', 'unknown-cleanup',
+        'inner-policy-uncertain', 'source-drift', 'bad-cert') else _a1_flags())
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True)
+    path = source(overrides={A: dict(common, **settings), B: dict(common, **second)})
+    ctx = nb._NativeCollectorA2Context(path, request())
+    original = cfg.read_bytes()
+    ends, preflight, observed = {}, [], []
+    prepare = nt._prepare
+    stage_fn = nt._stage
+    target_stage = {'missing-policy': (br.POLICY, 'reader'), 'wrong-ssh': (br.SSH, 'config'),
+                    'missing-cert-cancel': (br.CERT, 'system')}.get(mode)
+    def prepare_call(c, name, stage, producer=br.PLATFORM):
+        preflight.append((name, producer, stage))
+        return prepare(c, name, stage, producer)
+    def stage_call(c, run, target, stage, expected, identity, end, cancelled, **kw):
+        producer = kw['producer']
+        key = (target, producer)
+        plan = dict(br._native_a2_plan(c._decisions[target]['requested_flags']))
+        if key in ends: assert ends[key] == end
+        else: assert end <= time.monotonic() + nb._native_a2_producer_budget(producer, plan[producer])
+        ends[key] = end
+        if not observed:
+            required = {(n,p,s) for n in c._targets for p,stages in br._native_a2_plan(c._decisions[n]['requested_flags']) for s in stages}
+            assert required <= set(preflight)
+        observed.append((target, producer, stage))
+        answer = stage_fn(c, run, target, stage, expected, identity, end, cancelled, **kw)
+        if target == A and (producer,stage) == target_stage:
+            assert answer == ('REMOTE_CLEANUP_UNCONFIRMED',None,None)
+            assert nb._remote_poisoned()
+            if mode == 'missing-cert-cancel': os.kill(os.getpid(),signal.SIGTERM)
+        return answer
+    monkeypatch.setattr(nt, '_prepare', prepare_call)
+    monkeypatch.setattr(nt, '_stage', stage_call)
+    if target_stage:
+        send = nt._ResultSlot.send_task_result
+        def send_changed(slot, *args, **kwargs):
+            if slot.name == A and (slot.producer, slot.stage) == target_stage:
+                raw = args[0]
+                wire = raw.as_wire_task_result()
+                assert wire.task_fields['action'] == slot.module and slot.started.value == slot.packaged.value == 1
+                assert nt._checked_receipt(wire.return_data, slot.stage, slot.producer, a2=True) == wire.return_data['receipt']
+                fields = dict(wire.task_fields)
+                if mode == 'wrong-ssh': fields['action'] = nt._POLICY.module
+                else: del fields['action']
+                altered = type(raw)(host=raw.host, task=raw.task, return_data=wire.return_data, task_fields=fields)
+                return send(slot, altered)
+            return send(slot,*args,**kwargs)
+        monkeypatch.setattr(nt._ResultSlot,'send_task_result',send_changed)
+    if mode == 'source-drift':
+        identity = nt._file_identity
+        def drift(p):
+            result = identity(p)
+            if p == nt._CERT.path and marker.exists(): return result[0], b'\0'*32
+            return result
+        monkeypatch.setattr(nt,'_file_identity',drift)
+    def io(original_run, argv, in_data, *args, **kwargs):
+        assert argv[0] == b'/usr/bin/ssh' and b'StrictHostKeyChecking=yes' in argv
+        assert b'ControlMaster=no' in argv and b'ConnectTimeout=15' in argv and b'ConnectionAttempts=1' in argv
+        assert b'ProxyJump=jump.example.invalid' in argv and argv.count(b'-F') == 1
+        assert Path(os.fsdecode(argv[argv.index(b'-F')+1])).is_file()
+        target = A if b'a-address.example.invalid' in argv else B
+        producer, stage = _a1_packaged(in_data, nt, a2=True)
+        with marker.open('a') as stream: stream.write(json.dumps([target, producer, stage])+'\n')
+        r = _a2_receipt(nt,producer,stage,mode if target == A else 'all')
+        if mode == 'bad-cert' and target == A and producer == br.CERT:
+            r['payload']['unexpected'] = '-----BEGIN PRIVATE KEY-----'
+        return 0, json.dumps(dict(changed=False, invocation={'module_args':{'stage':stage}}, receipt=r)).encode(), b''
+    monkeypatch.setattr(nt,'_native_io',io)
+    rc,result = nb._execute_native_collectors_a2(ctx)
+    rows = result['hosts']
+    trace = [tuple(json.loads(x)) for x in marker.read_text().splitlines()] if marker.exists() else []
+    assert calls() == [['--list']] and cfg.read_bytes() == original
+    assert [r['target_id'] for r in rows] == [A,B]
+    proofs = [p for row in rows for p in row['native_receipts']]
+    assert len({p.task_uuid for p in proofs}) == len(proofs)
+    assert all(type(p) is nt._NativeStageReceipt and p.run_id == result['run_id'] and p.module == nt._descriptor(p.producer_id,a2=True).module for p in proofs)
+    assert all(p.target_id == row['target_id'] for row in rows for p in row['native_receipts'])
+    assert [(p.target_id,p.producer_id,p.stage) for p in proofs] == trace[:len(proofs)]
+    if mode == 'disabled':
+        assert rc == 6 and not trace and not observed and all(not r['attempted'] for r in rows)
+        return
+    failed = target_stage or mode in ('unknown-cleanup','inner-policy-uncertain','source-drift','bad-cert')
+    if failed:
+        assert rc == (7 if mode == 'missing-cert-cancel' else 6), result
+        assert rows[0]['host_state'] == 'ERROR' and rows[1]['host_state'] == 'NOT_ATTEMPTED'
+        assert not rows[1]['records'] and not rows[1]['native_receipts']
+        if mode != 'source-drift':
+            assert nb._remote_poisoned() and result['reason_code'] == ('INTERRUPTED' if mode == 'missing-cert-cancel' else 'REMOTE_CLEANUP_UNCONFIRMED')
+            assert len(proofs) == len(trace)-1
+            if target_stage: assert trace[-1] == (A,*target_stage)
+            if mode != 'unknown-cleanup': assert rows[0]['records'][0]['producer_id'] == br.PLATFORM and rows[0]['records'][0]['reason_code'] == 'COMMAND_OK'
+            fresh_path = Path(path).with_name('fresh-provider')
+            fresh_trace = Path(path).with_name('fresh-trace')
+            fresh_path.write_text(Path(path).read_text().replace(repr(str(Path(path).with_name('trace'))),repr(str(fresh_trace))))
+            fresh_path.chmod(0o700)
+            fresh = nb._NativeCollectorA2Context(str(fresh_path),request())
+            with pytest.raises(nb.Denied) as denied: nb._execute_native_collectors_a2(fresh)
+            assert denied.value.reason == 'REMOTE_CLEANUP_UNCONFIRMED'
+            assert trace == [tuple(json.loads(x)) for x in marker.read_text().splitlines()]
+        else: assert trace == [(A,br.PLATFORM,'metadata')]
+        return
+    expected = []
+    for row in rows:
+        name,flags = row['target_id'],row['requested_flags']
+        if not any(flags.values()):
+            assert not row['attempted'] and not row['records']; continue
+        rmode = mode if name == A else 'all'
+        snapshot = row['snapshot']
+        expected.extend((name,br.PLATFORM,s) for s in (br._PLATFORM_STAGES if br._rpm_eligible(snapshot) else ('metadata',)))
+        status = br._platform_status(snapshot)
+        producers = [br.PLATFORM]
+        for producer in br.requested(flags)[1:]:
+            producers.append(producer)
+            if status == 'UNVERIFIED':
+                plan = {br.OPENSSL:br._openssl_plan,br.POLICY:lambda f:br._policy_plan(f,snapshot),
+                        br.SSH:lambda f:br._ssh_plan(f,snapshot),br.CERT:lambda f:br._cert_plan(f,snapshot)}[producer](flags)
+                if producer == br.SSH and rmode.startswith('ssh-halt'): plan = plan[:1]
+                expected.extend((name,producer,s) for _,s in plan)
+            if producer == br.SSH and rmode.startswith('ssh-halt'): break
+        assert [r['producer_id'] for r in row['records']] == producers
+        assert all(r['cleanup_confirmed'] for r in row['records'])
+        records = {r['producer_id']:r for r in row['records']}
+        if br.POLICY in records and status == 'UNVERIFIED':
+            data = records[br.POLICY]['snapshot']
+            assert data.keys() == set(br.crypto_policy.SCOPES)
+            if rmode == 'policy-reader': assert data['profile-show']['reason'] == 'SHOW_TOOL_UNAVAILABLE'
+            if rmode == 'policy-no-timeout': assert data == br._policy_timeout_gap()
+            if rmode == 'policy-ordinary-show': assert data['profile-show']['reason'] == 'COMMAND_FAILED' and data['profile-show']['rc'] is None
+            if rmode == 'policy-ordinary-reader': assert data['profile-config']['reason'] == 'COMMAND_FAILED'
+        if br.SSH in records:
+            slots = records[br.SSH]['snapshot']['slots']
+            assert all(not slots[s]['rows'] for s in (*br.ssh_posture.CLIENTS,'native-0'))
+            assert not br.ssh_posture.NATIVE_Q_QUALIFIED and not br.ssh_posture.NATIVE_T_QUALIFIED
+            if rmode.startswith('ssh-halt'): assert slots['keys']['reason'] == 'ACQUISITION_STOPPED' and br.CERT not in records
+        if br.CERT in records:
+            rec=records[br.CERT]
+            if rmode == 'cert-gap': assert rec['reason_code']=='P1_TOOL_GAP' and rec['rc'] is None
+            if rmode == 'cert-unavailable': assert rec['reason_code']=='TOOL_UNAVAILABLE' and rec['rc'] is None
+            if rmode == 'cert-ordinary': assert rec['reason_code']=='COMMAND_FAILED' and rec['rc']==7 and rec['snapshot'] is None
+            if rmode=='cert': assert rec['snapshot']['roots']['system-tls-certs']['sources'][0]['blocks'][0]['certificate']['public_key_bits']==2048
+        if status != 'UNVERIFIED': assert all(rec['reason_code']=='PLATFORM_GAP' for rec in row['records'][1:])
+    assert trace == expected == [(p.target_id,p.producer_id,p.stage) for p in proofs]
+    assert not nb._remote_poisoned()
+    if mode.startswith('ssh-halt'): assert rows[1]['attempted'] and rows[1]['native_receipts'][-1].producer_id==br.CERT
+    if mode in ('policy-no-timeout','cert-gap','cert-unavailable','cert-ordinary','unknown','outside'): assert rows[0]['host_state'] != 'COMPLETE'
+    if mode == 'large':
+        sizes = {p.producer_id:len(br.wire_bytes(p.receipt['payload'])) for p in proofs if (p.producer_id,p.stage) in ((br.POLICY,'reader'),(br.SSH,'config'),(br.CERT,'system'))}
+        assert 32768 < sizes[br.POLICY] <= 65536 and sizes[br.SSH] == 262144 and sizes[br.CERT] == 196608
+        assert len(trace)==15
+        env=dict(handoff_version=br.WIRE_VERSION,run_id=result['run_id'],target_id=A,connection='CONNECTED',records=rows[0]['records'])
+        payload,structure=br._cert_handoff_budget(env)
+        assert payload<=1015808 and structure<=32768 and len(br.wire_bytes(env))==payload+structure<=1048576
+        import copy
+        over=copy.deepcopy(env)
+        over['records'][-1]['snapshot']=_a2_sized_cert(196609)
+        with pytest.raises(br.BridgeError):br._cert_handoff_budget(over)
+
+
+@pytest.mark.parametrize('fault',['nginx','tls','active','bad-interpreter','bad-flag','wrong-module'])
+def test_native_transport_a2_preflight(native, monkeypatch, fault):
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    _a2_reset(monkeypatch,nb)
+    source,calls,request,cfg,marker,_=native
+    common=dict(ansible_python_interpreter='/usr/bin/python3',ansible_pipelining=True,**_a1_flags(br.POLICY_FLAG,br.SSHD,br.CERT_FLAG))
+    later=dict(common)
+    if fault in ('nginx','tls'):later[br.NGINX if fault=='nginx' else br.TLS]=True
+    if fault=='bad-interpreter':later['ansible_python_interpreter']='/bin/sh -c id'
+    if fault=='bad-flag':later[br.CERT_FLAG]='invalid'
+    monkeypatch.setattr(nt,'_native_io',lambda *a,**k:pytest.fail('FORBIDDEN_IO'))
+    with pytest.raises(nb.Denied):
+        ctx=nb._NativeCollectorA2Context(source(overrides={A:common,B:later}),request(pqc_scan_profile='active', pqc_active_opt_in=True, pqc_active_endpoints=[{'source_host': A, 'protocol': 'ssh', 'address': A, 'port': 22, 'sni': None}]) if fault=='active' else request())
+        if fault=='wrong-module':
+            from ansible.plugins import loader
+            from types import SimpleNamespace
+            original=loader.module_loader.find_plugin_with_context
+            def wrong(name,*a,**k):
+                if name==nt._CERT.module:return SimpleNamespace(resolved=True,plugin_resolved_path=str(nt._SSH.path),action_plugin=None)
+                return original(name,*a,**k)
+            monkeypatch.setattr(loader.module_loader,'find_plugin_with_context',wrong)
+        nb._execute_native_collectors_a2(ctx)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize('producer_name,stage', [('POLICY','reader'),('SSH','config'),('CERT','system')])
+@pytest.mark.parametrize('fault',['none','wrong-action','foreign-host','foreign-task','foreign-run','wrong-producer','wrong-stage','oversize-frame','oversize-receipt','sensitive'])
+def test_native_transport_a2_binding(monkeypatch,producer_name,stage,fault):
+    from tools import batch_execution as nb,native_transport as nt,scan_collectors as br
+    from ansible.plugins.loader import init_plugin_loader
+    from ansible.utils.collection_loader import AnsibleCollectionConfig
+    if AnsibleCollectionConfig.collection_finder is None:init_plugin_loader()
+    _a2_reset(monkeypatch,nb)
+    producer=getattr(br,producer_name)
+    desc=nt._descriptor(producer,a2=True)
+    slot=nt._ResultSlot('a2-run',A,'task-1',stage,producer,a2=True)
+    slot.started.value=slot.packaged.value=1
+    r=_a2_receipt(nt,producer,stage,'large')
+    raw=br.wire_bytes(r)
+    assert 32768<len(raw)<=desc.receipt_bytes
+    if fault=='oversize-receipt':
+        if producer==br.SSH:r['payload']=_a2_sized_ssh(262145)
+        elif producer==br.CERT:r['payload']=_a2_sized_cert(196609)
+        else:r['payload']['profile-config']['values'][0][1]='X'*desc.receipt_bytes
+    elif fault=='sensitive':
+        r['payload']['raw']='-----BEGIN PRIVATE KEY-----'
+    data=dict(changed=False,invocation={'module_args':{'stage':stage}},receipt=r)
+    slot.send_task_result(B if fault=='foreign-host' else A,'other' if fault=='foreign-task' else 'task-1',data,
+                          task_fields={'action':nt.MODULE if fault=='wrong-action' else desc.module})
+    if fault in ('foreign-run','wrong-producer','wrong-stage','oversize-frame'):
+        assert slot.read()==r
+        frame=json.loads(bytes(slot.data[:slot.length.value]))
+        if fault=='oversize-frame':slot.length.value=desc.frame_bytes+1
+        else:
+            key,value={'foreign-run':('run_id','other'),'wrong-producer':('producer_id',br.OPENSSL),'wrong-stage':('stage','invalid')}[fault]
+            frame[key]=value; encoded=br.wire_bytes(frame);slot.data[:len(encoded)]=encoded;slot.length.value=len(encoded)
+    if fault=='none':assert slot.read()==r and not nb._remote_poisoned()
+    else:
+        with pytest.raises(nb.Denied):slot.read()
+        if fault not in ('foreign-run','wrong-producer','wrong-stage','oversize-frame'):assert nb._remote_poisoned() and slot.length.value==-1
+
+
+def test_native_transport_a2_budgets_and_entry():
+    from tools import batch_execution as nb,native_transport as nt,scan_collectors as br
+    plan=br._native_a2_plan(_a1_flags(br.PACKAGES,br.SSL,br.POLICY_FLAG,br.SSHD,br.KEYS,br.CERT_FLAG))
+    assert tuple(p for p,_ in plan)==br.PRODUCERS
+    assert [nb._native_a2_producer_budget(*pair) for pair in plan]==[258,562,182,182,106]
+    assert sum(nb._native_a2_producer_budget(*pair) for pair in plan)==1290
+    assert sum(len(s) for _,s in plan)==16 # both policy show candidates preflight; only one executes
+    assert [(nt._descriptor(p,a2=True).receipt_bytes,nt._descriptor(p,a2=True).frame_bytes) for p,_ in plan]==[(16384,32768),(16384,32768),(67584,131072),(262243,524483),(196707,393411)]
+    assert nt.STAGE_SECONDS==76 and nt.CLEANUP_SECONDS==2 and nt.SSH_SECONDS==15
+    for foreign in ({},object(),lambda:None):
+        with pytest.raises(nb.Denied):nb._execute_native_collectors_a2(foreign)
+    assert not nb._passive_adapters() and not br._producer_adapters()
+    with pytest.raises(nb.Denied,match='LIVE_NOT_AVAILABLE'):nb._stop_s1()
+
+
+@pytest.mark.parametrize('fault', ['producer', 'module', 'stage', 'host', 'run', 'receipt', 'reused-task'])
+def test_native_transport_a2_joined_proof(native, monkeypatch, fault):
+    """After real native join, reject a substitution at the private consumption seam."""
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    import copy
+    _a2_reset(monkeypatch, nb)
+    source, calls, request, cfg, marker, _ = native
+    settings = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True,
+                    **_a1_flags(br.POLICY_FLAG, br.CERT_FLAG))
+    ctx = nb._NativeCollectorA2Context(source(overrides={A: settings, B: settings}), request())
+    stage_fn = nt._stage
+    accepted = []
+
+    def stage_call(c, run, target, stage, expected, identity, end, cancelled, **kwargs):
+        reason, receipt, proof = stage_fn(c, run, target, stage, expected, identity, end, cancelled, **kwargs)
+        assert target == A and receipt is not None and proof.receipt is receipt
+        if kwargs['producer'] == br.POLICY:
+            assert stage == 'reader' and len(accepted) == 3
+            key, replacement = {
+                'producer': ('producer_id', br.SSH), 'module': ('module', nt._SSH.module),
+                'stage': ('stage', 'show-bin'), 'host': ('target_id', B), 'run': ('run_id', 'other'),
+                'receipt': ('receipt', copy.deepcopy(receipt)), 'reused-task': ('task_uuid', accepted[0]),
+            }[fault]
+            return reason, receipt, proof._replace(**{key: replacement})
+        accepted.append(proof.task_uuid)
+        return reason, receipt, proof
+
+    def io(original_run, argv, in_data, *args, **kwargs):
+        assert b'a-address.example.invalid' in argv and b'StrictHostKeyChecking=yes' in argv
+        producer, stage = _a1_packaged(in_data, nt, a2=True)
+        with marker.open('a') as stream:
+            stream.write(json.dumps([producer, stage])+'\n')
+        receipt = _a2_receipt(nt, producer, stage)
+        return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': stage}},
+                                  receipt=receipt)).encode(), b''
+
+    monkeypatch.setattr(nt, '_stage', stage_call)
+    monkeypatch.setattr(nt, '_native_io', io)
+    rc, result = nb._execute_native_collectors_a2(ctx)
+    a, b = result['hosts']
+    assert rc == 6 and result['reason_code'] == 'REMOTE_CLEANUP_UNCONFIRMED' and nb._remote_poisoned()
+    assert [tuple(json.loads(line)) for line in marker.read_text().splitlines()] == [
+        *((br.PLATFORM, stage) for stage in nt.STAGES), (br.POLICY, 'reader')]
+    assert [p.task_uuid for p in a['native_receipts']] == accepted
+    assert [r['producer_id'] for r in a['records']] == [br.PLATFORM, br.POLICY]
+    assert a['records'][0]['reason_code'] == 'COMMAND_OK'
+    assert a['records'][1]['reason_code'] == 'REMOTE_CLEANUP_UNCONFIRMED' and a['records'][1]['snapshot'] is None
+    assert b['host_state'] == 'NOT_ATTEMPTED' and not b['records'] and not b['native_receipts']

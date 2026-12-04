@@ -390,6 +390,17 @@ def _native_a1_plan(flags):
             (OPENSSL, tuple(stage for _, stage in _openssl_plan(flags)))) if producers else ()
 
 
+def _native_a2_plan(flags):
+    """All possible fixed tasks for preflight, not permission to launch them."""
+    return tuple((producer, {
+        PLATFORM: _PLATFORM_STAGES,
+        OPENSSL: tuple(stage for _, stage in _openssl_plan(flags)),
+        POLICY: _POLICY_STAGES,
+        SSH: tuple(stage for stage, flag in zip(_SSH_STAGES, (SSHD, KEYS)) if flags[flag]),
+        CERT: _CERT_STAGES,
+    }[producer]) for producer in requested(flags))
+
+
 def _native_a1_openssl_snapshot(flags, platform_snapshot, slots):
     """Project already-validated joined native slots using the O2 grammar.
 
@@ -608,6 +619,45 @@ class _OpenSSLStageAdapter:
         return dict(reason_code='COMMAND_OK', rc=0, cleanup_confirmed=True, snapshot=snapshot)
 
 
+def _project_policy_stages(flags, platform_snapshot, acquire, validate):
+    """Project already-validated fixed receipts; never authorize a dispatch."""
+    require(flags[POLICY_FLAG] is True)
+    plan = validate(_policy_plan, flags, platform_snapshot)
+    status = validate(_platform_status, platform_snapshot)
+    if status != 'UNVERIFIED':
+        return dict(reason_code='PLATFORM_GAP', rc=None, cleanup_confirmed=True,
+                    snapshot=_gap_snapshot(POLICY, flags, status))
+    if not plan:
+        # COMMAND_OK denotes a complete internal projection, not a
+        # launched native command. All nine scopes explicitly remain gaps.
+        return dict(reason_code='COMMAND_OK', rc=0, cleanup_confirmed=True,
+                    snapshot=_policy_timeout_gap())
+    slots = {}
+    if len(plan) == 1:
+        slots['profile-show'] = crypto_policy.result('NOT_SCANNED', 'SHOW_TOOL_UNAVAILABLE')
+    for ordinal, stage in plan:
+        scopes = _POLICY_READER_SCOPES if stage == 'reader' else ('profile-show',)
+        try:
+            receipt = acquire(ordinal, stage)
+            if receipt['reason_code'] != 'COMMAND_OK':
+                raise _StageFailure(receipt['reason_code'], receipt['rc'], receipt['cleanup_confirmed'])
+        except _StageFailure as exc:
+            if exc.clean is not True or exc.reason not in _STAGE_RPM_FAILURES:
+                return exc.value()
+            # The outer helper rc is not an observed inner --show rc.
+            rows = {scope: crypto_policy.result('ERROR', _STAGE_RPM_FAILURES[exc.reason])
+                    for scope in scopes}
+        else:
+            rows = receipt['payload']
+            if _uncertain(rows):
+                return _StageFailure('INVALID_ADAPTER_RESULT', receipt['rc'], True).value()
+        shape(rows, scopes)
+        require(not slots.keys() & rows.keys())
+        slots.update(copy.deepcopy(rows))
+    snapshot = {scope: slots[scope] for scope in crypto_policy.SCOPES}
+    return dict(reason_code='COMMAND_OK', rc=0, cleanup_confirmed=True, snapshot=snapshot)
+
+
 class _PolicyStageAdapter:
     """Fixed CP1 stages; authorization and the ordinal gate belong to the worker."""
     def __init__(self, prepare):
@@ -615,42 +665,44 @@ class _PolicyStageAdapter:
         self.prepare = prepare
 
     def collect(self, run_id, target, task_uuid, flags, platform_snapshot, invoke, validate):
-        require(flags[POLICY_FLAG] is True)
-        plan = validate(_policy_plan, flags, platform_snapshot)
-        status = validate(_platform_status, platform_snapshot)
-        if status != 'UNVERIFIED':
-            return dict(reason_code='PLATFORM_GAP', rc=None, cleanup_confirmed=True,
-                        snapshot=_gap_snapshot(POLICY, flags, status))
-        if not plan:
-            # COMMAND_OK denotes a complete internal projection, not a
-            # launched native command. All nine scopes explicitly remain gaps.
-            return dict(reason_code='COMMAND_OK', rc=0, cleanup_confirmed=True,
-                        snapshot=_policy_timeout_gap())
-        slots = {}
-        if len(plan) == 1:
-            slots['profile-show'] = crypto_policy.result('NOT_SCANNED', 'SHOW_TOOL_UNAVAILABLE')
-        for ordinal, stage in plan:
+        def acquire(ordinal, stage):
             binding = _PolicyStageBinding(run_id, target, task_uuid, POLICY, stage, ordinal)
-            scopes = _POLICY_READER_SCOPES if stage == 'reader' else ('profile-show',)
-            try:
-                receipt = invoke(self.prepare, binding)
-                if receipt['reason_code'] != 'COMMAND_OK':
-                    raise _StageFailure(receipt['reason_code'], receipt['rc'], receipt['cleanup_confirmed'])
-            except _StageFailure as exc:
-                if exc.clean is not True or exc.reason not in _STAGE_RPM_FAILURES:
-                    return exc.value()
-                # The outer helper rc is not an observed inner --show rc.
-                rows = {scope: crypto_policy.result('ERROR', _STAGE_RPM_FAILURES[exc.reason])
-                        for scope in scopes}
-            else:
-                rows = receipt['payload']
-                if _uncertain(rows):
-                    return _StageFailure('INVALID_ADAPTER_RESULT', receipt['rc'], True).value()
-            shape(rows, scopes)
-            require(not slots.keys() & rows.keys())
-            slots.update(copy.deepcopy(rows))
-        snapshot = {scope: slots[scope] for scope in crypto_policy.SCOPES}
-        return dict(reason_code='COMMAND_OK', rc=0, cleanup_confirmed=True, snapshot=snapshot)
+            return invoke(self.prepare, binding)
+        return _project_policy_stages(flags, platform_snapshot, acquire, validate)
+
+
+def _project_ssh_stages(flags, platform_snapshot, acquire, validate):
+    """Project already-validated fixed receipts; never authorize a dispatch."""
+    require(any(flags[f] for f in (SSHD, KEYS)))
+    plan = validate(_ssh_plan, flags, platform_snapshot)
+    status = validate(_platform_status, platform_snapshot)
+    if status != 'UNVERIFIED':
+        return dict(reason_code='PLATFORM_GAP', rc=None, cleanup_confirmed=True,
+                    snapshot=_gap_snapshot(SSH, flags, status))
+    slots = {}
+    halted = False
+    for slot in (*ssh_posture.BASE_SLOTS, 'native-0'):
+        gap = _ssh_fixed_gap(flags, slot, halted)
+        if gap is not None:
+            slots[slot] = gap
+            continue
+        ordinal = _SSH_STAGES.index(slot)
+        require((ordinal, slot) in plan)
+        try:
+            receipt = acquire(ordinal, slot)
+            if receipt['reason_code'] != 'COMMAND_OK':
+                raise _StageFailure(receipt['reason_code'], receipt['rc'], receipt['cleanup_confirmed'])
+        except _StageFailure as exc:
+            if exc.clean is not True or exc.reason not in _SSH_ORDINARY_FAILURES:
+                return exc.value()
+            value = _ssh_slot('ERROR', _SSH_ORDINARY_FAILURES[exc.reason])
+        else:
+            value = receipt['payload']
+        slots[slot] = copy.deepcopy(value)
+        halted = value['reason'] in ('TIMEOUT', 'EXECUTION_ERROR')
+    snapshot = dict(flags={f: flags[f] for f in (SSHD, KEYS)}, platform_status=status,
+                    context_refs=['global-default'], slots=slots)
+    return dict(reason_code='COMMAND_OK', rc=0, cleanup_confirmed=True, snapshot=snapshot)
 
 
 class _SSHStageAdapter:
@@ -660,37 +712,32 @@ class _SSHStageAdapter:
         self.prepare = prepare
 
     def collect(self, run_id, target, task_uuid, flags, platform_snapshot, invoke, validate):
-        require(any(flags[f] for f in (SSHD, KEYS)))
-        plan = validate(_ssh_plan, flags, platform_snapshot)
-        status = validate(_platform_status, platform_snapshot)
-        if status != 'UNVERIFIED':
-            return dict(reason_code='PLATFORM_GAP', rc=None, cleanup_confirmed=True,
-                        snapshot=_gap_snapshot(SSH, flags, status))
-        slots = {}
-        halted = False
-        for slot in (*ssh_posture.BASE_SLOTS, 'native-0'):
-            gap = _ssh_fixed_gap(flags, slot, halted)
-            if gap is not None:
-                slots[slot] = gap
-                continue
-            ordinal = _SSH_STAGES.index(slot)
-            require((ordinal, slot) in plan)
-            binding = _SSHStageBinding(run_id, target, task_uuid, SSH, slot, ordinal)
-            try:
-                receipt = invoke(self.prepare, binding)
-                if receipt['reason_code'] != 'COMMAND_OK':
-                    raise _StageFailure(receipt['reason_code'], receipt['rc'], receipt['cleanup_confirmed'])
-            except _StageFailure as exc:
-                if exc.clean is not True or exc.reason not in _SSH_ORDINARY_FAILURES:
-                    return exc.value()
-                value = _ssh_slot('ERROR', _SSH_ORDINARY_FAILURES[exc.reason])
-            else:
-                value = receipt['payload']
-            slots[slot] = copy.deepcopy(value)
-            halted = value['reason'] in ('TIMEOUT', 'EXECUTION_ERROR')
-        snapshot = dict(flags={f: flags[f] for f in (SSHD, KEYS)}, platform_status=status,
-                        context_refs=['global-default'], slots=slots)
-        return dict(reason_code='COMMAND_OK', rc=0, cleanup_confirmed=True, snapshot=snapshot)
+        def acquire(ordinal, stage):
+            binding = _SSHStageBinding(run_id, target, task_uuid, SSH, stage, ordinal)
+            return invoke(self.prepare, binding)
+        return _project_ssh_stages(flags, platform_snapshot, acquire, validate)
+
+
+def _project_cert_stages(flags, platform_snapshot, acquire, validate):
+    """Project already-validated fixed receipts; never authorize a dispatch."""
+    require(flags[CERT_FLAG] is True)
+    plan = validate(_cert_plan, flags, platform_snapshot)
+    status = validate(_platform_status, platform_snapshot)
+    if status != 'UNVERIFIED':
+        return dict(reason_code='PLATFORM_GAP', rc=None, cleanup_confirmed=True,
+                    snapshot=_gap_snapshot(CERT, flags, status))
+    if not plan:
+        return dict(reason_code='P1_TOOL_GAP', rc=None, cleanup_confirmed=True,
+                    snapshot=_cert_tool_gap())
+    require(plan == ((0, 'system'),))
+    try:
+        receipt = acquire(0, 'system')
+        if receipt['reason_code'] not in ('COMMAND_OK', 'TOOL_UNAVAILABLE'):
+            raise _StageFailure(receipt['reason_code'], receipt['rc'], receipt['cleanup_confirmed'])
+    except _StageFailure as exc:
+        return exc.value()
+    return dict(reason_code=receipt['reason_code'], rc=receipt['rc'],
+                cleanup_confirmed=receipt['cleanup_confirmed'], snapshot=copy.deepcopy(receipt['payload']))
 
 
 class _CertStageAdapter:
@@ -700,26 +747,10 @@ class _CertStageAdapter:
         self.prepare = prepare
 
     def collect(self, run_id, target, task_uuid, flags, platform_snapshot, invoke, validate):
-        require(flags[CERT_FLAG] is True)
-        plan = validate(_cert_plan, flags, platform_snapshot)
-        status = validate(_platform_status, platform_snapshot)
-        if status != 'UNVERIFIED':
-            return dict(reason_code='PLATFORM_GAP', rc=None, cleanup_confirmed=True,
-                        snapshot=_gap_snapshot(CERT, flags, status))
-        if not plan:
-            return dict(reason_code='P1_TOOL_GAP', rc=None, cleanup_confirmed=True,
-                        snapshot=_cert_tool_gap())
-        require(plan == ((0, 'system'),))
-        binding = _CertStageBinding(run_id, target, task_uuid, CERT, 'system', 0)
-        try:
-            receipt = invoke(self.prepare, binding)
-            if receipt['reason_code'] not in ('COMMAND_OK', 'TOOL_UNAVAILABLE'):
-                raise _StageFailure(receipt['reason_code'], receipt['rc'], receipt['cleanup_confirmed'])
-        except _StageFailure as exc:
-            return exc.value()
-        return dict(reason_code=receipt['reason_code'], rc=receipt['rc'],
-                    cleanup_confirmed=receipt['cleanup_confirmed'], snapshot=copy.deepcopy(receipt['payload']))
-
+        def acquire(ordinal, stage):
+            binding = _CertStageBinding(run_id, target, task_uuid, CERT, stage, ordinal)
+            return invoke(self.prepare, binding)
+        return _project_cert_stages(flags, platform_snapshot, acquire, validate)
 
 def _json_guard(value):
     # Bound work before encoding/parsing producer fields. No arbitrary objects,
