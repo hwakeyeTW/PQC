@@ -5,6 +5,7 @@ worker groups and result bindings; Ansible owns normal module execution.
 The old independent-receipt transport remains separate.
 """
 import contextlib
+import contextvars
 import ctypes
 import hashlib
 import inspect
@@ -747,10 +748,552 @@ def _worker(ctx, prepared, stage, snapshot, slot, end, identity, local_tmp):
     return NativeWorker(**kwargs)
 
 
-def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, producer=bridge.PLATFORM):
+# B1 is an in-process acquisition session, not a serialized source grant.
+# The only projection authority is installed briefly by the same scheduler
+# while sealing the exact prefix it committed. It never crosses a worker or
+# survives the projection call.
+_B1_ACTIVE = contextvars.ContextVar('_pqc_b1_active', default=None)
+_B1_PROJECTION = contextvars.ContextVar('_pqc_b1_projection', default=None)
+_B1_STAGE_KEYS = frozenset(('ordinal', 'producer_id', 'stage', 'module', 'start_state',
+    'io_state', 'local_cleanup', 'remote_cleanup', 'reason_code', 'task_uuid',
+    'receipt_sha256', 'record_index'))
+_B1_HOST_KEYS = frozenset(('lifecycle_version', 'run_id', 'target_id', 'scope_sha256',
+    'rules_sha256', 'prefix_sha256', 'stages', 'stop_reason', 'ssh_local_halt',
+    'cleanup_unconfirmed', 'sealed_at', 'evidence_sha256', 'companions_sha256',
+    'outcomes_sha256', 'terminal_sha256'))
+_B1_RUN_KEYS = frozenset(('lifecycle_version', 'run_id', 'scope_sha256', 'rules_version',
+    'rules_sha256', 'started_at', 'finished_at', 'stop_reason', 'interrupted',
+    'cleanup_unconfirmed', 'host_facts_sha256s'))
+_B1_HOST_STOPS = batch._HOST_REASONS - {'COMPLETE', 'INCOMPLETE_COLLECTION', 'NO_VALID_RESULT'}
+_B1_STAGE_REASONS = (bridge.FAILURES | batch._FATAL | bridge.CONNECTIONS |
+                     {'COMMAND_OK', 'TOOL_UNAVAILABLE', 'NOT_SELECTED', 'NOT_DISPATCHED', 'STOPPED'})
+_B1_PENDING = {'NOT_SELECTED', 'NOT_DISPATCHED', 'STOPPED'}
+_B1_UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
+_B1_CLEANUP = {'NOT_REQUIRED', 'CONFIRMED', 'UNCONFIRMED'}
+
+
+def _b1_sha(value):
+    return hashlib.sha256(bridge.wire_bytes(value)).hexdigest()
+
+
+def _b1_hash(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _b1_digest(value):
+    return type(value) is str and bridge.SHA.fullmatch(value) is not None
+
+
+def _require_native_projection(prefix, run_id, target, flags, started_at, rules, facts):
+    session = _B1_ACTIVE.get()
+    _require(session is not None and session.owner_pid == os.getpid() and not session.finished,
+             'INVALID_NATIVE_RESULT')
+    active = _B1_PROJECTION.get()
+    _require(active is not None and active[0] is prefix and active[1] is facts
+             and active[2] is flags and active[3] is rules and active[4] == started_at
+             and facts['run_id'] == run_id and facts['target_id'] == target,
+             'INVALID_NATIVE_RESULT')
+
+
+def _b1_rules():
+    path = batch.ROOT / 'config/assessment_rules.yml'
+    before = batch._source_identity(str(path))
+    with path.open('rb') as stream:
+        raw = stream.read(bridge.assessment.MAX_RULE_BYTES + 1)
+    _require(batch._source_identity(str(path)) == before, 'INVALID_NATIVE_RESULT')
+    return raw, bridge.assessment.load_rules(raw)
+
+
+def _b1_validate_stages(stages, plan, records, uuids):
+    fixed = [(p, s, _descriptor(p, a2=True).module) for p, ss in plan for s in ss]
+    _require(type(stages) is list and len(stages) == len(fixed) <= 16, 'INVALID_NATIVE_RESULT')
+    actual = 0
+    stopped = False
+    last_record = -1
+    for ordinal, (row, descriptor) in enumerate(zip(stages, fixed)):
+        _require(type(row) is dict and row.keys() == _B1_STAGE_KEYS
+                 and type(row['ordinal']) is int and row['ordinal'] == ordinal
+                 and (row['producer_id'], row['stage'], row['module']) == descriptor
+                 and row['start_state'] in ('NOT_STARTED', 'STARTED', 'START_UNCERTAIN')
+                 and row['io_state'] in ('NOT_ENTERED', 'ENTERED', 'UNKNOWN')
+                 and row['local_cleanup'] in _B1_CLEANUP and row['remote_cleanup'] in _B1_CLEANUP
+                 and type(row['reason_code']) is str and row['reason_code'] in _B1_STAGE_REASONS,
+                 'INVALID_NATIVE_RESULT')
+        uid, digest, index = row['task_uuid'], row['receipt_sha256'], row['record_index']
+        if uid is not None:
+            _require(type(uid) is str and len(uid) <= 128 and _B1_UUID.fullmatch(uid)
+                     and uid not in uuids and row['reason_code'] not in _B1_PENDING,
+                     'INVALID_NATIVE_RESULT')
+            uuids.add(uid)
+        if row['start_state'] == 'NOT_STARTED':
+            _require(row['io_state'] == 'NOT_ENTERED' and digest is None and index is None
+                     and row['remote_cleanup'] == 'NOT_REQUIRED', 'INVALID_NATIVE_RESULT')
+            if row['reason_code'] in _B1_PENDING:
+                _require(uid is None and row['local_cleanup'] == 'NOT_REQUIRED', 'INVALID_NATIVE_RESULT')
+        else:
+            actual += 1
+            _require(not stopped and uid is not None and row['local_cleanup'] != 'NOT_REQUIRED'
+                     and row['reason_code'] not in _B1_PENDING, 'INVALID_NATIVE_RESULT')
+            if row['start_state'] == 'START_UNCERTAIN':
+                _require(digest is None and index is None, 'INVALID_NATIVE_RESULT')
+            if row['io_state'] != 'NOT_ENTERED' and digest is None:
+                _require(row['remote_cleanup'] == 'UNCONFIRMED', 'INVALID_NATIVE_RESULT')
+        if digest is not None:
+            _require(_b1_digest(digest) and uid is not None and row['start_state'] == 'STARTED'
+                     and row['io_state'] == 'ENTERED' and row['local_cleanup'] == row['remote_cleanup'] == 'CONFIRMED',
+                     'INVALID_NATIVE_RESULT')
+        if index is not None:
+            _require(digest is not None and type(index) is int and 0 <= index < len(records) and last_record <= index
+                     and records[index]['producer_id'] == row['producer_id'], 'INVALID_NATIVE_RESULT')
+            last_record = index
+        if ('UNCONFIRMED' in (row['local_cleanup'], row['remote_cleanup'])
+                or row['reason_code'] in batch._FATAL):
+            stopped = True
+    _require(actual <= 15, 'INVALID_NATIVE_RESULT')
+
+
+class _B1Session:
+    """One scheduler's actual stage facts and committed prefix, never a grant."""
+    def __init__(self, ctx, run_id, flags, plans, started_at):
+        _require(_is_a2(ctx) and ctx._batch_used and tuple(flags) == ctx._targets,
+                 'INVALID_NATIVE_RESULT')
+        self.ctx, self.run_id, self.started_at = ctx, run_id, started_at
+        self.owner_pid = os.getpid()
+        self.targets = tuple(ctx._targets)
+        self.scope = batch._native_b1_scope(ctx, flags)
+        self.scope_sha = _b1_sha(self.scope)
+        self.rules_raw, self.rules = _b1_rules()
+        self.rules_sha = _b1_hash(self.rules_raw)
+        self.rules_version = self.rules['rule_version']
+        self.rules_value_sha = _b1_sha(self.rules)
+        self.plans = {n: bridge._native_a2_plan(self.scope['flags'][n]) for n in ctx._targets}
+        _require(self.plans == plans, 'INVALID_NATIVE_RESULT')
+        self.stages = {n: [dict(ordinal=i, producer_id=p, stage=s, module=_descriptor(p, a2=True).module,
+            start_state='NOT_STARTED', io_state='NOT_ENTERED', local_cleanup='NOT_REQUIRED',
+            remote_cleanup='NOT_REQUIRED', reason_code='NOT_DISPATCHED', task_uuid=None,
+            receipt_sha256=None, record_index=None)
+            for i, (p, s) in enumerate((p, s) for p, ss in self.plans[n] for s in ss)]
+            for n in ctx._targets}
+        self.commits = {n: [] for n in ctx._targets}
+        self.last = {n: -1 for n in ctx._targets}
+        self.uuids = set()
+        self.pending = None
+        self.accepted = []  # single actual receipt references until record commit
+        self.sealed = {}
+        # Accepted remote interruption is independent of Controller signals.
+        self.run_interrupted = False
+        self.finished = False
+        self.run_digest = None
+
+    def active(self):
+        _require(_B1_ACTIVE.get() is self and os.getpid() == self.owner_pid and not self.finished,
+                 'INVALID_NATIVE_RESULT')
+
+    def check_frozen(self):
+        _require(self.scope_sha == _b1_sha(self.scope) and self.rules_value_sha == _b1_sha(self.rules)
+                 and self.rules_sha == _b1_hash(self.rules_raw)
+                 and self.rules_version == self.rules['rule_version'], 'INVALID_NATIVE_RESULT')
+
+    def _selected(self, name, producer, snapshot):
+        flags = self.scope['flags'][name]
+        if producer == bridge.PLATFORM:
+            return STAGES if snapshot is None or bridge._rpm_eligible(snapshot) else STAGES[:1]
+        if snapshot is None or bridge._platform_status(snapshot) != 'UNVERIFIED':
+            return ()
+        if producer == bridge.OPENSSL:
+            plan = bridge._openssl_plan(flags)
+        else:
+            plan = {bridge.POLICY: bridge._policy_plan, bridge.SSH: bridge._ssh_plan,
+                    bridge.CERT: bridge._cert_plan}[producer](flags, snapshot)
+        return tuple(stage for _, stage in plan)
+
+    def begin(self, ctx, run_id, name, producer, stage):
+        self.active()
+        self.check_frozen()
+        _require(not self.finished and not self.run_interrupted
+                 and ctx is self.ctx and run_id == self.run_id
+                 and name not in self.sealed and self.pending is None
+                 and batch._native_b1_scope(ctx, {n: ctx._decisions[n]['requested_flags']
+                     for n in ctx._targets}) == self.scope, 'INVALID_NATIVE_RESULT')
+        prior = self._records(name)
+        _require(len(prior) < len(self.plans[name]) and self.plans[name][len(prior)][0] == producer
+                 and not any(bridge.record_stop(r, staged_ssh=True) or bridge._host_local_stop(r, staged_ssh=True)
+                             for r in prior), 'INVALID_NATIVE_RESULT')
+        seen = self.accepted
+        _require(all(n == name and f['producer_id'] == producer and f['receipt_sha256'] == _b1_sha(proof.receipt)
+                     for n, f, proof in seen), 'INVALID_NATIVE_RESULT')
+        snapshot = prior[0]['snapshot'] if prior else None
+        if producer == bridge.PLATFORM and seen:
+            first = seen[0][2].receipt
+            _require(first['reason_code'] == 'COMMAND_OK', 'INVALID_NATIVE_RESULT')
+            snapshot = {**first['payload'], 'rpms': {}}
+        selected = self._selected(name, producer, snapshot)
+        _require(len(seen) < len(selected) and tuple(f['stage'] for _, f, _ in seen) == selected[:len(seen)]
+                 and selected[len(seen)] == stage, 'INVALID_NATIVE_RESULT')
+        fact, = (r for r in self.stages[name] if (r['producer_id'], r['stage']) == (producer, stage))
+        _require(fact['ordinal'] > self.last[name] and fact['reason_code'] == 'NOT_DISPATCHED',
+                 'INVALID_NATIVE_RESULT')
+        self.last[name] = fact['ordinal']
+        fact['reason_code'] = 'GUARD_REJECTED'
+        return fact
+
+    def task(self, fact, task_uuid):
+        self.active()
+        _require(type(task_uuid) is str and len(task_uuid) <= 128 and _B1_UUID.fullmatch(task_uuid)
+                 and task_uuid not in self.uuids, 'INVALID_NATIVE_RESULT')
+        fact['task_uuid'] = task_uuid
+        self.uuids.add(task_uuid)
+
+    def joined(self, name, fact, proof):
+        self.active()
+        # Called only by _stage after actual worker/stack cleanup. Keep the
+        # exact object, not just a NamedTuple/hash supplied to acquire().
+        _require(self.pending is None and fact is self.stages[name][fact['ordinal']]
+                 and proof.task_uuid == fact['task_uuid'], 'INVALID_NATIVE_RESULT')
+        self.pending = (name, fact, proof)
+
+    def accept(self, name, proof, receipt):
+        self.active()
+        _require(self.pending is not None and self.pending[0] == name
+                 and self.pending[2] is proof and proof.receipt is receipt, 'INVALID_NATIVE_RESULT')
+        fact = self.pending[1]
+        _require(fact['start_state'] == 'STARTED' and fact['io_state'] == 'ENTERED'
+                 and fact['local_cleanup'] == 'CONFIRMED', 'INVALID_NATIVE_RESULT')
+        digest = _b1_sha(receipt)
+        # Only the small journal update is alarm-atomic. A deadline during
+        # validation or hashing leaves pending unaccepted; one after this
+        # point keeps the validated digest, without creating a record.
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGALRM,))
+        try:
+            if signal.SIGALRM in signal.sigpending():
+                raise batch._Deadline()
+            fact.update(receipt_sha256=digest, remote_cleanup='CONFIRMED', reason_code=receipt['reason_code'])
+            self.accepted.append((name, fact, proof))
+            if receipt['reason_code'] == 'INTERRUPTED':
+                self.run_interrupted = True
+            self.pending = None
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    def reject(self):
+        self.active()
+        if self.pending is not None:
+            fact = self.pending[1]
+            fact.update(remote_cleanup='UNCONFIRMED', reason_code='REMOTE_CLEANUP_UNCONFIRMED')
+            self.pending = None
+            batch._latch_remote_cleanup()
+
+    def _reproduce(self, producer, platform_snapshot, flags, accepted):
+        # Reuse the fixed collectors' existing projection functions. This
+        # only checks the actual accepted data before a record can commit;
+        # it cannot start or authorize another worker.
+        receipts = {f['stage']: p.receipt for _, f, p in accepted}
+        stages = list(receipts)
+        if producer == bridge.PLATFORM:
+            _require(stages and stages[0] == STAGES[0], 'INVALID_NATIVE_RESULT')
+            first = receipts[STAGES[0]]
+            if first['reason_code'] != 'COMMAND_OK':
+                _require(len(stages) == 1, 'INVALID_NATIVE_RESULT')
+                return dict(reason_code=first['reason_code'], rc=first['rc'],
+                            cleanup_confirmed=True, snapshot=None)
+            snapshot = {**first['payload'], 'rpms': {}}
+            _require(stages == list(STAGES if bridge._rpm_eligible(snapshot) else STAGES[:1]),
+                     'INVALID_NATIVE_RESULT')
+            for i, stage in enumerate(stages[1:]):
+                r = receipts[stage]
+                if r['reason_code'] == 'COMMAND_OK':
+                    value = r['payload']
+                elif r['reason_code'] in bridge._STAGE_RPM_FAILURES:
+                    value = dict(state='ERROR', reason=bridge._STAGE_RPM_FAILURES[r['reason_code']], rows=[])
+                else:
+                    return dict(reason_code=r['reason_code'], rc=r['rc'], cleanup_confirmed=True, snapshot=None)
+                snapshot['rpms'][platform.PACKAGES[i]] = value
+            return dict(reason_code='COMMAND_OK', rc=0, cleanup_confirmed=True, snapshot=snapshot)
+        if producer == bridge.OPENSSL:
+            status = bridge._platform_status(platform_snapshot)
+            if status != 'UNVERIFIED':
+                _require(not receipts, 'INVALID_NATIVE_RESULT')
+                return dict(reason_code='PLATFORM_GAP', rc=None, cleanup_confirmed=True,
+                            snapshot=bridge._gap_snapshot(producer, flags, status))
+            _require(stages == [s for _, s in bridge._openssl_plan(flags)], 'INVALID_NATIVE_RESULT')
+            slots = {}
+            for stage, r in receipts.items():
+                reason = r['reason_code']
+                if reason == 'COMMAND_OK':
+                    slots[stage] = r['payload']
+                elif reason in bridge._STAGE_RPM_FAILURES:
+                    slots[stage] = dict(state='ERROR', reason=bridge._STAGE_RPM_FAILURES[reason], rc=None, rows=[])
+                else:
+                    return dict(reason_code=reason, rc=r['rc'], cleanup_confirmed=True, snapshot=None)
+            return dict(reason_code='COMMAND_OK', rc=0, cleanup_confirmed=True,
+                        snapshot=bridge._native_a1_openssl_snapshot(flags, platform_snapshot, slots))
+        consumed = []
+        def acquire(ordinal, stage):
+            _require(len(consumed) < len(stages) and stages[len(consumed)] == stage, 'INVALID_NATIVE_RESULT')
+            consumed.append(stage)
+            return receipts[stage]
+        project = {bridge.POLICY: bridge._project_policy_stages, bridge.SSH: bridge._project_ssh_stages,
+                   bridge.CERT: bridge._project_cert_stages}[producer]
+        value = project(flags, platform_snapshot, acquire, lambda fn, *a, **k: fn(*a, **k))
+        _require(consumed == stages, 'INVALID_NATIVE_RESULT')
+        return value
+
+    def commit(self, name, record, cancelled):
+        self.active()
+        self.check_frozen()
+        _require(self.pending is None and name not in self.sealed, 'INVALID_NATIVE_RESULT')
+        if cancelled():
+            return False
+        old = self.commits[name]
+        flags = self.scope['flags'][name]
+        producer = record['producer_id']
+        _require(len(old) < len(self.plans[name]) and self.plans[name][len(old)][0] == producer,
+                 'INVALID_NATIVE_RESULT')
+        accepted = self.accepted
+        _require(all(n == name and f['producer_id'] == producer and f['receipt_sha256'] == _b1_sha(p.receipt)
+                     for n, f, p in accepted), 'INVALID_NATIVE_RESULT')
+        # A guard/timeout/unknown result without a matching accepted receipt
+        # is a lifecycle stop, not an invented failed producer record.
+        if record['snapshot'] is None and (not accepted or accepted[-1][2].receipt['reason_code'] != record['reason_code']):
+            return False
+        prior = old[0][0]['snapshot'] if old else None
+        if record['snapshot'] is None and producer in (bridge.PLATFORM, bridge.OPENSSL):
+            last = accepted[-1][2].receipt
+            value = dict(reason_code=last['reason_code'], rc=last['rc'], cleanup_confirmed=True, snapshot=None)
+        else:
+            value = self._reproduce(producer, prior, flags, accepted)
+        _require(bridge.wire_bytes(value) == bridge.wire_bytes({k: record[k] for k in
+                 ('reason_code', 'rc', 'cleanup_confirmed', 'snapshot')}), 'INVALID_NATIVE_RESULT')
+        if record['snapshot'] is not None:
+            _require(not batch._remote_poisoned() and not batch._snapshot_poisoned(),
+                     'REMOTE_CLEANUP_UNCONFIRMED')
+        prefix = dict(native_prefix_version=1, run_id=self.run_id, target_id=name,
+                      records=[*(r for r, _, _ in old), record])
+        bridge._native_prefix_envelope(prefix, self.run_id, name, flags)
+        # Bind only the receipts used by this record; a failed whole producer
+        # does not claim its earlier uncommitted observations.
+        used = accepted if record['snapshot'] is not None else accepted[-1:]
+        entry = (record, _b1_sha(record), tuple(f['ordinal'] for _, f, _ in used))
+        if cancelled():
+            return False
+        # A single journal assignment is the commit point. Record indices are
+        # derived from this journal (never the legacy A2 row) at host seal.
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGALRM))
+        try:
+            pending = signal.sigpending()
+            if signal.SIGALRM in pending:
+                raise batch._Deadline()
+            if cancelled() or pending & {signal.SIGINT, signal.SIGTERM}:
+                return False
+            self.commits[name] = [*old, entry]
+            self.accepted = []
+            return True
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    def _records(self, name):
+        entries = self.commits[name]
+        _require(all(_b1_sha(r) == digest for r, digest, _ in entries), 'INVALID_NATIVE_RESULT')
+        return [r for r, _, _ in entries]
+
+    def seal(self, name, stop, cancelled):
+        self.active()
+        self.check_frozen()
+        _require(name not in self.sealed and not self.finished, 'INVALID_NATIVE_RESULT')
+        self.reject()
+        self.accepted = []
+        flags = self.scope['flags'][name]
+        records = self._records(name)
+        stages = self.stages[name]
+        for i, (_, _, ordinals) in enumerate(self.commits[name]):
+            for ordinal in ordinals:
+                _require(stages[ordinal]['record_index'] is None, 'INVALID_NATIVE_RESULT')
+                stages[ordinal]['record_index'] = i
+        cleanup = any('UNCONFIRMED' in (r['local_cleanup'], r['remote_cleanup']) for r in stages)
+        local_halt = any(bridge._host_local_stop(r, staged_ssh=True) for r in records)
+        if cleanup:
+            stop = 'REMOTE_CLEANUP_UNCONFIRMED'
+        elif cancelled():
+            stop = 'INTERRUPTED'
+        if stop is None and not self.plans[name]:
+            stop = 'NO_EXECUTABLE_COLLECTORS'
+        # Pending potential slots are either ineligible by the validated
+        # prerequisite/plan or not dispatched because the host stopped.
+        prerequisite = records[0]['snapshot'] if records else None
+        for fact in stages:
+            if fact['reason_code'] == 'NOT_DISPATCHED':
+                known = prerequisite is not None and fact['stage'] not in self._selected(
+                    name, fact['producer_id'], prerequisite)
+                fact['reason_code'] = ('NOT_SELECTED' if known or fact['ordinal'] < self.last[name] or
+                    (stop is None and not local_halt) else 'STOPPED')
+        prefix = dict(native_prefix_version=1, run_id=self.run_id, target_id=name, records=records)
+        facts = dict(lifecycle_version=1, run_id=self.run_id, target_id=name,
+            scope_sha256=self.scope_sha, rules_sha256=self.rules_sha, prefix_sha256=_b1_sha(prefix),
+            stages=stages, stop_reason=stop, ssh_local_halt=local_halt, cleanup_unconfirmed=cleanup,
+            sealed_at=bridge.stamp(), evidence_sha256=None, companions_sha256=None,
+            outcomes_sha256=None, terminal_sha256=None)
+        _b1_validate_stages(stages, self.plans[name], records, set())
+        _require(stop is None or stop in _B1_HOST_STOPS, 'INVALID_NATIVE_RESULT')
+        _require(not any(r['record_index'] is not None and r['receipt_sha256'] is None for r in stages),
+                 'INVALID_NATIVE_RESULT')
+        token = _B1_PROJECTION.set((prefix, facts, flags, self.rules, self.started_at))
+        try:
+            projection = bridge._normalize_native_prefix(prefix, self.run_id, name, flags, self.started_at, self.rules, facts)
+        finally:
+            _B1_PROJECTION.reset(token)
+        # Pure bounded terminal projection does not dispatch, renew a worker
+        # horizon or discard the prefix when acquisition timed out. Observe
+        # cancellation again after normalizing and before sealing this host.
+        while True:
+            if cancelled() and not cleanup:
+                facts['stop_reason'] = 'INTERRUPTED'
+            terminal = batch._native_b1_host(name, flags, projection, facts)
+            outcomes = [terminal['platform'], *terminal['collectors']]
+            doc = projection.document
+            facts['sealed_at'] = bridge.stamp()
+            doc['hosts'][0].update(host_state=terminal['host_state'], reason_code=terminal['reason_code'])
+            state = terminal['host_state'] if terminal['host_state'] in ('COMPLETE', 'PARTIAL') else 'ERROR'
+            doc['run'].update(run_state=state, recorded_at=facts['sealed_at'], finished_at=facts['sealed_at'])
+            bridge.evidence.validate_document(doc)
+            facts.update(evidence_sha256=_b1_hash(bridge.evidence._encode(doc)),
+                companions_sha256=_b1_sha(projection.companions), outcomes_sha256=_b1_sha(outcomes),
+                terminal_sha256=_b1_sha(terminal))
+            _require(len(bridge.wire_bytes(facts)) <= 16 * 1024, 'HANDOFF_SIZE_LIMIT')
+            result = dict(prefix=prefix, facts=facts, evidence=doc, companions=projection.companions,
+                          outcomes=outcomes, terminal=terminal)
+            # The seal point is tiny and parent-owned. A signal pending before
+            # it is observed as host cancellation, not a later host rewrite.
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
+            try:
+                late = (cancelled() or bool(signal.sigpending() & {signal.SIGINT, signal.SIGTERM}))
+                if not late or cleanup or facts['stop_reason'] == 'INTERRUPTED':
+                    self.sealed[name] = (result, _b1_sha(facts))
+                    break
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        return terminal
+
+    def finish(self, stop, cancelled, cleanup):
+        self.active()
+        self.check_frozen()
+        _require(not self.finished and tuple(self.sealed) == self.targets, 'INVALID_NATIVE_RESULT')
+        rows = [r[0] for r in self.sealed.values()]
+        cleanup = cleanup or any(r['facts']['cleanup_unconfirmed'] for r in rows)
+        if cleanup and stop not in ('REMOTE_CLEANUP_UNCONFIRMED', 'CONTROLLER_CLEANUP_UNCONFIRMED'):
+            stop = 'REMOTE_CLEANUP_UNCONFIRMED'
+        while True:
+            interrupted = self.run_interrupted or cancelled()
+            reason = 'INTERRUPTED' if interrupted else stop
+            rc, manifest = batch._native_b1_manifest(self.scope, [r['terminal'] for r in rows], reason)
+            facts = dict(lifecycle_version=1, run_id=self.run_id, scope_sha256=self.scope_sha,
+                rules_version=self.rules_version, rules_sha256=self.rules_sha, started_at=self.started_at,
+                finished_at=bridge.stamp(), stop_reason=reason, interrupted=interrupted,
+                cleanup_unconfirmed=cleanup, host_facts_sha256s=[h for _, h in self.sealed.values()])
+            result = dict(run_id=self.run_id, scope=self.scope, run_facts=facts, hosts=rows, manifest=manifest)
+            self.run_digest = _b1_sha(facts)
+            self.validate(result, rc)
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
+            try:
+                late = cancelled() or bool(signal.sigpending() & {signal.SIGINT, signal.SIGTERM})
+                if not late or interrupted:
+                    self.finished = True
+                    return rc, result
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    def validate(self, result, rc):
+        # Revalidate exactly the session's committed facts and projections.
+        # Digests are integrity bindings, not grants to acquire or write native.
+        self.check_frozen()
+        _require(type(result) is dict and result.keys() == {'run_id', 'scope', 'run_facts', 'hosts', 'manifest'}
+                 and result['run_id'] == self.run_id and _b1_sha(result['scope']) == self.scope_sha,
+                 'INVALID_NATIVE_RESULT')
+        run, hosts = result['run_facts'], result['hosts']
+        _require(type(run) is dict and run.keys() == _B1_RUN_KEYS
+                 and type(run['lifecycle_version']) is int and run['lifecycle_version'] == 1
+                 and (run['run_id'], run['scope_sha256'], run['rules_version'], run['rules_sha256'], run['started_at']) ==
+                     (self.run_id, self.scope_sha, self.rules_version, self.rules_sha, self.started_at)
+                 and type(run['interrupted']) is bool and type(run['cleanup_unconfirmed']) is bool
+                 and (run['stop_reason'] is None or run['stop_reason'] in batch._FATAL)
+                 and run['interrupted'] == (run['stop_reason'] == 'INTERRUPTED')
+                 and (not run['cleanup_unconfirmed'] or run['stop_reason'] in ('INTERRUPTED',
+                     'REMOTE_CLEANUP_UNCONFIRMED', 'CONTROLLER_CLEANUP_UNCONFIRMED'))
+                 and _b1_sha(run) == self.run_digest
+                 and type(hosts) is list and len(hosts) == len(self.targets)
+                 and type(run['host_facts_sha256s']) is list and len(run['host_facts_sha256s']) == len(hosts)
+                 and len(bridge.wire_bytes(run)) <= 4 * 1024, 'INVALID_NATIVE_RESULT')
+        stamp = bridge.evidence._timestamp_key
+        bridge.evidence.STAMP.check(run['finished_at'], '$lifecycle.finished_at')
+        uuids, terminal_rows, size, cleanup = set(), [], len(bridge.wire_bytes(run)), False
+        for i, (name, row) in enumerate(zip(self.targets, hosts)):
+            _require(type(row) is dict and row.keys() == {'prefix', 'facts', 'evidence', 'companions', 'outcomes', 'terminal'},
+                     'INVALID_NATIVE_RESULT')
+            facts, prefix = row['facts'], row['prefix']
+            _require(type(facts) is dict and facts.keys() == _B1_HOST_KEYS
+                     and type(facts['lifecycle_version']) is int and facts['lifecycle_version'] == 1
+                     and (facts['run_id'], facts['target_id'], facts['scope_sha256'], facts['rules_sha256']) ==
+                         (self.run_id, name, self.scope_sha, self.rules_sha)
+                     and type(facts['ssh_local_halt']) is bool and type(facts['cleanup_unconfirmed']) is bool
+                     and (facts['stop_reason'] is None or facts['stop_reason'] in _B1_HOST_STOPS)
+                     and _b1_sha(facts) == self.sealed[name][1] == run['host_facts_sha256s'][i]
+                     and facts['prefix_sha256'] == _b1_sha(prefix), 'INVALID_NATIVE_RESULT')
+            bridge._native_prefix_envelope(prefix, self.run_id, name, self.scope['flags'][name])
+            _require(prefix['records'] == self._records(name), 'INVALID_NATIVE_RESULT')
+            _b1_validate_stages(facts['stages'], self.plans[name], prefix['records'], uuids)
+            bridge.evidence.STAMP.check(facts['sealed_at'], '$lifecycle.sealed_at')
+            _require(stamp(self.started_at) <= stamp(facts['sealed_at']) <= stamp(run['finished_at'])
+                     and all(stamp(self.started_at) <= stamp(r['observed_at']) <= stamp(facts['sealed_at'])
+                             for r in prefix['records']), 'INVALID_NATIVE_RESULT')
+            _require(facts['ssh_local_halt'] == any(bridge._host_local_stop(r, staged_ssh=True) for r in prefix['records'])
+                     and facts['cleanup_unconfirmed'] == any('UNCONFIRMED' in (f['local_cleanup'], f['remote_cleanup'])
+                             for f in facts['stages']), 'INVALID_NATIVE_RESULT')
+            cleanup |= facts['cleanup_unconfirmed']
+            n = len(bridge.wire_bytes(facts))
+            _require(n <= 16 * 1024, 'HANDOFF_SIZE_LIMIT')
+            size += n
+            doc = row['evidence']
+            bridge.evidence.validate_document(doc)
+            _require(_b1_hash(bridge.evidence._encode(doc)) == facts['evidence_sha256']
+                     and _b1_sha(row['companions']) == facts['companions_sha256']
+                     and _b1_sha(row['outcomes']) == facts['outcomes_sha256']
+                     and _b1_sha(row['terminal']) == facts['terminal_sha256']
+                     and row['outcomes'] == [row['terminal']['platform'], *row['terminal']['collectors']]
+                     and doc['run']['run_id'] == self.run_id and doc['run']['started_at'] == self.started_at
+                     and doc['run']['recorded_at'] == doc['run']['finished_at'] == facts['sealed_at']
+                     and doc['run']['source'] == dict(source_kind='NATIVE_COLLECTOR', producer_id='pqc-producer-bridge',
+                         producer_version='1.0.0', origin_ref='i2-native-a2', input_sha256=None)
+                     and doc['hosts'] == [bridge.host_record(self.run_id, name, row['terminal']['host_state'],
+                                                            row['terminal']['reason_code'])], 'INVALID_NATIVE_RESULT')
+            refs = [cid for outcome in row['outcomes'] for cid in outcome['collection_ids']]
+            _require(len(refs) == len(set(refs)) == len(doc['collections'])
+                     and set(refs) == {c['collection_id'] for c in doc['collections']}, 'INVALID_NATIVE_RESULT')
+            sources = {r['producer_id']: _b1_sha(r['snapshot']) for r in prefix['records'] if r['snapshot'] is not None}
+            _require(all(c['source'] == dict(source_kind='NATIVE_COLLECTOR', producer_id=c['collector_id'],
+                         producer_version=bridge.VERSIONS[c['collector_id']], origin_ref='i2-native-a2',
+                         input_sha256=sources[c['collector_id']]) for c in doc['collections']), 'INVALID_NATIVE_RESULT')
+            projection = bridge.HostProjection(doc, {c['collector_id']: c for c in row['outcomes']},
+                row['companions'], 0, bridge.record_stop(prefix['records'][-1], staged_ssh=True)
+                if prefix['records'] else None)
+            _require(batch._native_b1_host(name, self.scope['flags'][name], projection, facts) == row['terminal'],
+                     'INVALID_NATIVE_RESULT')
+            terminal_rows.append(row['terminal'])
+        _require(size <= 164 * 1024 and (not cleanup or run['cleanup_unconfirmed'])
+                 and batch._native_b1_manifest(self.scope, terminal_rows, run['stop_reason']) == (rc, result['manifest']),
+                 'INVALID_NATIVE_RESULT')
+
+
+def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, producer=bridge.PLATFORM, session=None):
     start = time.monotonic()
     end = min(start + STAGE_SECONDS, horizon)
     work_end = end - CLEANUP_SECONDS
+    fact = None
+    if session is not None:
+        if cancelled() or time.monotonic() >= work_end:
+            return ('INTERRUPTED' if cancelled() else 'CONTROLLER_TIMEOUT'), None, None
+        # Include lifecycle selection and hashing in the same absolute stage
+        # budget; do not reset the deadline for native preparation.
+        with batch._deadline(work_end-time.monotonic()):
+            fact = session.begin(ctx, run_id, name, producer, stage)
     worker = slot = receipt = None
     launching = False
     reason = 'CONTROLLER_TIMEOUT'
@@ -765,6 +1308,8 @@ def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, 
                          and not batch._remote_poisoned() and not batch._snapshot_poisoned()
                          and _same_code(identity, a2=_is_a2(ctx)))
                 prepared = _prepare(ctx, name, stage, producer)
+                if fact is not None:
+                    session.task(fact, prepared[1]._uuid)
                 _require(prepared[-1] == expected, 'CONNECTION_CONTEXT_DRIFT')
                 snapshot = stack.enter_context(batch._validated_snapshot(expected[-3], expected[-2], native_transport=True))
                 local_tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix='pqc-native-'))
@@ -773,7 +1318,11 @@ def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, 
                 _require(not cancelled() and time.monotonic() < work_end)
                 launching = True
                 try:
+                    if fact is not None:
+                        fact['start_state'] = 'START_UNCERTAIN'
                     worker.start()
+                    if fact is not None:
+                        fact['start_state'] = 'STARTED'
                 finally:
                     launching = False
                 while worker.is_alive() and not cancelled() and not batch._remote_poisoned():
@@ -790,6 +1339,8 @@ def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, 
                         _require(_same_code(identity, a2=_is_a2(ctx)) and time.monotonic() < work_end)
                         receipt = checked
                         reason = receipt['reason_code']
+                    elif fact is not None and local_clean and not cancelled():
+                        reason = 'CONTROLLER_WORKER_FAILED'
         except batch._Deadline:
             receipt = None
             reason = 'CONTROLLER_TIMEOUT'
@@ -800,7 +1351,7 @@ def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, 
             if worker is not None and worker.pid is not None and not local_clean:
                 local_clean = batch._stop_workers([worker], deadline=end)
             elif worker is None or worker.pid is None:
-                local_clean = True
+                local_clean = fact is None or fact['start_state'] == 'NOT_STARTED'
     except Exception:
         local_clean = False
     finally:
@@ -813,21 +1364,35 @@ def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, 
             batch._latch_snapshot_cleanup()
     if cancelled():
         reason, receipt = 'INTERRUPTED', None
+    if fact is not None:
+        launched = fact['start_state'] != 'NOT_STARTED'
+        entered = bool(slot and slot.started.value)
+        fact['io_state'] = ('ENTERED' if entered else 'UNKNOWN' if launched and
+                            (fact['start_state'] == 'START_UNCERTAIN' or not local_clean) else 'NOT_ENTERED')
+        fact['local_cleanup'] = ('UNCONFIRMED' if not local_clean or time.monotonic() >= end or batch._snapshot_poisoned() else
+                                 'CONFIRMED' if launched or fact['task_uuid'] else 'NOT_REQUIRED')
+        fact['remote_cleanup'] = 'NOT_REQUIRED' if fact['io_state'] == 'NOT_ENTERED' else 'UNCONFIRMED'
+        fact['reason_code'] = reason
     if (not local_clean or time.monotonic() >= end or batch._snapshot_poisoned()
-            or (slot and slot.started.value and (receipt is None or not receipt['cleanup_confirmed']))):
+            or (slot and slot.started.value and (receipt is None or not receipt['cleanup_confirmed']))
+            or (fact is not None and fact['io_state'] == 'UNKNOWN')):
         batch._latch_remote_cleanup()
+        if fact is not None:
+            fact['reason_code'] = 'REMOTE_CLEANUP_UNCONFIRMED'
         return 'REMOTE_CLEANUP_UNCONFIRMED', None, None
     proof = (_NativeStageReceipt(run_id, name, slot.task_id, producer, stage,
                                  slot.module, receipt) if receipt is not None else None)
+    if session is not None and proof is not None:
+        session.joined(name, fact, proof)
     return reason, receipt, proof
 
 
-def _collect_a1_host(ctx, run_id, name, row, plan, expected, identity, end, cancelled, used):
+def _collect_a1_host(ctx, run_id, name, row, plan, expected, identity, end, cancelled, used, *, session=None):
     """Consume only joined fixed-stage results from this host and run."""
     a2 = _is_a2(ctx)
     flags = row['requested_flags']
     proofs = row['native_receipts']
-    started_at = bridge.stamp()
+    started_at = session.started_at if session is not None else bridge.stamp()
     acquired = set()
     planned = dict(plan)
     # Reserve each fixed producer horizon once, within the immutable host/run
@@ -846,13 +1411,15 @@ def _collect_a1_host(ctx, run_id, name, row, plan, expected, identity, end, canc
 
     def acquire(producer, stage):
         remaining()
+        _require(session is None or not session.run_interrupted, 'INVALID_NATIVE_RESULT')
         if a2:
             _require(stage in planned[producer] and (producer, stage) not in acquired
                      and not cancelled() and not batch._remote_poisoned()
                      and not batch._snapshot_poisoned(), 'INVALID_NATIVE_RESULT')
             acquired.add((producer, stage))
         reason, receipt, proof = _stage(ctx, run_id, name, stage, expected, identity,
-                                       producer_end, cancelled, producer=producer)
+                                       producer_end, cancelled, producer=producer,
+                                       **({'session': session} if session is not None else {}))
         if receipt is not None:
             try:
                 _require(type(proof) is _NativeStageReceipt
@@ -868,12 +1435,23 @@ def _collect_a1_host(ctx, run_id, name, row, plan, expected, identity, end, canc
                         _require(producer not in (bridge.OPENSSL, bridge.POLICY, bridge.CERT)
                                  or not bridge._uncertain(receipt['payload']), 'REMOTE_CLEANUP_UNCONFIRMED')
                         _require(not batch._remote_poisoned() and not batch._snapshot_poisoned())
+                    if session is not None:
+                        session.accept(name, proof, receipt)
+            except batch._Deadline:
+                if session is not None:
+                    session.reject()
+                raise
             except Exception:
+                if session is not None:
+                    session.reject()
                 batch._latch_remote_cleanup()
                 return 'REMOTE_CLEANUP_UNCONFIRMED', None
             used.add(proof.task_uuid)
-            proofs.append(proof)
-        elif proof is not None:
+            if session is None:
+                proofs.append(proof)
+        elif proof is not None or (session is not None and session.pending is not None):
+            if session is not None:
+                session.reject()
             batch._latch_remote_cleanup()
             return 'REMOTE_CLEANUP_UNCONFIRMED', None
         return reason, receipt
@@ -883,6 +1461,11 @@ def _collect_a1_host(ctx, run_id, name, row, plan, expected, identity, end, canc
                     connection='CONNECTED', records=records)
 
     def commit(record):
+        if session is not None:
+            with batch._deadline(remaining()):
+                if session.commit(name, record, cancelled):
+                    row['records'].append(record)
+            return
         if a2:
             with batch._deadline(remaining()):
                 data = envelope([*row['records'], record])
@@ -904,9 +1487,14 @@ def _collect_a1_host(ctx, run_id, name, row, plan, expected, identity, end, canc
         rc = receipt['rc'] if receipt is not None else None
         if typed == 'COMMAND_FAILED' and rc is None:
             typed = 'INVALID_ADAPTER_RESULT'
-        row['records'].append(bridge.record(producer, dict(reason_code=typed, rc=rc,
-            cleanup_confirmed=typed != 'REMOTE_CLEANUP_UNCONFIRMED', snapshot=None),
-            flags, prerequisite, run_id, name, staged_openssl=producer == bridge.OPENSSL))
+        if session is None or (receipt is not None and not cancelled()):
+            record = bridge.record(producer, dict(reason_code=typed, rc=rc,
+                cleanup_confirmed=typed != 'REMOTE_CLEANUP_UNCONFIRMED', snapshot=None),
+                flags, prerequisite, run_id, name, staged_openssl=producer == bridge.OPENSSL)
+            if session is None:
+                row['records'].append(record)
+            else:
+                commit(record)
         stop = 'INTERRUPTED' if cancelled() else (reason if reason in batch._FATAL else None)
         row['reason_code'] = (reason if reason in batch._HOST_REASONS else
                               'INCOMPLETE_COLLECTION' if prerequisite is not None else 'NO_VALID_RESULT')
@@ -981,7 +1569,7 @@ def _collect_a1_host(ctx, run_id, name, row, plan, expected, identity, end, canc
         if a2:
             return _complete_a2_host(row, plan, snapshot, run_id, name, started_at,
                                      end, cancelled, acquire, commit, remaining,
-                                     set_producer_end)
+                                     set_producer_end, session=session)
         complete = ((status == 'OUT_OF_SCOPE' or (status == 'UNVERIFIED' and bridge._rpm_eligible(snapshot)
                      and all(p['state'] in ('COLLECTED', 'ABSENT') for p in snapshot['rpms'].values())))
                     and all(v['state'] in ('COLLECTED', 'NOT_APPLICABLE', 'NOT_SCANNED') for v in ssl_snapshot['slots'].values()))
@@ -1001,7 +1589,7 @@ def _collect_a1_host(ctx, run_id, name, row, plan, expected, identity, end, canc
 
 
 def _complete_a2_host(row, plan, snapshot, run_id, name, started_at, end, cancelled,
-                      acquire, commit, remaining, set_producer_end):
+                      acquire, commit, remaining, set_producer_end, *, session=None):
     flags = row['requested_flags']
     projections = {bridge.POLICY: bridge._project_policy_stages,
                    bridge.SSH: bridge._project_ssh_stages,
@@ -1054,6 +1642,8 @@ def _complete_a2_host(row, plan, snapshot, run_id, name, started_at, end, cancel
             return 'INTERRUPTED' if cancelled() else (fatal or stop)
         if local_stop:
             break
+    if session is not None:
+        return 'INTERRUPTED' if cancelled() else None
     # Existing closed handoff grammar is reused only for validation and
     # terminal coverage. Its synthetic projection is neither published nor
     # returned. Native authority remains the separately joined proofs.
@@ -1099,14 +1689,24 @@ def _execute_collectors_a2(ctx):
     return _run(ctx, a1=True)
 
 
-def _run(ctx, *, a1):
+def _execute_collectors_b1(ctx):
+    _require(_is_a2(ctx), 'INVALID_NATIVE_RESULT')
+    return _run(ctx, a1=True, b1=True)
+
+
+def _run(ctx, *, a1, b1=False):
     a2 = _is_a2(ctx)
     _require(type(ctx) in ((batch._NativeCollectorContext, batch._NativeCollectorA2Context)
                            if a1 else (batch._NativePlatformContext,))
              and not ctx._batch_used
              and threading.current_thread() is threading.main_thread() and threading.active_count() == 1
              and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0))
+    _require(not b1 or (a2 and a1 and not signal.pthread_sigmask(signal.SIG_BLOCK, set()) &
+                        {signal.SIGINT, signal.SIGTERM}), 'INVALID_NATIVE_RESULT')
     ctx._batch_used = True
+    session = None
+    result = None
+    run_started_at = bridge.stamp() if b1 else None
     run_id = ctx._request['run_id'] or 'native-' + uuid.uuid4().hex
     from ansible import constants as C, context
     _require(not context.CLIARGS.get('extra_vars') and not C.DEFAULT_KEEP_REMOTE_FILES
@@ -1142,6 +1742,8 @@ def _run(ctx, *, a1):
                         if (producer, stage) != (bridge.PLATFORM, STAGES[0]):
                             _require(_prepare(ctx, name, stage, producer)[-1] == baseline,
                                      'CONNECTION_CONTEXT_DRIFT')
+            if b1:
+                session = _B1Session(ctx, run_id, flags, plans, run_started_at)
         else:
             identity = (_code_identity(),)
             expected = {name: _prepare(ctx, name, STAGES[0])[-1] for name in ctx._targets}
@@ -1159,33 +1761,51 @@ def _run(ctx, *, a1):
     libc, old = ctypes.CDLL(None, use_errno=True), ctypes.c_int()
     _require(libc.prctl(37, ctypes.byref(old), 0, 0, 0) == 0 and libc.prctl(36, 1, 0, 0, 0) == 0)
     handlers = {}
+    session_token = _B1_ACTIVE.set(session) if session is not None else None
 
     def cancel(*_):
         nonlocal interrupted
         interrupted = True
+        if session is not None:
+            session.run_interrupted = True
 
     try:
         for sig in (signal.SIGINT, signal.SIGTERM):
             handlers[sig] = signal.signal(sig, cancel)
-        for name in ctx._targets:
+        for name in (session.targets if session is not None else ctx._targets):
             row = dict(target_id=name, attempted=False, host_state='NOT_ATTEMPTED',
                        reason_code=stop or 'NO_EXECUTABLE_COLLECTORS', snapshot=None)
             if a1:
                 row.update(records=[], native_receipts=[], requested_flags=flags[name])
             rows.append(row)
-            if interrupted:
+            if interrupted or (session is not None and session.run_interrupted):
                 stop = 'INTERRUPTED'
             elif batch._remote_poisoned() or batch._snapshot_poisoned():
                 stop = 'REMOTE_CLEANUP_UNCONFIRMED'
+            if session is not None and not stop and eligible[name] and time.monotonic() >= horizon:
+                stop = 'CONTROLLER_TIMEOUT'
             if stop or not eligible[name]:
                 if stop:
                     row['reason_code'] = stop
+                if session is not None:
+                    session.seal(name, stop or 'NO_EXECUTABLE_COLLECTORS', lambda: interrupted)
                 continue
             end = min(horizon, time.monotonic()+budgets[name])
-            row.update(attempted=True, host_state='ERROR')
+            if session is None:
+                row.update(attempted=True, host_state='ERROR')
             if a1:
                 stop = _collect_a1_host(ctx, run_id, name, row, plans[name], expected[name],
-                                        identity, end, lambda: interrupted, used_task_ids)
+                                        identity, end, lambda: interrupted, used_task_ids, session=session)
+                if session is not None:
+                    # This stop comes from the actual trusted scheduler,
+                    # not an unvalidated receipt or serialized fact. Keep
+                    # it before seal/final cleanup can change the reason.
+                    if stop == 'INTERRUPTED':
+                        session.run_interrupted = True
+                    if session.run_interrupted and stop not in (
+                            'REMOTE_CLEANUP_UNCONFIRMED', 'CONTROLLER_CLEANUP_UNCONFIRMED'):
+                        stop = 'INTERRUPTED'
+                    session.seal(name, stop, lambda: interrupted)
                 continue
             for ordinal, stage in enumerate(STAGES):
                 reason, receipt, _ = _stage(ctx, run_id, name, stage, expected[name], identity, end, lambda: interrupted)
@@ -1228,9 +1848,17 @@ def _run(ctx, *, a1):
             if libc.prctl(36, old.value, 0, 0, 0) != 0:
                 batch._latch_remote_cleanup()
                 stop = 'CONTROLLER_CLEANUP_UNCONFIRMED'
+            if session is not None and len(session.sealed) == len(session.targets):
+                result = session.finish(stop, lambda: interrupted,
+                    batch._remote_poisoned() or batch._snapshot_poisoned())
         finally:
+            if session_token is not None:
+                _B1_ACTIVE.reset(session_token)
             for sig, previous in handlers.items():
                 signal.signal(sig, previous)
+    if session is not None:
+        _require(result is not None, 'INVALID_NATIVE_RESULT')
+        return result
     if interrupted:
         stop = 'INTERRUPTED'
     state, reason, rc = batch._run_state(rows, stop)

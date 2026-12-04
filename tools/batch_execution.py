@@ -1978,6 +1978,13 @@ def _execute_native_collectors_a2(ctx):
     return native_transport._execute_collectors_a2(ctx)
 
 
+def _execute_native_collectors_b1(ctx):
+    # Same exact A2 context and one scheduler invocation. No public source,
+    # registry, arbitrary rules, callback or serialized lifecycle input.
+    from tools import native_transport
+    return native_transport._execute_collectors_b1(ctx)
+
+
 def _stop_s1():
     raise Denied(2, 'LIVE_NOT_AVAILABLE')
 
@@ -4158,6 +4165,80 @@ def _valid_v2_outcome(row, flag, requested, cap):
             return False
         reduced['reason_code'] = 'INVALID_ADAPTER_RESULT'
     return _valid_outcome(reduced, flag, requested) and (row['state'] != 'UNREACHABLE' or not ids)
+
+
+def _native_b1_scope(ctx, flags):
+    # This small value is frozen before dispatch, not derived from results.
+    return dict(target_ids=list(ctx._targets), flags=copy.deepcopy(flags),
+        limits=dict(max_hosts=ctx._request['max_hosts'], forks=ctx._request['forks'],
+                    serial=2, ssh_timeout_s=15, command_timeout_s=30),
+        profile=ctx._request['profile'])
+
+
+def _native_b1_host(name, flags, projection, facts):
+    """Native terminal derivation; the old V2 reducer is intentionally unchanged."""
+    from tools import scan_collectors as bridge
+    stages, stop = facts['stages'], facts['stop_reason']
+    attempted = any(s['start_state'] != 'NOT_STARTED' for s in stages)
+    caps = {bridge.PLATFORM: 10, bridge.PACKAGES: 2, bridge.SSL: 261, bridge.POLICY_FLAG: 9,
+            bridge.SSHD: 8, bridge.KEYS: 1, bridge.CERT_FLAG: 3, bridge.NGINX: 0, bridge.TLS: 0}
+    outcomes = projection.outcomes
+    require(outcomes.keys() == set(caps)
+            and _valid_v2_outcome(outcomes[bridge.PLATFORM], bridge.PLATFORM, any(flags.values()), 10)
+            and all(_valid_v2_outcome(outcomes[f], f, flags[f], caps[f]) for f in _COLLECTORS),
+            3, 'INVALID_TERMINAL_MANIFEST')
+    if not attempted:
+        require(not projection.document['collections'] and not projection.companions
+                and all(c['state'] == 'NOT_SCANNED' for c in outcomes.values())
+                and (not any(flags.values()) or stop is not None), 3, 'INVALID_NATIVE_RESULT')
+        reason = ('INTERRUPTED' if stop == 'INTERRUPTED' else 'GUARD_REJECTED' if stop == 'GUARD_REJECTED'
+                  else 'NO_EXECUTABLE_COLLECTORS' if stop in (None, 'NO_EXECUTABLE_COLLECTORS')
+                  else 'NOT_DISPATCHED' if stop == 'NOT_DISPATCHED' else 'STOPPED')
+        state = 'NOT_ATTEMPTED'
+        gap = reason if reason in _OUTCOMES['NOT_SCANNED'] else 'STOPPED'
+        outcomes = {f: bridge.outcome(f, c['requested'], 'NOT_SCANNED', gap if c['requested'] else 'DISABLED')
+                    for f, c in outcomes.items()}
+    else:
+        require(any(flags.values()), 3, 'INVALID_NATIVE_RESULT')
+        if facts['cleanup_unconfirmed']:
+            require(stop in ('REMOTE_CLEANUP_UNCONFIRMED', 'CONTROLLER_CLEANUP_UNCONFIRMED'),
+                    3, 'INVALID_NATIVE_RESULT')
+        if projection.special is not None:
+            require(stop in (projection.special, 'INTERRUPTED', 'REMOTE_CLEANUP_UNCONFIRMED',
+                             'CONTROLLER_CLEANUP_UNCONFIRMED'), 3, 'INVALID_NATIVE_RESULT')
+        requested = [outcomes[f] for f in _COLLECTORS if flags[f]]
+        complete = (bool(requested) and all(c['state'] in _FULL for c in requested)
+                    and outcomes[bridge.PLATFORM]['state'] in _FULL and not facts['ssh_local_halt']
+                    and any(s['producer_id'] != bridge.PLATFORM and s['receipt_sha256'] is not None
+                            and s['record_index'] is not None for s in stages))
+        if stop == 'CONNECTION_FAILED':
+            state, reason = 'UNREACHABLE', stop
+        elif stop is not None:
+            state, reason = 'ERROR', stop
+        elif complete:
+            state, reason = 'COMPLETE', 'COMPLETE'
+        elif any(c['state'] in _VALID for c in requested):
+            state, reason = 'PARTIAL', 'INCOMPLETE_COLLECTION'
+        else:
+            state, reason = 'ERROR', 'NO_VALID_RESULT'
+    return dict(target_id=name, attempted=attempted, host_state=state, reason_code=reason,
+                collectors=[outcomes[f] for f in _COLLECTORS], platform=outcomes[bridge.PLATFORM])
+
+
+def _native_b1_manifest(scope, rows, stop):
+    # V2-compatible fields, but not the synthetic V2 _host recomputation.
+    targets, limits = scope['target_ids'], scope['limits']
+    require(type(targets) is list and 1 <= len(targets) <= limits['max_hosts'] <= 10
+            and targets == sorted(set(targets)) and [r['target_id'] for r in rows] == targets
+            and limits['forks'] in (1, 2) and limits['serial'] == 2
+            and limits['ssh_timeout_s'] == 15 and limits['command_timeout_s'] == 30
+            and scope['profile'] in ('baseline', 'extended') and (stop is None or stop in _FATAL),
+            3, 'INVALID_TERMINAL_MANIFEST')
+    refs = [i for r in rows for c in (r['platform'], *r['collectors']) for i in c['collection_ids']]
+    require(len(refs) == len(set(refs)), 3, 'INVALID_TERMINAL_MANIFEST')
+    state, reason, rc = _run_state(rows, stop)
+    return rc, dict(batch_manifest_version=2, target_ids=list(targets), target_count=len(targets),
+        limits=copy.deepcopy(limits), profile=scope['profile'], run_state=state, reason_code=reason, hosts=rows)
 
 
 def validate_producer_manifest(manifest, rc):
