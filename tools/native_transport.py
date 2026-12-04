@@ -340,14 +340,20 @@ class _ResultSlot:
                 name, task_id, data = result.host_name, result.task_uuid, result.return_data
                 fields = result.task_fields
             else:
+                # Legacy callback: task_fields must be supplied exactly once.
+                _require((len(args) == 4 and not kwargs)
+                         or (len(args) == 3 and kwargs.keys() == {'task_fields'}))
                 name, task_id, data = args[:3]
-                _require(len(args) in (3, 4) and set(kwargs) <= {'task_fields'})
-                fields = args[3] if len(args) == 4 else kwargs.get('task_fields', {})
+                fields = args[3] if len(args) == 4 else kwargs['task_fields']
+            # Both native APIs must attest the actual action. Never replace
+            # absent or malformed callback fields with the expected module.
+            _require(type(fields) is dict and 'action' in fields)
+            action = fields['action']
             _require(name == self.name and task_id == self.task_id
-                     and fields.get('action', self.module) == self.module)
+                     and type(action) is str and action == self.module)
             receipt = _checked_receipt(data, self.stage, self.producer)
             raw = json.dumps(dict(run_id=self.run_id, target_id=name, task_uuid=task_id,
-                                  producer_id=self.producer, module=self.module,
+                                  producer_id=self.producer, module=action,
                                   stage=self.stage, receipt=receipt),
                              separators=(',', ':'), ensure_ascii=True).encode('ascii')
             _require(0 < len(raw) <= _descriptor(self.producer).frame_bytes)

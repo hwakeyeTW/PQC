@@ -3382,7 +3382,8 @@ def _a1_receipt(nt, producer, stage, *, gap=None, failure=None):
 @pytest.mark.parametrize('mode', ['packages', 'openssl', 'both', 'disabled', 'mixed',
                                   'unknown', 'outside', 'ordinary-platform', 'ordinary-rpm',
                                   'ordinary-openssl', 'unknown-cleanup', 'inner-cleanup', 'bad-result',
-                                  'source-drift', 'cancel'])
+                                  'source-drift', 'cancel', 'missing-platform', 'missing-openssl',
+                                  'missing-openssl-cancel'])
 def test_native_transport_a1_tasks(native, monkeypatch, mode):
     from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
     import signal
@@ -3392,7 +3393,8 @@ def test_native_transport_a1_tasks(native, monkeypatch, mode):
     common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True)
     a = dict(common, **(_a1_flags() if mode == 'mixed' else settings))
     b = dict(common, **settings)
-    ctx = nb._NativeCollectorContext(source(overrides={A: a, B: b}), request())
+    path = source(overrides={A: a, B: b})
+    ctx = nb._NativeCollectorContext(path, request())
     assert ctx._decisions[A]['requested_flags'] == {k: v for k, v in a.items() if k in br.FLAGS}
     assert ctx._decisions[B]['requested_flags'] == settings
     for key, value in (('_REMOTE_LATCH', None), ('_REMOTE_POISONED', False),
@@ -3400,6 +3402,45 @@ def test_native_transport_a1_tasks(native, monkeypatch, mode):
         monkeypatch.setattr(nb, key, value)
     original = cfg.read_bytes()
     ends = {}
+    missing = ((br.PLATFORM, 'metadata') if mode == 'missing-platform' else
+               (br.OPENSSL, 'providers') if mode.startswith('missing-openssl') else None)
+    captured, rejected = [], []
+    callback_marker = marker.with_suffix('.callback')
+    if missing:
+        # Observe the parent-owned shared slot and alter ONLY the fields of
+        # the actual 2.19 WorkerProcess callback, after valid native I/O.
+        original_init = nt._ResultSlot.__init__
+        original_send = nt._ResultSlot.send_task_result
+
+        def capture(slot, *args, **kwargs):
+            original_init(slot, *args, **kwargs)
+            if slot.name == A and (slot.producer, slot.stage) == missing:
+                captured.append(slot)
+
+        def send(slot, *args, **kwargs):
+            if slot.name != A or (slot.producer, slot.stage) != missing:
+                return original_send(slot, *args, **kwargs)
+            assert len(args) == 1 and not kwargs
+            raw = args[0]
+            wire = raw.as_wire_task_result()
+            assert slot.started.value == slot.packaged.value == 1
+            assert wire.host_name == A and wire.task_uuid == slot.task_id
+            assert type(wire.task_fields) is dict and wire.task_fields['action'] == slot.module
+            assert nt._checked_receipt(wire.return_data, slot.stage, slot.producer) == _a1_receipt(
+                nt, slot.producer, slot.stage)
+            fields = dict(wire.task_fields)
+            del fields['action']
+            altered = type(raw)(host=raw.host, task=raw.task,
+                                return_data=wire.return_data, task_fields=fields)
+            check = altered.as_wire_task_result()
+            assert (check.host_name, check.task_uuid, check.return_data) == (
+                wire.host_name, wire.task_uuid, wire.return_data)
+            assert check.task_fields == fields and 'action' not in check.task_fields
+            callback_marker.write_text('missing-action')
+            return original_send(slot, altered)
+
+        monkeypatch.setattr(nt._ResultSlot, '__init__', capture)
+        monkeypatch.setattr(nt._ResultSlot, 'send_task_result', send)
     original_stage = nt._stage
     def stage_call(c, run, target, stage, expected, identity, end, cancelled, **kw):
         producer = kw['producer']
@@ -3410,7 +3451,22 @@ def test_native_transport_a1_tasks(native, monkeypatch, mode):
             bound = nb._platform_budget() if producer == br.PLATFORM else nb._native_a1_openssl_budget(br._native_a1_plan(settings))
             assert end <= time.monotonic() + bound
         ends[key] = end
-        return original_stage(c, run, target, stage, expected, identity, end, cancelled, **kw)
+        out = original_stage(c, run, target, stage, expected, identity, end, cancelled, **kw)
+        if target == A and (producer, stage) == missing:
+            assert len(captured) == 1 and captured[0].length.value == -1
+            assert captured[0].started.value == captured[0].packaged.value == 1
+            assert out == ('REMOTE_CLEANUP_UNCONFIRMED', None, None)
+            with pytest.raises(nb.Denied):
+                captured[0].read()
+            assert nb._remote_poisoned() and callback_marker.read_text() == 'missing-action'
+            rejected.append((producer, stage))
+            if mode == 'missing-openssl-cancel':
+                # Real cancellation while the rejected stage is being delivered
+                # to the collector, not a fabricated terminal result or race
+                # that could kill the worker before callback validation.
+                os.kill(os.getpid(), signal.SIGTERM)
+                assert cancelled()
+        return out
     monkeypatch.setattr(nt, '_stage', stage_call)
     if mode == 'source-drift':
         identity = nt._file_identity
@@ -3487,6 +3543,56 @@ def test_native_transport_a1_tasks(native, monkeypatch, mode):
     elif mode == 'source-drift':
         assert rc == 6 and trace == [[A, br.PLATFORM, 'metadata']]
         assert rows[1]['host_state'] == 'NOT_ATTEMPTED'
+    elif missing:
+        interrupted = mode == 'missing-openssl-cancel'
+        stop = 'INTERRUPTED' if interrupted else 'REMOTE_CLEANUP_UNCONFIRMED'
+        assert rc == (7 if interrupted else 6) and result['reason_code'] == stop
+        assert result['run_state'] == 'ERROR' and nb._remote_poisoned()
+        assert rejected == [missing]
+        boundary = full.index([A, *missing])
+        assert trace == full[:boundary + 1]
+        assert rows[0]['attempted'] and rows[0]['host_state'] == 'ERROR'
+        assert rows[0]['reason_code'] == 'REMOTE_CLEANUP_UNCONFIRMED'
+        assert [(p.target_id, p.producer_id, p.stage) for p in rows[0]['native_receipts']] == [
+            tuple(x) for x in full[:boundary]]
+        assert all(p.receipt == _a1_receipt(nt, p.producer_id, p.stage)
+                   for p in rows[0]['native_receipts'])
+        assert not rows[1]['attempted'] and rows[1]['host_state'] == 'NOT_ATTEMPTED'
+        assert rows[1]['reason_code'] == stop and rows[1]['snapshot'] is None
+        assert not rows[1]['records'] and not rows[1]['native_receipts']
+        if missing[0] == br.PLATFORM:
+            assert rows[0]['snapshot'] is None
+            assert [r['producer_id'] for r in rows[0]['records']] == [br.PLATFORM]
+        else:
+            assert [r['producer_id'] for r in rows[0]['records']] == [br.PLATFORM, br.OPENSSL]
+            assert rows[0]['records'][0]['reason_code'] == 'COMMAND_OK'
+            assert rows[0]['records'][0]['snapshot'] == rows[0]['snapshot']
+            assert rows[0]['snapshot']['facts']['distribution'] == 'OracleLinux'
+        failure = rows[0]['records'][-1]
+        assert failure['producer_id'] == missing[0] and failure['snapshot'] is None
+        assert failure['reason_code'] == 'REMOTE_CLEANUP_UNCONFIRMED'
+        assert failure['cleanup_confirmed'] is False
+        # A new context must have a valid independent inventory snapshot.
+        # The original synthetic provider intentionally drifts on a second
+        # --list; give its identical inventory a separate call history.
+        fresh_path = Path(path).with_name('fresh-provider')
+        fresh_trace = Path(path).with_name('fresh-trace')
+        old_trace = repr(str(Path(path).with_name('trace')))
+        script = Path(path).read_text()
+        assert script.count(old_trace) == 1
+        fresh_path.write_text(script.replace(old_trace, repr(str(fresh_trace))))
+        fresh_path.chmod(0o700)
+        fresh = nb._NativeCollectorContext(str(fresh_path), request())
+        assert fresh._targets == ctx._targets and fresh._decisions == ctx._decisions
+        assert not fresh._batch_used
+        assert [json.loads(x) for x in fresh_trace.read_text().splitlines()] == [['--list']]
+        assert calls() == [['--list']]
+        # A new context cannot clear the inherited remote cleanup latch.
+        with pytest.raises(nb.Denied) as fresh_denied:
+            nb._execute_native_collectors(fresh)
+        assert fresh_denied.value.reason == 'REMOTE_CLEANUP_UNCONFIRMED'
+        assert nb._remote_poisoned() and len(captured) == 1 and rejected == [missing]
+        assert [json.loads(x) for x in marker.read_text().splitlines()] == trace
     else:
         assert rc == (7 if mode == 'cancel' else 6), result
         assert rows[1]['host_state'] == 'NOT_ATTEMPTED' and nb._remote_poisoned()
@@ -3542,7 +3648,9 @@ def test_native_transport_a1_full_preflight(native, monkeypatch, fault):
 
 
 @pytest.mark.parametrize('fault', ['none', 'foreign-host', 'foreign-task', 'wrong-stage', 'wrong-module',
-                                  'wrong-producer', 'foreign-run', 'wrong-receipt', 'not-packaged'])
+                                  'wrong-producer', 'foreign-run', 'wrong-receipt', 'not-packaged',
+                                  'never-started', 'denied', 'duplicate', 'wrong-frame-module',
+                                  'wrong-frame-host', 'wrong-frame-task', 'wrong-frame-stage', 'bad-frame'])
 def test_native_transport_a1_result_binding(monkeypatch, fault):
     from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
     from ansible.plugins.loader import init_plugin_loader
@@ -3552,8 +3660,9 @@ def test_native_transport_a1_result_binding(monkeypatch, fault):
     monkeypatch.setattr(nb, '_REMOTE_LATCH', None)
     monkeypatch.setattr(nb, '_REMOTE_POISONED', False)
     slot = nt._ResultSlot('a1-run', A, 'task-1', 'version', br.OPENSSL)
-    slot.started.value = 1
+    slot.started.value = int(fault != 'never-started')
     slot.packaged.value = int(fault != 'not-packaged')
+    slot.denied.value = int(fault == 'denied')
     receipt = _a1_receipt(nt, br.OPENSSL, 'version')
     if fault == 'wrong-receipt':
         receipt = _a1_receipt(nt, br.PLATFORM, 'metadata')
@@ -3562,17 +3671,128 @@ def test_native_transport_a1_result_binding(monkeypatch, fault):
     slot.send_task_result(B if fault == 'foreign-host' else A,
                           'task-2' if fault == 'foreign-task' else 'task-1', data,
                           task_fields={'action': nt.MODULE if fault == 'wrong-module' else nt._OPENSSL.module})
-    if fault in ('wrong-producer', 'foreign-run'):
+    tamper = {'wrong-producer': ('producer_id', br.PLATFORM), 'foreign-run': ('run_id', 'other-run'),
+              'wrong-frame-module': ('module', nt.MODULE), 'wrong-frame-host': ('target_id', B),
+              'wrong-frame-task': ('task_uuid', 'task-2'), 'wrong-frame-stage': ('stage', 'providers'),
+              'bad-frame': ('unexpected', True)}
+    if fault in tamper:
+        # Prove the callback was accepted before changing the shared frame.
+        # _stage owns the sticky cleanup transition if a joined read fails.
+        assert slot.read() == receipt and not nb._remote_poisoned()
         frame = json.loads(bytes(slot.data[:slot.length.value]))
-        frame['producer_id' if fault == 'wrong-producer' else 'run_id'] = br.PLATFORM if fault == 'wrong-producer' else 'other-run'
+        key, value = tamper[fault]
+        frame[key] = value
         raw = json.dumps(frame).encode('ascii')
         slot.data[:len(raw)] = raw
         slot.length.value = len(raw)
+    if fault == 'duplicate':
+        assert slot.read() == receipt and not nb._remote_poisoned()
+        slot.send_task_result(A, 'task-1', data, task_fields={'action': nt._OPENSSL.module})
     if fault == 'none':
-        assert slot.read() == receipt
+        assert slot.read() == receipt and not nb._remote_poisoned()
     else:
         with pytest.raises(nb.Denied):
             slot.read()
+        if fault not in tamper:
+            assert slot.length.value == -1
+            assert nb._remote_poisoned() == (fault != 'never-started')
+
+
+def _a1_callback_slot(monkeypatch, producer, ordinary=False):
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    from ansible.plugins.loader import init_plugin_loader
+    from ansible.utils.collection_loader import AnsibleCollectionConfig
+    if AnsibleCollectionConfig.collection_finder is None:
+        init_plugin_loader()
+    monkeypatch.setattr(nb, '_REMOTE_LATCH', None)
+    monkeypatch.setattr(nb, '_REMOTE_POISONED', False)
+    selected = br.PLATFORM if producer == 'platform' else br.OPENSSL
+    stage = 'metadata' if producer == 'platform' else 'version'
+    slot = nt._ResultSlot('a1-run', A, 'task-1', stage, selected)
+    slot.started.value = slot.packaged.value = 1
+    receipt = _a1_receipt(nt, selected, stage, failure='ordinary' if ordinary else None)
+    data = dict(changed=False, receipt=receipt, invocation={'module_args': {'stage': stage}})
+    return nb, nt, slot, data
+
+
+def _a1_wire(slot, data, fields):
+    # Direct slot tests model the 2.19 wire API, not a second runtime run.
+    from types import SimpleNamespace
+    from ansible.executor.task_result import _WireTaskResult
+    return SimpleNamespace(as_wire_task_result=lambda: _WireTaskResult(
+        host_name=slot.name, task_uuid=slot.task_id, return_data=data, task_fields=fields))
+
+
+@pytest.mark.parametrize('producer', ['platform', 'openssl'])
+@pytest.mark.parametrize('api', ['legacy-positional', 'legacy-keyword', 'wire'])
+@pytest.mark.parametrize('fault', ['success', 'ordinary', 'missing-action', 'wrong-action',
+                                  'none-action', 'int-action', 'empty-action', 'non-dict-fields',
+                                  'dict-subclass', 'none-fields'])
+def test_native_transport_a1_result_binding_callback_fields(monkeypatch, producer, api, fault):
+    nb, nt, slot, data = _a1_callback_slot(monkeypatch, producer, ordinary=fault == 'ordinary')
+    fields = {'action': slot.module}
+    if fault == 'missing-action':
+        fields = {'resolved_action': slot.module}
+    elif fault == 'wrong-action':
+        fields['action'] = nt._OPENSSL.module if producer == 'platform' else nt.MODULE
+    elif fault in ('none-action', 'int-action', 'empty-action'):
+        fields['action'] = {'none-action': None, 'int-action': 7, 'empty-action': ''}[fault]
+    elif fault == 'non-dict-fields':
+        from types import MappingProxyType
+        fields = MappingProxyType(fields)
+    elif fault == 'dict-subclass':
+        fields = type('Fields', (dict,), {})(fields)
+    elif fault == 'none-fields':
+        fields = None
+    # The legacy signatures are tested synthetically on the 2.19 runtime.
+    args = (slot.name, slot.task_id, data)
+    if api == 'legacy-positional':
+        slot.send_task_result(*args, fields)
+    elif api == 'legacy-keyword':
+        slot.send_task_result(*args, task_fields=fields)
+    else:
+        slot.send_task_result(_a1_wire(slot, data, fields))
+    if fault in ('success', 'ordinary'):
+        assert slot.read() == data['receipt'] and not nb._remote_poisoned()
+    else:
+        assert slot.length.value == -1 and nb._remote_poisoned()
+        with pytest.raises(nb.Denied):
+            slot.read()
+        # A later well-formed result cannot resurrect a rejected slot.
+        slot.send_task_result(*args, task_fields={'action': slot.module})
+        assert slot.length.value == -1 and nb._remote_poisoned()
+        with pytest.raises(nb.Denied):
+            slot.read()
+
+
+@pytest.mark.parametrize('producer', ['platform', 'openssl'])
+@pytest.mark.parametrize('fault', ['legacy-omitted', 'legacy-conflict', 'legacy-repeated',
+                                  'legacy-unexpected-keyword', 'legacy-extra-positional',
+                                  'wire-missing-fields', 'wire-extra-keyword', 'wire-bad-object'])
+def test_native_transport_a1_result_binding_callback_shape(monkeypatch, producer, fault):
+    from types import SimpleNamespace
+    nb, nt, slot, data = _a1_callback_slot(monkeypatch, producer)
+    args = (slot.name, slot.task_id, data)
+    fields = {'action': slot.module}
+    if fault == 'legacy-omitted':
+        slot.send_task_result(*args)
+    elif fault in ('legacy-conflict', 'legacy-repeated'):
+        duplicate = {'action': 'invalid.action'} if fault == 'legacy-conflict' else fields
+        slot.send_task_result(*args, fields, task_fields=duplicate)
+    elif fault == 'legacy-unexpected-keyword':
+        slot.send_task_result(*args, task_fields=fields, unexpected=True)
+    elif fault == 'legacy-extra-positional':
+        slot.send_task_result(*args, fields, fields)
+    elif fault == 'wire-missing-fields':
+        slot.send_task_result(SimpleNamespace(as_wire_task_result=lambda: SimpleNamespace(
+            host_name=slot.name, task_uuid=slot.task_id, return_data=data)))
+    elif fault == 'wire-extra-keyword':
+        slot.send_task_result(_a1_wire(slot, data, fields), task_fields=fields)
+    else:
+        slot.send_task_result(object())
+    assert slot.length.value == -1 and nb._remote_poisoned()
+    with pytest.raises(nb.Denied):
+        slot.read()
 
 
 def test_native_transport_a1_budget_and_entry():
