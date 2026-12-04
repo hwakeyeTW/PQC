@@ -1213,7 +1213,7 @@ def test_native_transport_legacy_gate_separation(fixture):
     assert batch._SSH_SECONDS == 15 and batch._COMMAND_SECONDS == 30
 
 
-@pytest.mark.parametrize('fault', ['foreign-host', 'foreign-task', 'wrong-stage', 'never-started'])
+@pytest.mark.parametrize('fault', ['none', 'foreign-host', 'foreign-task', 'wrong-stage', 'never-started'])
 def test_native_transport_result_binding(fault, monkeypatch):
     from tools import batch_execution as native_batch, native_transport as nt
     from ansible.plugins.loader import init_plugin_loader
@@ -1224,12 +1224,17 @@ def test_native_transport_result_binding(fault, monkeypatch):
         monkeypatch.setattr(native_batch, key, value)
     slot = nt._ResultSlot('synthetic-run', 'host.example.invalid', 'task-1', 'metadata')
     slot.started.value = int(fault != 'never-started')
+    slot.packaged.value = 1
     host = 'other.example.invalid' if fault == 'foreign-host' else slot.name
     task = 'task-2' if fault == 'foreign-task' else slot.task_id
     data = dict(changed=False, invocation={'module_args': {'stage': nt.STAGES[1] if fault == 'wrong-stage' else 'metadata'}},
                 receipt=dict(format=1, stage='metadata', reason_code='COMMAND_FAILED', rc=7,
                              cleanup_confirmed=True, payload=None, rpm_rc=None))
-    slot.send_task_result(host, task, data, task_fields={})
-    with pytest.raises(native_batch.Denied):
-        slot.read()
-    assert native_batch._remote_poisoned() == (fault != 'never-started')
+    slot.send_task_result(host, task, data, task_fields={'action': nt.MODULE})
+    if fault == 'none':
+        assert slot.read() == data['receipt'] and not native_batch._remote_poisoned()
+    else:
+        assert slot.length.value == -1
+        with pytest.raises(native_batch.Denied):
+            slot.read()
+        assert native_batch._remote_poisoned() == (fault != 'never-started')

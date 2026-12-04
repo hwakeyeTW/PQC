@@ -552,3 +552,47 @@ receipt, plus the late-interruption flag. The original V1/V2/default behavior,
 public readers and CLI remain unchanged; no V3 Portal, public scan entry,
 production or live transport is enabled. See batch-execution.md for the
 reservation, dispatch, freeze, deadline and recovery boundaries.
+
+## I2-LIVE-CONTRACT-A1: private Platform/OpenSSL native stage contract
+
+A1 adds a private controller entry (`_NativeCollectorContext` and
+`_execute_native_collectors`) only. The public live hard deny and the existing
+Platform-only, strict and synthetic entry points retain their contracts.
+This slice does not authorize live scanning, select an Evidence source kind,
+create a RunStore, or enable Policy, SSH, Cert, TLS or other producers.
+
+The fixed descriptors bind Platform and OpenSSL to their canonical collection
+modules, allowed stages, existing receipt validators, bounded frames and
+required module/helper identities. The whole requested batch is preflighted
+before native dispatch. Unsupported selections, drift or invalid effective
+settings fail closed. A disabled host is not dispatched. The same inventory
+and effective connection context is used for all stages of each host.
+
+Each dispatched stage uses the existing guarded Task/normal Action/SSH
+connection/owned Worker path. The packaged module and its actual stage are
+bound to the fixed descriptor; a joined, validated result is correlated to
+its run, target, unique task UUID, producer, stage and module. Only the actual
+same-host Platform metadata and eligible release RPM stage results can supply
+the OpenSSL prerequisite. The original OpenSSL plan selects its fixed package
+and/or OpenSSL stages from effective flags. Platform gaps and disabled slots
+retain the existing typed representations; an ordinary confirmed failure is
+not a successful observation. No caller-provided snapshot, registry or source
+label grants native execution or native provenance.
+
+The original Platform-only budget is unchanged. A1 combines the existing
+Platform budget with the selected OpenSSL stage budget (76 seconds per stage
+plus 30 seconds per selected producer). Each producer deadline is fixed once
+within the host/run horizon. Connection, command and controller stage limits,
+receipt/frame bounds, single-worker execution, scope and cleanup guards remain
+in force. No stage retries or deadline replenishment are introduced. An
+unconfirmed cleanup or invalid native result stops subsequent unsafe dispatch;
+cancellation retains RC7. Earlier validated records and diagnostic stage
+receipts remain distinguishable from a successful complete producer result.
+
+The private result contains typed collector records and internal joined native
+stage receipts. These are not NATIVE_COLLECTOR Evidence or a NATIVE_SCAN Store.
+Source promotion, remaining producer integration and the final live entry are
+separate work. Native synthetic I/O exercises the controller/worker path and
+canonical packaging without connecting to a managed host. Actual supported
+Controller versions, Oracle Linux hosts, SSH transfer/cleanup and formal
+release acceptance remain subject to the approved QA scope.
