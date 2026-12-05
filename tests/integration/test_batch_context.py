@@ -6435,3 +6435,240 @@ def test_native_transport_b3_entry_authority(native, monkeypatch, tmp_path, mode
         if mode == 'b1-no-store': assert not list(root.iterdir())
     finally: store.close()
     assert nt._B1_ACTIVE.get() is None and nt._B1_PROJECTION.get() is None and rs._STORAGE_LEASE.get() is None
+
+
+def _b4a_actual(native, monkeypatch, tmp_path, mode):
+    """Actual B3 publication or unprepared recovery, never a fabricated snapshot."""
+    import errno
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    from tools import run_store as rs, run_store_v3 as v3, scan_workflow as sw
+    source, calls, request, cfg, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    all_flags = _a1_flags(br.PACKAGES, br.SSL, br.POLICY_FLAG, br.SSHD, br.KEYS, br.CERT_FLAG)
+    a = _a1_flags() if mode in ('mixed', 'disabled') else _a1_flags(br.KEYS) if mode == 'key-only' else all_flags
+    b = _a1_flags() if mode in ('disabled', 'key-only') else all_flags
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True)
+    overrides = {A: dict(common, **a), B: dict(common, **b)}
+    extra = {}
+    if mode == 'recovery':
+        overrides[C] = dict(common, ansible_connection='ssh', **all_flags)
+        extra = dict(pqc_scan_groups=['pqc_targets', 'excluded'], pqc_max_hosts=3)
+    rid = 'b4a-product'
+    ctx = nb._NativeCollectorA2Context(source(overrides=overrides), request(pqc_run_id=rid, **extra))
+    root = tmp_path / 'private-store'; root.mkdir(mode=0o700)
+    observed = []
+    def io(original, argv, in_data, *args, **kw):
+        producer, stage = _a1_packaged(in_data, nt, a2=True)
+        target = A if b'a-address.example.invalid' in argv else B
+        with marker.open('a') as out:
+            out.write(json.dumps([target, producer, stage])+'\n')
+        receipt = _a2_receipt(nt, producer, stage,
+            'unknown-cleanup' if mode == 'stopped' and target == A and producer == br.CERT else 'all')
+        return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': stage}}, receipt=receipt)).encode(), b''
+    finish = nt._B1Session.finish
+    def capture(session, *args):
+        value = finish(session, *args)
+        observed.append(value)
+        return value
+    with rs.RunStore(root) as store:
+        with monkeypatch.context() as mp:
+            mp.setattr(nt, '_native_io', io)
+            mp.setattr(nt._B1Session, 'finish', capture)
+            if mode == 'recovery':
+                intent = v3.Writer._native_dispatch_intent
+                def interrupted(w, name):
+                    intent(w, name)
+                    if name == B:
+                        raise OSError(errno.EIO, 'synthetic after durable intent')
+                mp.setattr(v3.Writer, '_native_dispatch_intent', interrupted)
+                with pytest.raises(sw._WorkflowError) as exc:
+                    sw._execute_native_scan_workflow(ctx, store)
+                assert exc.value.reason == 'INTENT_FAILED'
+                assert not (root/rid/'run_manifest.json').exists()
+                assert not (root/rid/'prepared.json').exists()
+            else:
+                answer = sw._execute_native_scan_workflow(ctx, store)
+        if mode == 'recovery':
+            cp, = (root/rid/'checkpoints').glob('*.json')
+            raw = cp.read_bytes()
+            before = marker.read_bytes()
+            answer = store.recover_v3(rid)
+            pub = store.open_v3(rid)
+            assert pub == answer and cp.read_bytes() == raw and marker.read_bytes() == before
+            assert not observed
+        else:
+            pub = store.open_v3(rid)
+            assert pub == answer.published and len(observed) == 1
+            rc, original = observed[0]
+            assert answer.batch_rc == pub.manifest['batch_rc'] == rc
+            assert answer.batch_manifest == original['manifest']
+            assert pub.artifacts['native-run-facts.json'] == br.wire_bytes(original['run_facts'])
+            for row in original['hosts']:
+                hid = row['evidence']['hosts'][0]['host_id']
+                assert pub.artifacts[f'details/{hid}/{v3.NATIVE_PREFIX}.json'] == br.wire_bytes(row['prefix'])
+                assert pub.artifacts[f'details/{hid}/{v3.NATIVE_HOST_FACTS}.json'] == br.wire_bytes(row['facts'])
+    assert calls() == [['--list']]
+    return pub, root
+
+
+@pytest.mark.parametrize('mode', ['all', 'mixed', 'disabled', 'key-only', 'stopped', 'recovery'])
+def test_native_transport_b4a_actual(native, monkeypatch, tmp_path, mode):
+    import builtins
+    import socket
+    from copy import deepcopy
+    import test_portal_v3_projections as c4
+    from tools import (assessment, evidence, native_replay, scan_collectors as br,
+                       run_store as rs, run_store_v3 as v3, export_summary as summary)
+    pub, root = _b4a_actual(native, monkeypatch, tmp_path, mode)
+    m = pub.manifest
+    assert m['run_kind'] == 'NATIVE_SCAN' and m['source'] == evidence._native_v3_source()
+    assert m['recovery'] is (mode == 'recovery')
+    original, before = deepcopy(pub), c4.disk_snapshot(root)
+    def forbidden(*args, **kw):
+        raise AssertionError('projection attempted I/O or replay')
+    with monkeypatch.context() as mp:
+        for obj, name in ((builtins, 'open'), (os, 'open'), (Path, 'open'),
+                          (socket, 'socket'), (subprocess, 'Popen'), (rs.RunStore, 'open_v3'),
+                          (rs.RunStore, 'recover_v3'), (assessment, '_evaluate_v3_raw'),
+                          (br, 'normalize_handoff'), (br, '_normalize_offline_native_prefix'),
+                          (native_replay, '_replay_host'), (native_replay, '_replay_run')):
+            mp.setattr(obj, name, forbidden)
+        values = c4.projections(pub)
+        assert c4.projections(pub) == values
+        for fn in c4.OLD_PROJECTORS:
+            with pytest.raises(rs.StoreError):
+                fn(pub)
+        ci, ai, si = values
+        raw_csv = summary._csv_bytes(m['run_id'], summary._SUMMARY_COLUMNS, si['metrics'])
+        alg_csv = summary._csv_bytes(m['run_id'], summary._ALGORITHM_COLUMNS, si['algorithm_rows'])
+        cert_csv = summary._render_certificate_projection(ai, m['run_id'])
+        assert raw_csv and alg_csv and cert_csv
+        assert summary._csv_text(' =1+1').startswith("'")
+    assert pub == original and c4.disk_snapshot(root) == before
+    c4.assert_refs(pub, values)
+    expected = {'all': (21, 0, 14), 'mixed': (16, 0, 9), 'disabled': (11, 0, 4),
+                'key-only': (13, 0, 6), 'stopped': (15, 6, 14), 'recovery': (9, 19, 21)}
+    assert (len(m['artifacts']), len(m['missing_artifacts']), len(m['requirements']['details'])) == expected[mode]
+    rows = {r['evidence_id']: r for r in pub.document['evidence']}
+    for result in values:
+        assert all(r['source'] == rows[eid]['source'] for eid, r in result['evidence'].items())
+    metrics = {(r['dimension'], r['group_id'], r['metric'], r['state']): (r['count'], r['denominator'])
+               for r in si['metrics'] if r['reason_code'] is None}
+    n = len(m['hosts']) * len(rs.COLLECTORS)
+    requested = sum(sum(flags.values()) for flags in m['flags'].values())
+    assert metrics['collector_request', 'all', 'expected_slots', 'KNOWN'] == (n, n)
+    assert metrics['collector_request', 'all', 'request', 'REQUESTED'] == (requested, n)
+    assert metrics['collector_request', 'all', 'request', 'DISABLED'] == (n-requested, n)
+    assert metrics['artifact', 'all', 'present', 'VERIFIED'] == (expected[mode][0], None)
+    assert metrics['artifact', 'all', 'missing', 'MISSING'] == (expected[mode][1], None)
+    hosts = {h['target_id']: h for h in m['hosts']}
+    by_host = {h['host_id']: h for h in hosts.values()}
+    assert si['run']['source'] == m['source']
+    entries = {(e['host_id'], e['slot']): e for e in m['artifacts'] if e['kind'] == 'detail'}
+    for hid, host in by_host.items():
+        if host['terminal'] is None:
+            assert not any(h == hid for h, _ in entries)
+            continue
+        prefix = entries[hid, v3.NATIVE_PREFIX]
+        facts = entries[hid, v3.NATIVE_HOST_FACTS]
+        for field, registry, key in (('collection_ids','collections','collection_id'),
+                ('asset_ids','assets','asset_id'), ('evidence_ids','evidence','evidence_id')):
+            assert prefix[field] == sorted(r[key] for r in pub.document[registry] if r['host_id'] == hid)
+            assert facts[field] == []
+    coverage = {(r['host_id'], r['slot']): r for r in ai['coverage']}
+    if mode in ('all', 'mixed', 'recovery'):
+        c4.assert_cert_roles(pub, ai)
+        names = {name for g in ci['algorithms']['groups'] for name in g['observed_names']}
+        assert {'ML-KEM-768', 'ML-DSA-65', 'X25519MLKEM768'} <= names
+        libs = {(g['kind'], g['name'], g['version']) for g in ci['libraries']['groups']}
+        assert {('RPM_PACKAGE', 'openssl', '3.5.1'), ('RPM_PACKAGE', 'openssl-libs', '3.5.1'),
+                ('OPENSSL_CLI', 'openssl-cli', '3.5.1'), ('LINKED_LIBRARY_METADATA', 'openssl-linked-library', '3.5.1'),
+                ('OPENSSL_PROVIDER', 'default', '3.5.1')} <= libs
+        if mode == 'all':
+            assert len(ai['occurrences']) == 2
+            assert any(len(g['host_ids']) == 2 for g in ai['certificates']['groups'])
+    if mode == 'recovery':
+        assert [hosts[t]['attempt_status'] for t in (A, B, C)] == ['ATTEMPTED', 'UNKNOWN', 'NOT_ATTEMPTED']
+        assert hosts[B]['reason_code'] == 'OUTCOME_UNKNOWN' and hosts[C]['terminal'] is None
+        assert coverage[hosts[B]['host_id'], 'system_certs']['reason_code'] == 'OUTCOME_UNKNOWN'
+        assert coverage[hosts[C]['host_id'], 'system_certs']['state'] == 'NOT_SCANNED'
+        assert si['claims'] is None and si['findings'] is None
+        assert {r['path'] for r in si['missing_artifacts']} >= {'native-run-facts.json', 'batch_manifest.json',
+            'assessed_evidence.json', 'assessment_rules.json', 'cff_projection.json'}
+    elif mode == 'stopped':
+        assert hosts[B]['attempt_status'] == 'NOT_ATTEMPTED' and hosts[B]['terminal'] is not None
+        assert hosts[B]['reason_code'] == 'STOPPED'
+        assert not ai['occurrences']
+    elif mode in ('disabled', 'mixed', 'key-only'):
+        ssh = coverage[hosts[A]['host_id'], 'sshd']
+        assert not ssh['requested'] and ssh['state'] == 'NOT_SCANNED' and ssh['detail_slot_state'] == 'NOT_REQUIRED'
+        if mode == 'key-only':
+            assert (hosts[A]['host_id'], v3.PRODUCER_SLOTS[br.SSH]) in entries
+        else:
+            assert hosts[A]['attempt_status'] == 'NOT_ATTEMPTED' and hosts[A]['terminal'] is not None
+        if mode == 'disabled':
+            assert not pub.document['evidence'] and not ci['algorithms']['groups'] and not ai['occurrences']
+            assert len(m['artifacts']) == 11
+    for fn, result in zip(c4.SERIALIZERS, values):
+        raw = fn(result)
+        assert b'PRIVATE KEY' not in raw and b'"snapshot"' not in raw
+
+
+def test_native_transport_b4a_snapshot_rejections(native, monkeypatch, tmp_path):
+    from copy import deepcopy
+    import hashlib
+    import test_portal_v3_projections as c4
+    from tools import run_store as rs, run_store_v3 as v3, run_store_v2 as v2, scan_collectors as br
+    pub, root = _b4a_actual(native, monkeypatch, tmp_path, 'all')
+    before = c4.disk_snapshot(root)
+    for defect in ('source', 'kind', 'capacity', 'slot', 'path', 'size', 'hash', 'foreign-host',
+                   'prefix-refs', 'facts-refs', 'run-refs', 'prefix-missing', 'facts-missing',
+                   'run-missing', 'prefix-cross-host', 'facts-cross-host', 'run-order',
+                   'terminal', 'missing', 'assessment', 'certificate-source'):
+        bad = deepcopy(pub); m = bad.manifest
+        h, other = m['hosts']
+        slots = {e['slot']: e for e in m['artifacts'] if e['host_id'] == h['host_id']}
+        prefix, facts = slots[v3.NATIVE_PREFIX], slots[v3.NATIVE_HOST_FACTS]
+        run = next(e for e in m['artifacts'] if e['kind'] == v3.NATIVE_RUN_FACTS)
+        def rehash(entry, raw):
+            bad.artifacts[entry['path']] = raw
+            entry.update(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        if defect == 'source': m['source'] = deepcopy(v2.SOURCE)
+        elif defect == 'kind': m['run_kind'] = 'SYNTHETIC'
+        elif defect == 'capacity': m['capacity_profile'] = 'unsupported'
+        elif defect == 'slot': prefix['slot'] = v3.HANDOFF
+        elif defect == 'path': prefix['path'] += '.wrong'
+        elif defect == 'size': prefix['size'] = True
+        elif defect == 'hash': prefix['sha256'] = '0'*64
+        elif defect == 'foreign-host': prefix['host_id'] = other['host_id']
+        elif defect == 'prefix-refs': prefix['evidence_ids'] = []
+        elif defect == 'facts-refs': facts['evidence_ids'] = prefix['evidence_ids'][:1]
+        elif defect == 'run-refs': run['collection_ids'] = prefix['collection_ids'][:1]
+        elif defect in ('prefix-missing', 'facts-missing', 'run-missing'):
+            entry = {'prefix-missing': prefix, 'facts-missing': facts, 'run-missing': run}[defect]
+            m['artifacts'].remove(entry); bad.artifacts.pop(entry['path'])
+            m['missing_artifacts'].append(dict(path=entry['path'], reason_code='REQUIRED_ARTIFACT_MISSING' if entry is run else 'REQUIRED_DETAIL_MISSING'))
+            m['missing_artifacts'].sort(key=lambda x: x['path'])
+        elif defect in ('prefix-cross-host', 'facts-cross-host'):
+            entry = prefix if defect == 'prefix-cross-host' else facts
+            foreign = next(e for e in m['artifacts'] if e['host_id'] == other['host_id'] and e['slot'] == entry['slot'])
+            rehash(entry, bad.artifacts[foreign['path']])
+        elif defect == 'run-order':
+            value = json.loads(bad.artifacts[run['path']]); value['host_facts_sha256s'].reverse()
+            rehash(run, br.wire_bytes(value))
+        elif defect == 'terminal': h['terminal']['target_id'] = other['target_id']
+        elif defect == 'missing': m['missing_artifacts'].append(dict(path=prefix['path'], reason_code='REQUIRED_DETAIL_MISSING'))
+        elif defect == 'assessment': bad.assessed['run']['run_id'] = 'foreign'
+        else:
+            entry = slots[v2.CERTIFICATE]; value = json.loads(bad.artifacts[entry['path']])
+            value['source']['source_kind'] = 'SYNTHETIC'; rehash(entry, br.wire_bytes(value))
+        unchanged = deepcopy(bad)
+        for fn in c4.PROJECTORS:
+            with pytest.raises(rs.StoreError, match='INVALID_V3_PROJECTION_PUBLICATION'):
+                fn(bad)
+        assert bad == unchanged, defect
+    assert c4.disk_snapshot(root) == before
+
+
+def test_native_transport_b4a_public_deny(native):
+    test_no_public_live_contract(native)

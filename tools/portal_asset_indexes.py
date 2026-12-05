@@ -170,6 +170,7 @@ def _certificate_companions(published, occurrences, budget, *, v3_context=None):
     """
     from tools import run_store_v2 as v2
     m, doc, _, artifacts = published
+    native = v3_context is not None and v3_context.native
     try:
         if v3_context is None and m.get('batch_contract') != v2.CONTRACT:
             _companion_require(not any(a.get('slot') in v2.SLOTS or a.get('kind') == v2.RULES_KIND
@@ -185,10 +186,15 @@ def _certificate_companions(published, occurrences, budget, *, v3_context=None):
             from tools import run_store_v3 as v3
             _companion_require(v3_context.published is published)
             scope, entries = v3_context.scope, v3_context.entries
-            slot_path, slot_cap, parse_detail = v3._slot, v3.SLOTS[v2.CERTIFICATE], v3._parse_detail
-        _companion_require(m['run_kind'] == 'SYNTHETIC' and m['source'] == v2.SOURCE and
+            def slot_path(*key):
+                return v3._slot(*key, native=native)
+            def parse_detail(*args):
+                return v3._parse_detail(*args, native=native)
+            slot_cap = v3._slots(native)[v2.CERTIFICATE]
+        kind, source = ('NATIVE_SCAN', evidence._native_v3_source()) if native else ('SYNTHETIC', v2.SOURCE)
+        _companion_require(m['run_kind'] == kind and m['source'] == source and
             doc['schema_version'] == m['evidence_schema_version'] == '1.1.0' and
-            doc['run']['source'] == v2.SOURCE and
+            doc['run']['source'] == source and
             set(artifacts) == {a['path'] for a in entries.values()})
         rid = m['run_id']
         cert_collections = defaultdict(dict)
@@ -253,7 +259,7 @@ def _certificate_companions(published, occurrences, budget, *, v3_context=None):
             _companion_require(set(details) == {'detail_format', 'detail_version', 'run_id', 'host_id',
                 'source', 'observed_at', 'snapshot', 'roots', 'occurrences'} and
                 details['detail_format'] == cert_assets.FORMAT and details['detail_version'] == cert_assets.VERSION and
-                details['host_id'] == hid and details['run_id'] == rid and details['source']['source_kind'] == 'SYNTHETIC')
+                details['host_id'] == hid and details['run_id'] == rid and details['source']['source_kind'] == source['source_kind'])
             cert_assets.source_record(details['source'])
             common = {k: details[k] for k in ('run_id', 'host_id', 'source', 'observed_at')}
             snapshot = details['snapshot']
@@ -540,6 +546,8 @@ def _coverage(manifest, collections, budget, *, v3_context=None):
                 state, reason, rc, basis = 'UNREACHABLE', h['reason_code'], None, 'HOST_TERMINAL'
             elif h['host_state'] == 'NOT_ATTEMPTED':
                 state, reason, rc, basis = 'NOT_SCANNED', h['reason_code'], None, 'HOST_TERMINAL'
+            elif v3_context is not None and v3_context.native and h['attempt_status'] == 'UNKNOWN':
+                state, reason, rc, basis = 'UNKNOWN', 'OUTCOME_UNKNOWN', None, 'HOST_TERMINAL'
             elif len(ids) == 1:
                 c = collections[ids[0]]
                 state, reason, rc, basis = c['collection_state'], c['reason_code'], None, 'COLLECTION'
@@ -554,7 +562,7 @@ def _coverage(manifest, collections, budget, *, v3_context=None):
                 if requested is False:
                     detail_state = 'NOT_REQUIRED'
                 elif typed is not None:
-                    path = '/'.join(v3._slot('detail', hid, typed)[0])
+                    path = '/'.join(v3._slot('detail', hid, typed, native=v3_context.native)[0])
                     _require({'host_id': hid, 'slot': typed} in v3_context.scope['requirements']['details'])
                     if (hid, typed) in slots:
                         detail_state = 'VERIFIED_COMPANION'

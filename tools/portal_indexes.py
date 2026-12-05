@@ -158,6 +158,7 @@ class _V3ProjectionContext(NamedTuple):
     published: run_store.PublishedRun
     scope: dict
     entries: dict
+    native: bool = False
 
 
 def _v3_require(ok):
@@ -178,6 +179,138 @@ def _exact_v3_document(document, raw):
         _v3_require(end <= len(view) and view[pos:end] == part)
         pos = end
     _v3_require(pos == len(view))
+
+
+def _native_projection_seal(scope, host, coll, registry, details, b1_scope, uuids):
+    """Check retained bindings, not the producer's original raw replay.
+
+    Store already checked the ordered host Evidence digest. The aggregate
+    canonical registry has a different order; never hash it as a host seal.
+    """
+    from tools import run_store_v3 as v3, native_transport as nt
+    bridge, api = v3.bridge, run_store._native_api()
+    target, terminal = host['target_id'], host['terminal']
+    flags = b1_scope['flags'][target]
+    prefix, facts = details[v3.NATIVE_PREFIX], details[v3.NATIVE_HOST_FACTS]
+    bridge._native_prefix_envelope(prefix, scope['run_id'], target, flags)
+    records = prefix['records']
+    _v3_require(type(facts) is dict and facts.keys() == nt._B1_HOST_KEYS and
+        type(facts['lifecycle_version']) is int and facts['lifecycle_version'] == 1 and
+        (facts['run_id'], facts['target_id'], facts['scope_sha256'], facts['rules_sha256']) ==
+        (scope['run_id'], target, nt._b1_sha(b1_scope), scope['producer_rules_sha256']) and
+        facts['prefix_sha256'] == nt._b1_sha(prefix) and
+        all(nt._b1_digest(facts[k]) for k in ('evidence_sha256', 'companions_sha256',
+            'outcomes_sha256', 'terminal_sha256')) and
+        type(facts['ssh_local_halt']) is bool and type(facts['cleanup_unconfirmed']) is bool and
+        (facts['stop_reason'] is None or facts['stop_reason'] in nt._B1_HOST_STOPS))
+    v3._order(host['dispatch_intent_at'] or scope['reserved_at'], facts['sealed_at'], host['checkpoint_recorded_at'])
+    try:
+        nt._b1_validate_stages(facts['stages'], bridge._native_a2_plan(flags), records, uuids)
+    except api.Denied:
+        _v3_require(False)
+    touched = any(r['reason_code'] not in nt._B1_PENDING for r in facts['stages'])
+    _v3_require(host['attempted'] is any(r['start_state'] != 'NOT_STARTED' for r in facts['stages']) and
+        (host['dispatch_intent'] or not (touched or records or host['attempted'])) and
+        facts['cleanup_unconfirmed'] is any('UNCONFIRMED' in (r['local_cleanup'], r['remote_cleanup'])
+                                            for r in facts['stages']))
+    run_store._keys(terminal, 'target_id host_state attempted reason_code collectors platform')
+    _v3_require(all(terminal[k] == host[k] for k in ('target_id', 'host_state', 'reason_code')) and
+        terminal['attempted'] is host['attempted'] and type(terminal['collectors']) is list and
+        len(terminal['collectors']) == len(api._COLLECTORS))
+    caps = {bridge.PACKAGES: 2, bridge.SSL: 261, bridge.POLICY_FLAG: 9,
+        bridge.SSHD: 8, bridge.KEYS: 1, bridge.CERT_FLAG: 3, bridge.NGINX: 0, bridge.TLS: 0}
+    _v3_require(api._valid_v2_outcome(terminal['platform'], bridge.PLATFORM, any(flags.values()), 10) and
+        all(api._valid_v2_outcome(row, flag, flags[flag], caps[flag])
+            for row, flag in zip(terminal['collectors'], api._COLLECTORS)))
+    companions = {p: details[slot] for p, slot in v3.PRODUCER_SLOTS.items() if slot in details}
+    _v3_require(facts['companions_sha256'] == nt._b1_sha(companions) and
+        facts['outcomes_sha256'] == nt._b1_sha([terminal['platform'], *terminal['collectors']]) and
+        facts['terminal_sha256'] == nt._b1_sha(terminal))
+    sources, previous = {}, host['dispatch_intent_at'] or scope['reserved_at']
+    for record, producer in zip(records, bridge.requested(flags)):
+        run_store._keys(record, 'producer_id observed_at reason_code rc cleanup_confirmed snapshot')
+        _v3_require(record['producer_id'] == producer and host['dispatch_intent'])
+        v3._order(previous, record['observed_at'], facts['sealed_at'])
+        previous = record['observed_at']
+        if record['snapshot'] is not None:
+            sources[producer] = (dict(evidence._native_v3_source(), producer_id=producer,
+                producer_version=bridge.VERSIONS[producer], input_sha256=nt._b1_sha(record['snapshot'])), previous)
+    _v3_require(set(sources) == set(companions) == {c['collector_id'] for c in coll.values()})
+    for c in coll.values():
+        source, observed = sources[c['collector_id']]
+        _v3_require(c['source'] == source and c['collector_version'] == source['producer_version'] and
+            (c['observed_at'] == observed or c['observed_at'] is None and c['collection_state'] == 'NOT_SCANNED'))
+    assets = {a['asset_id']: a for a in registry['assets']}
+    _v3_require(len(assets) == len(registry['assets']))
+    by_collection, by_asset, seen = defaultdict(list), defaultdict(list), set()
+    for r in registry['evidence']:
+        c = coll[r['collection_id']]
+        source, observed = sources[c['collector_id']]
+        eid, aid = r['evidence_id'], r['asset_id']
+        _v3_require(eid not in seen and r['source'] == source and r['observed_at'] == observed
+                    and (aid is None or aid in assets))
+        seen.add(eid)
+        by_collection[r['collection_id']].append(eid)
+        if aid is not None:
+            by_asset[aid].append(eid)
+    _v3_require(all(c['evidence_ids'] == sorted(by_collection[cid]) for cid, c in coll.items()) and
+                all(a['evidence_ids'] == sorted(by_asset[aid]) for aid, a in assets.items()))
+    return facts
+
+
+def _native_projection_batch(m, scope, artifacts, terminals, seals, b1_scope):
+    """Check frozen target-order seals and the original native batch summary."""
+    from tools import run_store_v3 as v3, native_transport as nt
+    api = run_store._native_api()
+    previous, missing, stopped = scope['reserved_at'], False, False
+    hosts = {h['target_id']: h for h in m['hosts']}
+    for target in b1_scope['target_ids']:
+        h, facts = hosts[target], seals.get(target)
+        intent = h['dispatch_intent_at']
+        if intent is not None:
+            _v3_require(not missing and not stopped and any(b1_scope['flags'][target].values()))
+            v3._order(previous, intent)
+        if facts is None:
+            missing = True
+            continue
+        _v3_require(not missing and (not stopped or not h['attempted']))
+        v3._order(intent or previous, facts['sealed_at'], h['checkpoint_recorded_at'])
+        previous = h['checkpoint_recorded_at']
+        stopped |= facts['cleanup_unconfirmed'] or facts['stop_reason'] in api._FATAL
+    if m['recovery']:
+        return
+    raw = artifacts[v3.NATIVE_FILES[v3.NATIVE_RUN_FACTS][0]]
+    facts = run_store._loads(raw, 4*1024)
+    stop = facts['stop_reason']
+    cleanup_stops = ('REMOTE_CLEANUP_UNCONFIRMED', 'CONTROLLER_CLEANUP_UNCONFIRMED')
+    _v3_require(v3.bridge.wire_bytes(facts) == raw and facts.keys() == nt._B1_RUN_KEYS and
+        type(facts['lifecycle_version']) is int and facts['lifecycle_version'] == 1 and
+        (facts['run_id'], facts['scope_sha256'], facts['rules_sha256'], facts['rules_version'],
+         facts['started_at'], facts['finished_at']) == (scope['run_id'], nt._b1_sha(b1_scope),
+            scope['producer_rules_sha256'], scope['producer_rules_version'], scope['started_at'], m['finished_at']) and
+        type(facts['interrupted']) is bool and facts['interrupted'] == (stop == 'INTERRUPTED') and
+        type(facts['cleanup_unconfirmed']) is bool and (stop is None or stop in api._FATAL) and
+        (not facts['cleanup_unconfirmed'] or stop in (*cleanup_stops, 'INTERRUPTED')) and
+        (stop not in cleanup_stops or facts['cleanup_unconfirmed']) and
+        facts['host_facts_sha256s'] == [nt._b1_sha(seals[t]) for t in b1_scope['target_ids']])
+    for target in b1_scope['target_ids']:
+        seal = seals[target]
+        v3._order(seal['sealed_at'], facts['finished_at'])
+        _v3_require(not seal['cleanup_unconfirmed'] or facts['cleanup_unconfirmed'])
+        interrupted = seal['stop_reason'] == 'INTERRUPTED' or any(
+            r['receipt_sha256'] is not None and r['reason_code'] == 'INTERRUPTED' for r in seal['stages'])
+        _v3_require(not interrupted or facts['interrupted'])
+        if seal['stop_reason'] in api._FATAL or seal['cleanup_unconfirmed'] or interrupted:
+            _v3_require(stop is not None and (stop in (*cleanup_stops, 'INTERRUPTED') or stop == seal['stop_reason']))
+    try:
+        rc, batch = api._native_b1_manifest(b1_scope, [terminals[t] for t in b1_scope['target_ids']], stop)
+    except api.Denied:
+        _v3_require(False)
+    raw_batch = run_store._json_bytes(batch, v3.MANIFEST_BYTES)
+    _v3_require(type(m['batch_rc']) is int and m['batch_rc'] == rc and
+        artifacts['batch_manifest.json'] == raw_batch and
+        m['batch_canonical_sha256'] == hashlib.sha256(raw_batch).hexdigest() and
+        (m['run_state'], m['reason_code']) == (batch['run_state'], batch['reason_code']))
 
 
 def _v3_projection_context(published):
@@ -202,6 +335,8 @@ def _v3_projection_context(published):
                               host_state='NOT_ATTEMPTED', reason_code='NOT_ATTEMPTED')
                           for h in m['hosts']]
         v3._scope(scope)
+        native = v3._native_pair(scope)
+        b1_scope = v3._b1_scope(scope) if native else None
         ids = [h['host_id'] for h in scope['hosts']]
         _v3_require(m['expected_host_ids'] == ids and type(m['recovery']) is bool)
         # Manifest remains bounded by its original typed input limit.
@@ -236,14 +371,18 @@ def _v3_projection_context(published):
         # fixed path, size, digest and required status. Source caps stay V3.
         required = {('detail', x['host_id'], x['slot']) for x in scope['requirements']['details']}
         core = {'evidence', v2.RULES_KIND, 'batch', 'assessed', 'rules', 'cff'}
+        if native:
+            core.add(v3.NATIVE_RUN_FACTS)
+        _v3_require(len(required) <= (70 if native else 60))
         required |= {(k, None, None) for k in core}
-        _v3_require(type(m['artifacts']) is list and 0 < len(m['artifacts']) <= 66
+        _v3_require(type(m['artifacts']) is list and 0 < len(m['artifacts']) <= (77 if native else 66)
+                    and type(m['missing_artifacts']) is list and len(m['missing_artifacts']) <= (75 if native else 64)
                     and type(artifacts) is dict and len(artifacts) == len(m['artifacts']))
         entries, total = {}, 0
         for entry in m['artifacts']:
             run_store._keys(entry, run_store.ENTRY_KEYS)
             key = (entry['kind'], entry['host_id'], entry['slot'])
-            parts, cap = v3._slot(*key)
+            parts, cap = v3._slot(*key, native=native)
             path = '/'.join(parts)
             _v3_require(key in required and key not in entries and entry['path'] == path
                         and entry['required'] is True and type(entry['size']) is int)
@@ -261,10 +400,10 @@ def _v3_projection_context(published):
         present_core = {key[0] for key in entries if key[0] != 'detail'}
         _v3_require(present_core == ({'evidence', v2.RULES_KIND} if recovery else core))
         missing = []
-        for key in sorted(required - entries.keys(), key=lambda k: '/'.join(v3._slot(*k)[0])):
+        for key in sorted(required - entries.keys(), key=lambda k: '/'.join(v3._slot(*k, native=native)[0])):
             kind, hid, _ = key
             _v3_require(kind != 'detail' or hosts[hid]['host_state'] != 'COMPLETE')
-            missing.append(dict(path='/'.join(v3._slot(*key)[0]),
+            missing.append(dict(path='/'.join(v3._slot(*key, native=native)[0]),
                                 reason_code='REQUIRED_DETAIL_MISSING' if kind == 'detail' else
                                 'BATCH_MANIFEST_UNAVAILABLE' if kind == 'batch' else
                                 'REQUIRED_ARTIFACT_MISSING'))
@@ -282,7 +421,15 @@ def _v3_projection_context(published):
             _v3_require(hid in hosts and cid not in by_host[hid] and
                         c['collector_id'] in v3.PRODUCER_SLOTS)
             by_host[hid][cid] = c
-        terminals = {}
+        # Index only existing host-local rows. Native prefix references include
+        # every registry ID, even assets without a producer evidence reference.
+        registries = defaultdict(lambda: {'assets': [], 'evidence': []})
+        if native:
+            for name in ('assets', 'evidence'):
+                for row in doc[name]:
+                    _v3_require(row['host_id'] in hosts)
+                    registries[row['host_id']][name].append(row)
+        terminals, seals, uuids = {}, {}, set()
         for h in m['hosts']:
             run_store._keys(h, v3.HOST_KEYS)
             hid = h['host_id']; host = hosts[hid]
@@ -298,10 +445,24 @@ def _v3_projection_context(published):
             if terminal is None:
                 _v3_require(recovery and h['checkpoint_recorded_at'] is None and not coll and not slots
                             and h['attempt_status'] in ('UNKNOWN', 'NOT_ATTEMPTED'))
+                if native:
+                    _v3_require(not any(registries[hid].values()) and
+                        (h['attempted'], h['host_state'], h['reason_code']) ==
+                        ((None, 'ERROR', 'OUTCOME_UNKNOWN') if h['dispatch_intent'] else
+                         (False, 'NOT_ATTEMPTED', 'NOT_ATTEMPTED')))
             else:
                 _v3_require(h['checkpoint_recorded_at'] is not None and type(h['attempted']) is bool)
                 v3._order(h['dispatch_intent_at'] or m['reserved_at'], h['checkpoint_recorded_at'], m['recorded_at'])
-                v3._terminal(scope, h, terminal, h['attempted'])
+                if native:
+                    _v3_require({v3.NATIVE_PREFIX, v3.NATIVE_HOST_FACTS} <= slots)
+                    raw_details = {slot: artifacts[entries[('detail', hid, slot)]['path']] for slot in slots}
+                    _v3_require(sum(map(len, raw_details.values())) <= 8*v3.MIB)
+                    details = {slot: v3._parse_detail(hid, slot, raw, native=True)['value']
+                               for slot, raw in raw_details.items()}
+                    seals[h['target_id']] = _native_projection_seal(scope, h, coll, registries[hid],
+                                                                   details, b1_scope, uuids)
+                else:
+                    v3._terminal(scope, h, terminal, h['attempted'])
                 terminals[h['target_id']] = terminal
                 refs = [cid for row in (terminal['platform'], *terminal['collectors']) for cid in row['collection_ids']]
                 _v3_require(len(refs) == len(set(refs)) and set(refs) == set(coll))
@@ -325,29 +486,39 @@ def _v3_projection_context(published):
                     by_flag[flag].append(cid)
                 _v3_require(all(row['collection_ids'] == sorted(by_flag[row['collector_id']])
                                 for row in (terminal['platform'], *terminal['collectors'])))
-                if v3.HANDOFF not in slots:
-                    _v3_require(not slots and not coll)
-                    v2._no_handoff(scope, h, terminal)
-                else:
-                    _v3_require(h['attempted'] is True)
+                if not native:
+                    if v3.HANDOFF not in slots:
+                        _v3_require(not slots and not coll)
+                        v2._no_handoff(scope, h, terminal)
+                    else:
+                        _v3_require(h['attempted'] is True)
             for slot in slots:
                 entry = entries[('detail', hid, slot)]
-                cids = set(coll) if slot == v3.HANDOFF else {
-                    cid for cid, c in coll.items() if v3.PRODUCER_SLOTS[c['collector_id']] == slot}
-                refs = v2._refs(doc, hid, cids)
+                if native and slot == v3.NATIVE_PREFIX:
+                    refs = dict(collection_ids=sorted(coll),
+                        asset_ids=sorted(r['asset_id'] for r in registries[hid]['assets']),
+                        evidence_ids=sorted(r['evidence_id'] for r in registries[hid]['evidence']))
+                elif native and slot == v3.NATIVE_HOST_FACTS:
+                    refs = v3._empty_refs()
+                else:
+                    cids = set(coll) if slot == v3.HANDOFF else {
+                        cid for cid, c in coll.items() if v3.PRODUCER_SLOTS[c['collector_id']] == slot}
+                    refs = v2._refs(registries[hid] if native else doc, hid, cids)
                 _v3_require(all(entry[k] == val for k, val in refs.items()))
             _v3_require(all(v3.PRODUCER_SLOTS[c['collector_id']] in slots for c in coll.values()))
         _v3_require(all(not e[k] for key, e in entries.items() if key[0] != 'detail'
                         for k in ('collection_ids', 'asset_ids', 'evidence_ids')))
         counts = Counter(h['host_state'] for h in hosts.values())
         _v3_require(m['counts'] == {'total': len(ids), **{k: counts[k] for k in run_store.HOST_STATES}})
-        if not recovery:
+        if native:
+            _native_projection_batch(m, scope, artifacts, terminals, seals, b1_scope)
+        if not recovery and not native:
             batch = v3._batch(scope, terminals, artifacts['batch_manifest.json'], m['batch_rc'])
             _v3_require(batch['run_state'] == m['run_state'] and batch['reason_code'] == m['reason_code']
                         and hashlib.sha256(run_store._json_bytes(batch)).hexdigest() == m['batch_canonical_sha256'])
-        else:
+        elif recovery:
             _v3_require(m['run_state'] == run_store._run_state(list(hosts.values()), interrupted=True))
-        return _V3ProjectionContext(published, scope, entries)
+        return _V3ProjectionContext(published, scope, entries, native)
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError, RecursionError):
         raise run_store.StoreError('INVALID_V3_PROJECTION_PUBLICATION') from None
 
