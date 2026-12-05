@@ -14,6 +14,9 @@ import os
 import re
 import secrets
 import stat
+import signal
+import time
+import threading
 from types import MappingProxyType
 from typing import NamedTuple
 
@@ -203,6 +206,70 @@ def _session_check(session, *, finished=False):
         raise m.StoreError('NATIVE_WRITER_AUTHORITY') from None
 
 
+
+class _NativeStorageBudget:
+    """One private B3 invocation; elapsed storage time is never replenished.
+
+    No alarm is raised asynchronously inside a Store operation. A lease is a
+    deadline restriction only; every original native grant/check remains
+    mandatory. The old B2b and offline APIs have no active lease.
+    """
+    def __init__(self, store, session):
+        _session_check(session)
+        m.require(type(store) is m.RunStore and not hasattr(session, '_native_storage_budget')
+                  and m._STORAGE_LEASE.get() is None, 'NATIVE_WRITER_AUTHORITY')
+        self.store, self.session, self.pid = store, session, os.getpid()
+        self.remaining = 1200.0
+        self.end = None
+        self.failed = False
+        session._native_storage_budget = self
+
+    def check(self):
+        m.require(os.getpid() == self.pid and m._STORAGE_LEASE.get() is self
+                  and self.end is not None and not self.failed,
+                  'NATIVE_WRITER_AUTHORITY')
+        m.require(time.monotonic() < self.end, 'STORAGE_DEADLINE')
+
+    @contextmanager
+    def operation(self, *, horizon=None):
+        from tools import batch_execution as batch
+        m.require(os.getpid() == self.pid and not self.failed and self.end is None
+                  and m._STORAGE_LEASE.get() is None
+                  and threading.current_thread() is threading.main_thread() and threading.active_count() == 1
+                  and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
+                  and signal.SIGALRM not in signal.pthread_sigmask(signal.SIG_BLOCK, ())
+                  and signal.SIGALRM not in signal.sigpending(),
+                  'NATIVE_WRITER_AUTHORITY')
+        start = time.monotonic()
+        self.end = start + self.remaining
+        if horizon is not None:
+            self.end = min(self.end, horizon, start + batch._GUARD_SECONDS)
+        token = m._STORAGE_LEASE.set(self)
+        try:
+            self.check()
+            _session_check(self.session, finished=self.session.finished)
+            self.check()
+            yield
+            self.check()
+        except BaseException:
+            self.failed = True
+            raise
+        finally:
+            self.remaining = max(0.0, self.remaining - (time.monotonic() - start))
+            self.end = None
+            m._STORAGE_LEASE.reset(token)
+
+
+def _storage_authority(store, session):
+    budget = getattr(session, '_native_storage_budget', None)
+    lease = m._STORAGE_LEASE.get()
+    if budget is not None or lease is not None:
+        m.require(type(budget) is _NativeStorageBudget and lease is budget
+                  and budget.store is store and budget.session is session,
+                  'NATIVE_WRITER_AUTHORITY')
+        budget.check()
+
+
 def _untouched(session, target):
     return (target not in session.sealed and session.last[target] == -1
             and not session.commits[target] and all(f['reason_code'] == 'NOT_DISPATCHED'
@@ -215,7 +282,7 @@ class _NativeGrant:
         self.store, self.session, self.pid = store, session, os.getpid()
         self.run_id = session.run_id
         self.root = store._v3_root_identity
-        self.writer = self.binding = None
+        self.writer = self.binding = self.descriptors = None
         self.revoked = False
 
     def __copy__(self):
@@ -233,6 +300,9 @@ class _NativeGrant:
         self.store._check_v3_root()
         m.require(self.store._v3_root_identity == self.root, 'NATIVE_WRITER_AUTHORITY')
         if writer is not None:
+            if hasattr(self.session, '_native_storage_budget'):
+                m.require((writer._fd, writer._lock) == self.descriptors,
+                          'RUN_IDENTITY_CHANGED')
             m.require(writer._fd is not None and writer.run_id == self.run_id
                       and _b1_scope(writer._j['scope']) == self.session.scope
                       and writer._j['scope']['started_at'] == self.session.started_at
@@ -251,6 +321,7 @@ class _NativeGrant:
         fd = m._check_dir(writer._fd, writer._device)
         lock = m._stat_file(writer._lock, writer._device)
         self.binding = (fd.st_dev, fd.st_ino, lock.st_dev, lock.st_ino)
+        self.descriptors = (writer._fd, writer._lock)
         self.writer = writer
         writer._native_grant = self
         self.check(writer)
@@ -258,6 +329,7 @@ class _NativeGrant:
 
 def begin_native(store, *, session):
     _session_check(session)
+    _storage_authority(store, session)
     m.require(not hasattr(session, '_native_store_grant') and session.pending is None
               and not session.accepted and not session.uuids and not session.sealed
               and not session.run_interrupted and all(_untouched(session, n) for n in session.targets),
@@ -322,8 +394,9 @@ def _begin(store, *, run_id, expected_hosts, requested_flags, limits, profile,
     # Same pinned root reservation, local FS, exclusive lock, atomic writes
     # and durability primitives as RunStore.begin. No separate storage root.
     root_lock = m._lock_file(store._fd, '.reservation.lock', store._device, create=True)
-    fd = lock = None
+    fd = lock = writer = None
     try:
+        m._storage_point()
         m._flock(root_lock, wait=True)
         if grant is not None: grant.check()
         m.require(not any(x.casefold() == run_id.casefold() for x in m._entries(store._fd, m.MAX_ROOT_ENTRIES)), 'RUN_ID_COLLISION')
@@ -340,12 +413,20 @@ def _begin(store, *, run_id, expected_hosts, requested_flags, limits, profile,
         if grant is not None: grant.check(writer)
         m._write(fd, v2.FROZEN_FILE, producer_rules_raw, store._device, **guard)
         m._write(fd, 'journal.json', m._seal(j, MANIFEST_BYTES), store._device, **guard)
+        # Close the reservation lock before transferring the Writer. In
+        # particular, an error closing it must not strand the run/lock FD.
+        owned_root, root_lock = root_lock, None
+        m._close_owned(owned_root)
+        m._storage_point()
         fd = lock = None
         return writer
     finally:
-        if lock is not None: os.close(lock)
-        if fd is not None: os.close(fd)
-        os.close(root_lock)
+        if fd is not None and writer is not None:
+            # No transfer occurred; the local scope remains the sole owner.
+            writer._fd = writer._lock = None
+            if grant is not None:
+                grant.descriptors = None
+        m._close_owned(lock, fd, root_lock)
 
 
 # Bounded secret walk for the already validated R2-P model/projection. Do
@@ -721,6 +802,7 @@ class Writer(m.RunWriter):
         m.require(_native_pair(self._j['scope']) and type(self._native_grant) is _NativeGrant,
                   'NATIVE_WRITER_AUTHORITY')
         self._native_grant.check(self, finished=finished)
+        _storage_authority(self._native_grant.store, self._native_grant.session)
         return self._native_grant.session
 
     def _native_operation(self, phase):
@@ -828,7 +910,39 @@ class Writer(m.RunWriter):
             self._native_grant.revoked = True
         self._native_transition = self._native_recovery_guard = None
         self._cache.clear()
-        super().close()
+        grant = self._native_grant
+        if (grant is not None and grant.writer is self and
+                hasattr(grant.session, '_native_storage_budget')):
+            # Close only the descriptors whose ownership was established at
+            # reservation, never an arbitrary replacement in a mutable field.
+            owned = grant.descriptors
+            if owned is None:
+                m.require(self._fd is None and self._lock is None, 'STORE_CLOSE_UNCONFIRMED')
+                return
+            m.require(grant.pid == os.getpid(), 'STORE_CLOSE_UNCONFIRMED')
+            drift = (self._fd, self._lock) != owned
+            self._fd = self._lock = None
+            grant.descriptors = None
+            safe = []
+            for index, fd in enumerate(owned):
+                try:
+                    info = os.fstat(fd)
+                    expected = grant.binding[index*2:index*2+2]
+                    kind = stat.S_ISDIR if index == 0 else stat.S_ISREG
+                    if (info.st_dev, info.st_ino) == expected and kind(info.st_mode):
+                        safe.append(fd)
+                    else:
+                        drift = True
+                except OSError:
+                    drift = True
+            m._close_owned(*reversed(safe))
+            m.require(not drift, 'STORE_CLOSE_UNCONFIRMED')
+        elif _native_pair(self._j['scope']) and self._fd is not None:
+            fd, lock = self._fd, self._lock
+            self._fd = self._lock = None
+            m._close_owned(lock, fd)
+        else:
+            super().close()
 
     def _check(self, *, mutable=True):
         # Legacy unbound RunWriter mutators call this virtual gate before
@@ -1353,8 +1467,10 @@ class Writer(m.RunWriter):
                   type(create) is bool and (staged if tx.step == 'staging' else not (staged and create)),
                   'NATIVE_WRITER_AUTHORITY')
         components = ((tx.stage,) if staged else ()) + parts
+        m._storage_point()
         fd = os.dup(self._fd)
         try:
+            m._storage_point()
             for i, name in enumerate(components):
                 prefix = components[:i+1]
                 self._native_authorized()
@@ -1373,7 +1489,8 @@ class Writer(m.RunWriter):
                 except BaseException:
                     os.close(nxt)
                     raise
-                os.close(fd); fd = nxt
+                previous, fd = fd, nxt
+                m._close_owned(previous)
             self._native_path(tx, components, fd)
             yield fd
         finally:
@@ -1468,6 +1585,7 @@ class Writer(m.RunWriter):
                         if not final:
                             m._rename_noreplace(src, parts[-1], dest, parts[-1])
                         m._sync(dest); m._sync(src)
+                        m._storage_point()
             tx.entry = None; tx.step = 'marker'
             tx.pending = (tx.step, (), 'run_manifest.json', tx.manifest, False)
             self._persist(self._fd, 'run_manifest.json', tx.manifest)

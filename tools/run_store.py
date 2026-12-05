@@ -5,6 +5,7 @@ Linux local POSIX only. The final manifest is the immutable commit marker.
 """
 from collections import Counter
 from contextlib import contextmanager
+from contextvars import ContextVar
 import ctypes
 from datetime import datetime, timezone
 import errno
@@ -112,7 +113,8 @@ def _public(fn):
                     'SLOT_LIMIT', 'DIRECTORY_LIMIT', 'RECOVERY_STAGE_LIMIT',
                     'DURABILITY_UNCONFIRMED', 'STORE_IO', 'UNSAFE_DIRECTORY',
                     'UNSAFE_FILE', 'UNSUPPORTED_ATOMIC_PUBLISH', 'UNSUPPORTED_LOCK',
-                    'CORRUPT_CHECKPOINT', 'FOREIGN_CHECKPOINT'}:
+                    'CORRUPT_CHECKPOINT', 'FOREIGN_CHECKPOINT', 'STORAGE_DEADLINE',
+                    'STORE_CLOSE_UNCONFIRMED'}:
                 args[0]._poisoned = True
             raise
         except OSError:
@@ -125,6 +127,30 @@ def _public(fn):
         except assessment.AssessmentError as exc:
             raise StoreError('ASSESSMENT_' + exc.code) from None
     return wrapped
+
+
+# Only the B3 native workflow installs a live operation lease. It restricts
+# the original writer authority; it cannot grant any storage operation.
+_STORAGE_LEASE = ContextVar('_pqc_native_storage_lease', default=None)
+
+
+def _storage_point():
+    lease = _STORAGE_LEASE.get()
+    if lease is not None:
+        lease.check()
+
+
+def _close_owned(*fds):
+    # An unsuccessful close is unconfirmed, not permission to retry a numeric
+    # descriptor which may already have been released/reused by the kernel.
+    failed = False
+    for fd in fds:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                failed = True
+    require(not failed, 'STORE_CLOSE_UNCONFIRMED')
 
 
 def _match(v, pattern):
@@ -312,6 +338,7 @@ def _check_dir(fd, device=None, *, ancestor=False):
 
 
 def _open_dir(parent, name, device, *, ancestor=False):
+    _storage_point()
     try:
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                      dir_fd=parent)
@@ -321,6 +348,7 @@ def _open_dir(parent, name, device, *, ancestor=False):
         raise StoreError('UNSAFE_DIRECTORY') from None
     try:
         _check_dir(fd, device, ancestor=ancestor)
+        _storage_point()
         return fd
     except BaseException:
         os.close(fd)
@@ -361,8 +389,10 @@ def _stat_file(fd, device):
 
 
 def _open_file(parent, name, device, flags=os.O_RDONLY):
+    _storage_point()
     try:
         before = _check_file_stat(os.stat(name, dir_fd=parent, follow_symlinks=False), device)
+        _storage_point()
         fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                      dir_fd=parent)
     except FileNotFoundError:
@@ -372,6 +402,7 @@ def _open_file(parent, name, device, flags=os.O_RDONLY):
     try:
         after = _stat_file(fd, device)
         require(before.st_ino == after.st_ino, 'ARTIFACT_CHANGED')
+        _storage_point()
         return fd
     except BaseException:
         os.close(fd)
@@ -379,10 +410,13 @@ def _open_file(parent, name, device, flags=os.O_RDONLY):
 
 
 def _exists(parent, name):
+    _storage_point()
     try:
         os.stat(name, dir_fd=parent, follow_symlinks=False)
+        _storage_point()
         return True
     except FileNotFoundError:
+        _storage_point()
         return False
 
 
@@ -394,6 +428,7 @@ def _sync(fd):
 
 
 def _mkdir(parent, name, device):
+    _storage_point()
     os.mkdir(name, mode=0o700, dir_fd=parent)
     # Only the just-created exclusive directory in a checked private parent.
     # Do not change the process umask, or repair an existing destination.
@@ -409,22 +444,45 @@ def _mkdir(parent, name, device):
         require(os.fstat(fd).st_ino == created.st_ino, 'UNSAFE_DIRECTORY')
         _sync(fd)
         _sync(parent)
+        _storage_point()
         return fd
     except BaseException:
         os.close(fd)
         raise
 
 
-def _new_file(parent, name, device):
+def _remove_owned_temp(parent, name, identity):
+    # Cleanup is allowed after expiry, but only for this invocation's inode.
+    try:
+        actual = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    require(identity == (actual.st_dev, actual.st_ino) and stat.S_ISREG(actual.st_mode),
+            'ARTIFACT_CHANGED')
+    os.unlink(name, dir_fd=parent)
+    _sync(parent)
+
+
+def _new_file(parent, name, device, *, temporary=False):
+    _storage_point()
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
                  os.O_CLOEXEC, 0o600, dir_fd=parent)
+    identity = None
     try:
         # Only the freshly exclusively-created inode; never chmod an existing file.
+        st = os.fstat(fd)
+        identity = (st.st_dev, st.st_ino)
         os.fchmod(fd, 0o600)
         _stat_file(fd, device)
-        return fd
+        # Return the owned FD even if time elapsed during open/fchmod. Its
+        # receiving caller establishes cleanup before the next deadline check.
+        return (fd, identity) if temporary else fd
     except BaseException:
-        os.close(fd)
+        try:
+            _close_owned(fd)
+        finally:
+            if temporary and identity is not None:
+                _remove_owned_temp(parent, name, identity)
         raise
 
 
@@ -436,6 +494,7 @@ def _read(parent, name, device, limit, size=None):
                 'ARTIFACT_SIZE')
         out = bytearray()
         while len(out) <= s.st_size:
+            _storage_point()
             b = os.read(fd, min(1024*1024, s.st_size + 1 - len(out)))
             if not b:
                 break
@@ -444,13 +503,16 @@ def _read(parent, name, device, limit, size=None):
         end = _stat_file(fd, device)
         require((s.st_size, s.st_mtime_ns, s.st_ctime_ns) ==
                 (end.st_size, end.st_mtime_ns, end.st_ctime_ns), 'ARTIFACT_CHANGED')
+        _storage_point()
         return bytes(out)
     finally:
         os.close(fd)
 
 
 def _rename_noreplace(src_fd, src, dest_fd, dest):
+    _storage_point()
     rename, _ = _linux()
+    _storage_point()
     if rename(src_fd, os.fsencode(src), dest_fd, os.fsencode(dest), 1) != 0:
         err = ctypes.get_errno()
         if err == errno.EEXIST:
@@ -463,39 +525,46 @@ def _rename_noreplace(src_fd, src, dest_fd, dest):
 def _write(parent, name, raw, device, *, replace_journal=False, before_publish=None):
     # A temporary file is never a published artifact. Only journal.json may be
     # replaced, under the caller's exclusive per-run lock.
+    _storage_point()
     temp = '.tmp-' + secrets.token_hex(16)
-    fd = _new_file(parent, temp, device)
+    fd, identity = _new_file(parent, temp, device, temporary=True)
     try:
         try:
+            _storage_point()
             view = memoryview(raw)
             while view:
+                _storage_point()
                 count = os.write(fd, view)
                 require(count > 0, 'STORE_IO')
                 view = view[count:]
             _sync(fd)
         finally:
-            os.close(fd)
+            _close_owned(fd)
+        _storage_point()
         # V3 explicit recovery can recheck its pinned identities after the
         # temporary file is durable, immediately before the atomic switch.
         if before_publish is not None:
             before_publish()
+        _storage_point()
         if replace_journal:
             require(name == 'journal.json', 'INVALID_SLOT')
             check = _open_file(parent, name, device)
-            os.close(check)
+            _close_owned(check)
+            _storage_point()
             os.replace(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
         else:
             _rename_noreplace(parent, temp, parent, name)
+        # Complete durability of the already initiated publication, even if
+        # the syscall returned after expiry. Never initiate another write.
         _sync(parent)
+        _storage_point()
     finally:
-        # This name was exclusively created by this invocation. Never delete a
-        # destination or another writer's file. SIGKILL may leave a private temp.
-        if _exists(parent, temp):
-            os.unlink(temp, dir_fd=parent)
-            _sync(parent)
+        if identity is not None:
+            _remove_owned_temp(parent, temp, identity)
 
 
 def _lock_file(parent, name, device, *, create=False):
+    _storage_point()
     if create:
         try:
             fd = _new_file(parent, name, device)
@@ -503,16 +572,19 @@ def _lock_file(parent, name, device, *, create=False):
             pass
         else:
             try: _sync(fd)
-            finally: os.close(fd)
+            finally: _close_owned(fd)
             _sync(parent)
+            _storage_point()
     return _open_file(parent, name, device, os.O_RDWR)
 
 
 def _flock(fd, *, shared=False, wait=False):
     deadline = time.monotonic() + 5.0
     while True:
+        _storage_point()
         try:
             fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+            _storage_point()
             return
         except BlockingIOError:
             require(wait and time.monotonic() < deadline, 'RUN_BUSY')
@@ -523,8 +595,10 @@ def _flock(fd, *, shared=False, wait=False):
 
 @contextmanager
 def _directory(parent, components, device, *, create=False):
+    _storage_point()
     fd = os.dup(parent)
     try:
+        _storage_point()
         for name in components:
             try:
                 nxt = _open_dir(fd, name, device)
@@ -532,19 +606,23 @@ def _directory(parent, components, device, *, create=False):
                 if not create:
                     raise
                 nxt = _mkdir(fd, name, device)
-            os.close(fd)
-            fd = nxt
+            previous, fd = fd, nxt
+            _close_owned(previous)
+        _storage_point()
         yield fd
     finally:
         os.close(fd)
 
 
 def _entries(fd, limit):
+    _storage_point()
     names = []
     with os.scandir(fd) as it:
         for entry in it:
+            _storage_point()
             require(len(names) < limit, 'DIRECTORY_LIMIT')
             names.append(entry.name)
+    _storage_point()
     return names
 
 

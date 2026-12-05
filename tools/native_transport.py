@@ -712,7 +712,7 @@ def _install_worker_guard(ctx, prepared, stage, snapshot, slot, end, identity):
     TaskExecutor._get_action_handler_with_module_context = action
 
 
-def _worker(ctx, prepared, stage, snapshot, slot, end, identity, local_tmp):
+def _worker(ctx, prepared, stage, snapshot, slot, end, identity, local_tmp, *, isolation=None):
     import ansible
     from ansible import constants as C, context
     from ansible.executor.process.worker import WorkerProcess
@@ -722,6 +722,19 @@ def _worker(ctx, prepared, stage, snapshot, slot, end, identity, local_tmp):
 
     class NativeWorker(WorkerProcess):
         def run(self):
+            if isolation is not None:
+                from tools.scan_workflow import _close_inherited
+                parent, fds, confirmed = isolation
+                try:
+                    if os.getpid() == parent or type(self) is not NativeWorker or self is not worker:
+                        raise RuntimeError('WORKER_IDENTITY_UNVERIFIED')
+                    _close_inherited(fds)
+                    _B1_ACTIVE.set(None)
+                    _B1_PROJECTION.set(None)
+                    confirmed.value = 1
+                except BaseException:
+                    confirmed.value = -1
+                    os._exit(1)
             # 2.19 detaches in WorkerProcess.run; 2.18 does not.
             if legacy:
                 os.setsid()
@@ -745,13 +758,17 @@ def _worker(ctx, prepared, stage, snapshot, slot, end, identity, local_tmp):
                   shared_loader_obj=loader if legacy else loader.get_plugin_loader_namespace())
     if not legacy:
         kwargs['cliargs'] = context.CLIARGS
-    return NativeWorker(**kwargs)
+    worker = NativeWorker(**kwargs)
+    if isolation is not None:
+        _B3_CREATED_WORKER.set(worker)
+    return worker
 
 
 # B1 is an in-process acquisition session, not a serialized source grant.
 # The only projection authority is installed briefly by the same scheduler
 # while sealing the exact prefix it committed. It never crosses a worker or
 # survives the projection call.
+_B3_CREATED_WORKER = contextvars.ContextVar('_pqc_b3_created_worker', default=None)
 _B1_ACTIVE = contextvars.ContextVar('_pqc_b1_active', default=None)
 _B1_PROJECTION = contextvars.ContextVar('_pqc_b1_projection', default=None)
 _B1_STAGE_KEYS = frozenset(('ordinal', 'producer_id', 'stage', 'module', 'start_state',
@@ -1282,7 +1299,7 @@ class _B1Session:
                  'INVALID_NATIVE_RESULT')
 
 
-def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, producer=bridge.PLATFORM, session=None):
+def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, producer=bridge.PLATFORM, session=None, workflow=None):
     start = time.monotonic()
     end = min(start + STAGE_SECONDS, horizon)
     work_end = end - CLEANUP_SECONDS
@@ -1294,7 +1311,7 @@ def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, 
         # budget; do not reset the deadline for native preparation.
         with batch._deadline(work_end-time.monotonic()):
             fact = session.begin(ctx, run_id, name, producer, stage)
-    worker = slot = receipt = None
+    worker = slot = receipt = isolation = None
     launching = False
     reason = 'CONTROLLER_TIMEOUT'
     local_clean = False
@@ -1314,13 +1331,28 @@ def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, 
                 snapshot = stack.enter_context(batch._validated_snapshot(expected[-3], expected[-2], native_transport=True))
                 local_tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix='pqc-native-'))
                 slot = _ResultSlot(run_id, name, prepared[1]._uuid, stage, producer, a2=_is_a2(ctx))
-                worker = _worker(ctx, prepared, stage, snapshot, slot, work_end, identity, local_tmp)
+                if workflow is not None:
+                    isolation = workflow.isolation(name)
+                worker = _worker(ctx, prepared, stage, snapshot, slot, work_end, identity, local_tmp,
+                                 **({'isolation': isolation} if workflow is not None else {}))
+                if workflow is not None:
+                    created = _B3_CREATED_WORKER.get()
+                    _B3_CREATED_WORKER.set(None)
+                    workflow.check_worker(worker, created, prepared[0], prepared[1], isolation)
                 _require(not cancelled() and time.monotonic() < work_end)
+                if workflow is not None:
+                    _require(not session.run_interrupted and not batch._remote_poisoned()
+                             and not batch._snapshot_poisoned())
                 launching = True
                 try:
                     if fact is not None:
                         fact['start_state'] = 'START_UNCERTAIN'
-                    worker.start()
+                    try:
+                        worker.start()
+                    except (Exception, SystemExit) as exc:
+                        if workflow is not None:
+                            workflow.reject('DISPATCH', 'START_UNCONFIRMED', exc)
+                        raise
                     if fact is not None:
                         fact['start_state'] = 'STARTED'
                 finally:
@@ -1355,6 +1387,8 @@ def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, 
     except Exception:
         local_clean = False
     finally:
+        if workflow is not None:
+            _B3_CREATED_WORKER.set(None)
         try:
             with batch._deadline(end-time.monotonic()):
                 stack.close()
@@ -1379,7 +1413,20 @@ def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, 
         batch._latch_remote_cleanup()
         if fact is not None:
             fact['reason_code'] = 'REMOTE_CLEANUP_UNCONFIRMED'
+        if workflow is not None and workflow.failure is not None:
+            raise workflow.failure from None
+        if workflow is not None and fact['start_state'] == 'START_UNCERTAIN':
+            workflow.reject('DISPATCH', 'START_UNCONFIRMED')
+        if workflow is not None and fact['start_state'] != 'NOT_STARTED' and isolation[2].value != 1:
+            workflow.reject('DISPATCH', 'STORE_FD_ISOLATION_UNCONFIRMED')
         return 'REMOTE_CLEANUP_UNCONFIRMED', None, None
+    if workflow is not None:
+        if workflow.failure is not None:
+            raise workflow.failure from None
+        if fact['start_state'] == 'START_UNCERTAIN':
+            workflow.reject('DISPATCH', 'START_UNCONFIRMED')
+        if fact['start_state'] != 'NOT_STARTED' and isolation[2].value != 1:
+            workflow.reject('DISPATCH', 'STORE_FD_ISOLATION_UNCONFIRMED')
     proof = (_NativeStageReceipt(run_id, name, slot.task_id, producer, stage,
                                  slot.module, receipt) if receipt is not None else None)
     if session is not None and proof is not None:
@@ -1387,7 +1434,7 @@ def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, 
     return reason, receipt, proof
 
 
-def _collect_a1_host(ctx, run_id, name, row, plan, expected, identity, end, cancelled, used, *, session=None):
+def _collect_a1_host(ctx, run_id, name, row, plan, expected, identity, end, cancelled, used, *, session=None, workflow=None):
     """Consume only joined fixed-stage results from this host and run."""
     a2 = _is_a2(ctx)
     flags = row['requested_flags']
@@ -1419,7 +1466,8 @@ def _collect_a1_host(ctx, run_id, name, row, plan, expected, identity, end, canc
             acquired.add((producer, stage))
         reason, receipt, proof = _stage(ctx, run_id, name, stage, expected, identity,
                                        producer_end, cancelled, producer=producer,
-                                       **({'session': session} if session is not None else {}))
+                                       **({'session': session} if session is not None else {}),
+                                       **({'workflow': workflow} if workflow is not None else {}))
         if receipt is not None:
             try:
                 _require(type(proof) is _NativeStageReceipt
@@ -1580,6 +1628,8 @@ def _collect_a1_host(ctx, run_id, name, row, plan, expected, identity, end, canc
         row['reason_code'] = 'CONTROLLER_TIMEOUT'
         return 'INTERRUPTED' if cancelled() else 'CONTROLLER_TIMEOUT'
     except (Exception, SystemExit):
+        if workflow is not None and workflow.failure is not None:
+            raise workflow.failure from None
         # No unvalidated producer snapshot can become a prerequisite or a
         # positive result; any already-confirmed receipts remain available.
         reason = ('REMOTE_CLEANUP_UNCONFIRMED' if a2 and
@@ -1694,7 +1744,11 @@ def _execute_collectors_b1(ctx):
     return _run(ctx, a1=True, b1=True)
 
 
-def _run(ctx, *, a1, b1=False):
+def _run(ctx, *, a1, b1=False, workflow=None):
+    if workflow is not None:
+        from tools.scan_workflow import _NativeControl
+        _require(type(workflow) is _NativeControl and workflow.ctx is ctx and a1 and b1
+                 and _B3_CREATED_WORKER.get() is None, 'INVALID_NATIVE_RESULT')
     a2 = _is_a2(ctx)
     _require(type(ctx) in ((batch._NativeCollectorContext, batch._NativeCollectorA2Context)
                            if a1 else (batch._NativePlatformContext,))
@@ -1761,17 +1815,28 @@ def _run(ctx, *, a1, b1=False):
     libc, old = ctypes.CDLL(None, use_errno=True), ctypes.c_int()
     _require(libc.prctl(37, ctypes.byref(old), 0, 0, 0) == 0 and libc.prctl(36, 1, 0, 0, 0) == 0)
     handlers = {}
+    completed = False
     session_token = _B1_ACTIVE.set(session) if session is not None else None
 
     def cancel(*_):
         nonlocal interrupted
+        if workflow is not None and session.finished:
+            workflow.late_interrupted = True
+            return
         interrupted = True
-        if session is not None:
+        if session is not None and (workflow is None or not workflow.deferring_interruption):
             session.run_interrupted = True
 
     try:
         for sig in (signal.SIGINT, signal.SIGTERM):
             handlers[sig] = signal.signal(sig, cancel)
+        if workflow is not None:
+            try:
+                workflow.reserve(session, horizon)
+            finally:
+                workflow.deferring_interruption = False
+                if interrupted:
+                    session.run_interrupted = True
         for name in (session.targets if session is not None else ctx._targets):
             row = dict(target_id=name, attempted=False, host_state='NOT_ATTEMPTED',
                        reason_code=stop or 'NO_EXECUTABLE_COLLECTORS', snapshot=None)
@@ -1789,13 +1854,46 @@ def _run(ctx, *, a1, b1=False):
                     row['reason_code'] = stop
                 if session is not None:
                     session.seal(name, stop or 'NO_EXECUTABLE_COLLECTORS', lambda: interrupted)
+                    if workflow is not None:
+                        workflow.record(name)
                 continue
             end = min(horizon, time.monotonic()+budgets[name])
+            if workflow is not None:
+                # Admit only this eligible intent. A signal after admission
+                # latches immediately for the scheduler; do not invalidate
+                # the already admitted native Store transition midway.
+                admitted = False
+                mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
+                try:
+                    if interrupted or session.run_interrupted or signal.sigpending() & {signal.SIGINT, signal.SIGTERM}:
+                        stop = 'INTERRUPTED'
+                    elif time.monotonic() >= end:
+                        stop = 'CONTROLLER_TIMEOUT'
+                    else:
+                        admitted = workflow.deferring_interruption = True
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                if admitted:
+                    try:
+                        workflow.intent(name, end)
+                    finally:
+                        workflow.deferring_interruption = False
+                        if interrupted:
+                            session.run_interrupted = True
+                    if interrupted or session.run_interrupted:
+                        stop = 'INTERRUPTED'
+                    elif time.monotonic() >= end:
+                        stop = 'CONTROLLER_TIMEOUT'
+                if stop:
+                    session.seal(name, stop, lambda: interrupted)
+                    workflow.record(name)
+                    continue
             if session is None:
                 row.update(attempted=True, host_state='ERROR')
             if a1:
                 stop = _collect_a1_host(ctx, run_id, name, row, plans[name], expected[name],
-                                        identity, end, lambda: interrupted, used_task_ids, session=session)
+                                        identity, end, lambda: interrupted, used_task_ids, session=session,
+                                        **({'workflow': workflow} if workflow is not None else {}))
                 if session is not None:
                     # This stop comes from the actual trusted scheduler,
                     # not an unvalidated receipt or serialized fact. Keep
@@ -1806,6 +1904,8 @@ def _run(ctx, *, a1, b1=False):
                             'REMOTE_CLEANUP_UNCONFIRMED', 'CONTROLLER_CLEANUP_UNCONFIRMED'):
                         stop = 'INTERRUPTED'
                     session.seal(name, stop, lambda: interrupted)
+                    if workflow is not None:
+                        workflow.record(name)
                 continue
             for ordinal, stage in enumerate(STAGES):
                 reason, receipt, _ = _stage(ctx, run_id, name, stage, expected[name], identity, end, lambda: interrupted)
@@ -1841,6 +1941,7 @@ def _run(ctx, *, a1, b1=False):
                 row['reason_code'] = 'COMPLETE'
             elif row['reason_code'] not in batch._HOST_REASONS:
                 row['reason_code'] = 'NO_VALID_RESULT'
+        completed = True
     finally:
         # Cancellation is a run-level priority, not proof of remote/local
         # cleanup. Keep observing it through the final controller cleanup.
@@ -1848,14 +1949,21 @@ def _run(ctx, *, a1, b1=False):
             if libc.prctl(36, old.value, 0, 0, 0) != 0:
                 batch._latch_remote_cleanup()
                 stop = 'CONTROLLER_CLEANUP_UNCONFIRMED'
-            if session is not None and len(session.sealed) == len(session.targets):
+            if session is not None and len(session.sealed) == len(session.targets) and (
+                    workflow is None or (completed and workflow.healthy())):
                 result = session.finish(stop, lambda: interrupted,
                     batch._remote_poisoned() or batch._snapshot_poisoned())
+                if workflow is not None:
+                    result = workflow.publish(*result)
         finally:
-            if session_token is not None:
-                _B1_ACTIVE.reset(session_token)
-            for sig, previous in handlers.items():
-                signal.signal(sig, previous)
+            try:
+                if workflow is not None:
+                    workflow.close()
+            finally:
+                if session_token is not None:
+                    _B1_ACTIVE.reset(session_token)
+                for sig, previous in handlers.items():
+                    signal.signal(sig, previous)
     if session is not None:
         _require(result is not None, 'INVALID_NATIVE_RESULT')
         return result
