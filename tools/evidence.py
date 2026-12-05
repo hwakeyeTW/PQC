@@ -783,6 +783,11 @@ def _v3_host_sizes(document, stage):
         _encode(view, stage=stage, single_host=True)
 
 
+def _native_v3_source():
+    return dict(source_kind="NATIVE_COLLECTOR", producer_id="pqc-producer-bridge",
+                producer_version="1.0.0", origin_ref="i2-native-a2", input_sha256=None)
+
+
 def _validate_document(document, stage=None):
     _json_guard(document)
     _encode(document, stage=stage)  # same byte budget for in-memory callers
@@ -792,8 +797,15 @@ def _validate_document(document, stage=None):
     run = document["run"]
     rid, run_source = run["run_id"], run["source"]
     if stage is not None:
-        _require(version == LATEST_SCHEMA_VERSION and run_source["source_kind"] == "SYNTHETIC",
-                 "INVALID_CAPACITY_PROFILE", "$.run")
+        # The private V3 capacity policy admits only the existing synthetic
+        # model or the fixed native producer source. This is not write authority.
+        _require(version == LATEST_SCHEMA_VERSION and (run_source["source_kind"] == "SYNTHETIC"
+                 or run_source == _native_v3_source()), "INVALID_CAPACITY_PROFILE", "$.run")
+        if run_source == _native_v3_source():
+            for registry in ("collections", "evidence"):
+                for row in document[registry]:
+                    _require(row["source"]["source_kind"] == "NATIVE_COLLECTOR" and
+                             row["source"]["origin_ref"] == "i2-native-a2", "SYNTHETIC_MIX", "$." + registry)
         _v3_require(1 <= len(document["hosts"]) <= _V3_HOSTS, stage)
         for name in REGISTRIES:
             _v3_require(len(document[name]) <= _V3_RUN_ROWS, stage)

@@ -157,6 +157,31 @@
           "if": {
             "properties": {
               "kind": {
+                "const": "native-run-facts"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "host_id": {
+                "const": null
+              },
+              "path": {
+                "const": "native-run-facts.json"
+              },
+              "size": {
+                "maximum": 4096
+              },
+              "slot": {
+                "const": null
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
                 "const": "detail"
               }
             }
@@ -176,7 +201,9 @@
                   "certificate-assets-v1",
                   "openssl-runtime-v2",
                   "crypto-policy-v2",
-                  "ssh-posture-v2"
+                  "ssh-posture-v2",
+                  "native-prefix-v1",
+                  "native-host-facts-v1"
                 ]
               }
             }
@@ -277,6 +304,120 @@
               }
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "slot": {
+                "const": "native-prefix-v1"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "size": {
+                "maximum": 1048576
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "slot": {
+                "const": "native-host-facts-v1"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "size": {
+                "maximum": 16384
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "slot": {
+                "const": "native-prefix-v1"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "path": {
+                "pattern": "^details/h-[0-9a-f]{64}/native\\-prefix\\-v1\\.json$(?![\\s\\S])"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "slot": {
+                "const": "native-host-facts-v1"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "path": {
+                "pattern": "^details/h-[0-9a-f]{64}/native\\-host\\-facts\\-v1\\.json$(?![\\s\\S])"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "slot": {
+                "const": "native-host-facts-v1"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "asset_ids": {
+                "maxItems": 0
+              },
+              "collection_ids": {
+                "maxItems": 0
+              },
+              "evidence_ids": {
+                "maxItems": 0
+              },
+              "format_version": {
+                "const": "1.0.0"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "native-run-facts"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "asset_ids": {
+                "maxItems": 0
+              },
+              "collection_ids": {
+                "maxItems": 0
+              },
+              "evidence_ids": {
+                "maxItems": 0
+              },
+              "format_version": {
+                "const": "1.0.0"
+              }
+            }
+          }
         }
       ],
       "properties": {
@@ -343,12 +484,13 @@
             "batch",
             "cff",
             "producer-rules",
+            "native-run-facts",
             "detail"
           ]
         },
         "path": {
           "maxLength": 150,
-          "pattern": "^(?:evidence\\.json|assessed_evidence\\.json|assessment_rules\\.json|batch_manifest\\.json|cff_projection\\.json|producer_rules\\.json|details/h-[0-9a-f]{64}/(?:producer-handoff-v2|platform-v2|certificate-assets-v1|openssl-runtime-v2|crypto-policy-v2|ssh-posture-v2)\\.json)$(?![\\s\\S])",
+          "pattern": "^(?:evidence\\.json|assessed_evidence\\.json|assessment_rules\\.json|batch_manifest\\.json|cff_projection\\.json|producer_rules\\.json|native\\-run\\-facts\\.json|details/h-[0-9a-f]{64}/(?:producer-handoff-v2|platform-v2|certificate-assets-v1|openssl-runtime-v2|crypto-policy-v2|ssh-posture-v2|native-prefix-v1|native-host-facts-v1)\\.json)$(?![\\s\\S])",
           "type": "string"
         },
         "required": {
@@ -374,7 +516,9 @@
                 "certificate-assets-v1",
                 "openssl-runtime-v2",
                 "crypto-policy-v2",
-                "ssh-posture-v2"
+                "ssh-posture-v2",
+                "native-prefix-v1",
+                "native-host-facts-v1"
               ]
             },
             {
@@ -527,7 +671,9 @@
             "certificate-assets-v1",
             "openssl-runtime-v2",
             "crypto-policy-v2",
-            "ssh-posture-v2"
+            "ssh-posture-v2",
+            "native-prefix-v1",
+            "native-host-facts-v1"
           ]
         }
       },
@@ -693,7 +839,7 @@
       "properties": {
         "path": {
           "maxLength": 150,
-          "pattern": "^(?:evidence\\.json|assessed_evidence\\.json|assessment_rules\\.json|batch_manifest\\.json|cff_projection\\.json|producer_rules\\.json|details/h-[0-9a-f]{64}/(?:producer-handoff-v2|platform-v2|certificate-assets-v1|openssl-runtime-v2|crypto-policy-v2|ssh-posture-v2)\\.json)$(?![\\s\\S])",
+          "pattern": "^(?:evidence\\.json|assessed_evidence\\.json|assessment_rules\\.json|batch_manifest\\.json|cff_projection\\.json|producer_rules\\.json|native\\-run\\-facts\\.json|details/h-[0-9a-f]{64}/(?:producer-handoff-v2|platform-v2|certificate-assets-v1|openssl-runtime-v2|crypto-policy-v2|ssh-posture-v2|native-prefix-v1|native-host-facts-v1)\\.json)$(?![\\s\\S])",
           "type": "string"
         },
         "reason_code": {
@@ -844,7 +990,7 @@
           "items": {
             "$ref": "#/$defs/detail_requirement"
           },
-          "maxItems": 60,
+          "maxItems": 70,
           "minItems": 0,
           "type": "array",
           "uniqueItems": true
@@ -1385,6 +1531,268 @@
           }
         }
       }
+    },
+    {
+      "else": {
+        "properties": {
+          "artifacts": {
+            "items": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "evidence",
+                    "assessed",
+                    "rules",
+                    "batch",
+                    "cff",
+                    "producer-rules",
+                    "detail"
+                  ]
+                },
+                "path": {
+                  "maxLength": 150,
+                  "pattern": "^(?:evidence\\.json|assessed_evidence\\.json|assessment_rules\\.json|batch_manifest\\.json|cff_projection\\.json|producer_rules\\.json|details/h-[0-9a-f]{64}/(?:producer-handoff-v2|platform-v2|certificate-assets-v1|openssl-runtime-v2|crypto-policy-v2|ssh-posture-v2)\\.json)$(?![\\s\\S])",
+                  "type": "string"
+                },
+                "slot": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "producer-handoff-v2",
+                        "platform-v2",
+                        "certificate-assets-v1",
+                        "openssl-runtime-v2",
+                        "crypto-policy-v2",
+                        "ssh-posture-v2"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            "maxItems": 66
+          },
+          "missing_artifacts": {
+            "items": {
+              "properties": {
+                "path": {
+                  "maxLength": 150,
+                  "pattern": "^(?:evidence\\.json|assessed_evidence\\.json|assessment_rules\\.json|batch_manifest\\.json|cff_projection\\.json|producer_rules\\.json|details/h-[0-9a-f]{64}/(?:producer-handoff-v2|platform-v2|certificate-assets-v1|openssl-runtime-v2|crypto-policy-v2|ssh-posture-v2)\\.json)$(?![\\s\\S])",
+                  "type": "string"
+                }
+              }
+            },
+            "maxItems": 64
+          },
+          "requirements": {
+            "properties": {
+              "details": {
+                "items": {
+                  "properties": {
+                    "slot": {
+                      "enum": [
+                        "producer-handoff-v2",
+                        "platform-v2",
+                        "certificate-assets-v1",
+                        "openssl-runtime-v2",
+                        "crypto-policy-v2",
+                        "ssh-posture-v2"
+                      ]
+                    }
+                  }
+                },
+                "maxItems": 60
+              }
+            }
+          },
+          "source": {
+            "const": {
+              "input_sha256": null,
+              "origin_ref": "i1a-synthetic",
+              "producer_id": "pqc-producer-bridge",
+              "producer_version": "1.0.0",
+              "source_kind": "SYNTHETIC"
+            }
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "run_kind": {
+            "const": "NATIVE_SCAN"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "artifacts": {
+            "items": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "evidence",
+                    "assessed",
+                    "rules",
+                    "batch",
+                    "cff",
+                    "producer-rules",
+                    "native-run-facts",
+                    "detail"
+                  ]
+                },
+                "path": {
+                  "maxLength": 150,
+                  "pattern": "^(?:evidence\\.json|assessed_evidence\\.json|assessment_rules\\.json|batch_manifest\\.json|cff_projection\\.json|producer_rules\\.json|native\\-run\\-facts\\.json|details/h-[0-9a-f]{64}/(?:platform-v2|certificate-assets-v1|openssl-runtime-v2|crypto-policy-v2|ssh-posture-v2|native-prefix-v1|native-host-facts-v1)\\.json)$(?![\\s\\S])",
+                  "type": "string"
+                },
+                "slot": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "platform-v2",
+                        "certificate-assets-v1",
+                        "openssl-runtime-v2",
+                        "crypto-policy-v2",
+                        "ssh-posture-v2",
+                        "native-prefix-v1",
+                        "native-host-facts-v1"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            "maxItems": 77
+          },
+          "missing_artifacts": {
+            "items": {
+              "properties": {
+                "path": {
+                  "maxLength": 150,
+                  "pattern": "^(?:evidence\\.json|assessed_evidence\\.json|assessment_rules\\.json|batch_manifest\\.json|cff_projection\\.json|producer_rules\\.json|native\\-run\\-facts\\.json|details/h-[0-9a-f]{64}/(?:platform-v2|certificate-assets-v1|openssl-runtime-v2|crypto-policy-v2|ssh-posture-v2|native-prefix-v1|native-host-facts-v1)\\.json)$(?![\\s\\S])",
+                  "type": "string"
+                }
+              }
+            },
+            "maxItems": 75
+          },
+          "requirements": {
+            "properties": {
+              "details": {
+                "items": {
+                  "properties": {
+                    "slot": {
+                      "enum": [
+                        "platform-v2",
+                        "certificate-assets-v1",
+                        "openssl-runtime-v2",
+                        "crypto-policy-v2",
+                        "ssh-posture-v2",
+                        "native-prefix-v1",
+                        "native-host-facts-v1"
+                      ]
+                    }
+                  }
+                },
+                "maxItems": 70
+              }
+            }
+          },
+          "source": {
+            "const": {
+              "input_sha256": null,
+              "origin_ref": "i2-native-a2",
+              "producer_id": "pqc-producer-bridge",
+              "producer_version": "1.0.0",
+              "source_kind": "NATIVE_COLLECTOR"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "recovery": {
+            "const": false
+          },
+          "run_kind": {
+            "const": "NATIVE_SCAN"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "artifacts": {
+            "contains": {
+              "properties": {
+                "kind": {
+                  "const": "native-run-facts"
+                }
+              }
+            }
+          },
+          "missing_artifacts": {
+            "not": {
+              "contains": {
+                "properties": {
+                  "path": {
+                    "const": "native-run-facts.json"
+                  },
+                  "reason_code": {
+                    "const": "REQUIRED_ARTIFACT_MISSING"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "recovery": {
+            "const": true
+          },
+          "run_kind": {
+            "const": "NATIVE_SCAN"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "artifacts": {
+            "not": {
+              "contains": {
+                "properties": {
+                  "kind": {
+                    "const": "native-run-facts"
+                  }
+                }
+              }
+            }
+          },
+          "missing_artifacts": {
+            "contains": {
+              "properties": {
+                "path": {
+                  "const": "native-run-facts.json"
+                },
+                "reason_code": {
+                  "const": "REQUIRED_ARTIFACT_MISSING"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   ],
   "description": "Local closed shape; Run Store also validates hashes, references, ownership, exact counts and publication state.",
@@ -1393,7 +1801,7 @@
       "items": {
         "$ref": "#/$defs/artifact"
       },
-      "maxItems": 66,
+      "maxItems": 77,
       "minItems": 1,
       "type": "array",
       "uniqueItems": true
@@ -1545,7 +1953,7 @@
       "items": {
         "$ref": "#/$defs/missing"
       },
-      "maxItems": 64,
+      "maxItems": 75,
       "minItems": 0,
       "type": "array",
       "uniqueItems": true
@@ -1647,7 +2055,10 @@
       "type": "string"
     },
     "run_kind": {
-      "const": "SYNTHETIC"
+      "enum": [
+        "SYNTHETIC",
+        "NATIVE_SCAN"
+      ]
     },
     "run_state": {
       "enum": [
@@ -1658,13 +2069,22 @@
       "type": "string"
     },
     "source": {
-      "const": {
-        "input_sha256": null,
-        "origin_ref": "i1a-synthetic",
-        "producer_id": "pqc-producer-bridge",
-        "producer_version": "1.0.0",
-        "source_kind": "SYNTHETIC"
-      }
+      "enum": [
+        {
+          "input_sha256": null,
+          "origin_ref": "i1a-synthetic",
+          "producer_id": "pqc-producer-bridge",
+          "producer_version": "1.0.0",
+          "source_kind": "SYNTHETIC"
+        },
+        {
+          "input_sha256": null,
+          "origin_ref": "i2-native-a2",
+          "producer_id": "pqc-producer-bridge",
+          "producer_version": "1.0.0",
+          "source_kind": "NATIVE_COLLECTOR"
+        }
+      ]
     },
     "started_at": {
       "format": "date-time",

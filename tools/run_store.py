@@ -1417,6 +1417,12 @@ class RunStore:
                                   started_at=started_at)
 
     @_public
+    def _begin_native_v3(self, *, session):
+        """Private B1-session-bound writer; no public source selector."""
+        from tools import run_store_v3
+        return run_store_v3.begin_native(self, session=session)
+
+    @_public
     def open_v3(self, run_id):
         """Explicit offline V3 core verification; return a verified snapshot."""
         from tools import run_store_v3

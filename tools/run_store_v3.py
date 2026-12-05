@@ -5,6 +5,7 @@ The only authoritative inputs are the frozen reservation, canonical typed
 handoffs and final terminal checkpoints. Recompute derived artifacts on read.
 """
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import wraps
 import json
@@ -17,7 +18,7 @@ from types import MappingProxyType
 from typing import NamedTuple
 
 from tools import assessment, cff, evidence, run_store as m, run_store_v2 as v2
-from tools import scan_collectors as bridge
+from tools import scan_collectors as bridge, native_replay
 
 VERSION = '1.1.0'
 CONTRACT = 'B04_PRODUCER_V3'
@@ -41,6 +42,12 @@ FILES = MappingProxyType({**m.FILES, 'evidence': ('evidence.json', RAW_BYTES),
     'assessed': ('assessed_evidence.json', ASSESSED_BYTES),
     'cff': ('cff_projection.json', CFF_BYTES),
     v2.RULES_KIND: (v2.RULES_FILE, v2.MAX_RULES)})
+NATIVE_PREFIX = 'native-prefix-v1'
+NATIVE_HOST_FACTS = 'native-host-facts-v1'
+NATIVE_RUN_FACTS = 'native-run-facts'
+NATIVE_SLOTS = MappingProxyType({**{k: v for k, v in SLOTS.items() if k != HANDOFF},
+    NATIVE_PREFIX: MIB, NATIVE_HOST_FACTS: 16*1024})
+NATIVE_FILES = MappingProxyType({**FILES, NATIVE_RUN_FACTS: ('native-run-facts.json', 4*1024)})
 STAGES = ('RAW_EVIDENCE', 'ASSESSED_EVIDENCE', 'CFF', 'CORE')
 SCOPE_KEYS = ('run_id run_kind evidence_schema_version source started_at reserved_at '
               'hosts limits profile flags requirements batch_contract capacity_profile '
@@ -90,11 +97,34 @@ def _flags(s, hid):
     return v2.flags(s, hid)
 
 
+def _native_pair(s):
+    # This discriminator validates the pair, never grants writer authority.
+    pair = (s['run_kind'], s['source'])
+    m.require(pair in (('SYNTHETIC', v2.SOURCE), ('NATIVE_SCAN', evidence._native_v3_source())),
+              'BATCH_CONTRACT')
+    return pair[0] == 'NATIVE_SCAN'
+
+
+def _slots(native):
+    return NATIVE_SLOTS if native else SLOTS
+
+
+def _files(native):
+    return NATIVE_FILES if native else FILES
+
+
+def _b1_scope(s):
+    m.require(_native_pair(s), 'BATCH_CONTRACT')
+    flags = {h['target_id']: _flags(s, h['host_id']) for h in s['hosts']}
+    return dict(target_ids=sorted(flags), flags=flags, limits=s['limits'], profile=s['profile'])
+
+
 def _required(s):
     slots = []
     for h in s['hosts']:
         hid = h['host_id']; producers = bridge.requested(_flags(s, hid))
-        for slot in sorted([HANDOFF, *(PRODUCER_SLOTS[p] for p in producers)] if producers else []):
+        fixed = [NATIVE_PREFIX, NATIVE_HOST_FACTS] if _native_pair(s) else [HANDOFF] if producers else []
+        for slot in sorted([*fixed, *(PRODUCER_SLOTS[p] for p in producers)]):
             slots.append({'host_id': hid, 'slot': slot})
     return slots
 
@@ -102,8 +132,8 @@ def _required(s):
 def _scope(s):
     m._keys(s, SCOPE_KEYS)
     m.require(s['batch_contract'] == CONTRACT and s['capacity_profile'] == CAPACITY_PROFILE
-              and s['run_kind'] == 'SYNTHETIC' and s['evidence_schema_version'] == '1.1.0'
-              and s['source'] == v2.SOURCE, 'BATCH_CONTRACT')
+              and s['evidence_schema_version'] == '1.1.0', 'BATCH_CONTRACT')
+    _native_pair(s)
     m._rid(s['run_id']); _order(s['started_at'], s['reserved_at'])
     hs = s['hosts']; m.require(type(hs) is list and 1 <= len(hs) <= 10, 'HOST_LIMIT')
     targets = []
@@ -158,8 +188,110 @@ def _rules(fd, device, s):
     return raw, v2.load_rules(s, raw)
 
 
+def _session_check(session, *, finished=False):
+    from tools import native_transport as nt
+    api = m._native_api()
+    try:
+        m.require(type(session) is nt._B1Session and nt._B1_ACTIVE.get() is session
+                  and session.owner_pid == os.getpid() and session.finished is finished
+                  and type(session.ctx) is api._NativeCollectorA2Context and session.ctx._batch_used
+                  and session.targets == tuple(session.ctx._targets), 'NATIVE_WRITER_AUTHORITY')
+        session.check_frozen()
+        m.require(session.scope == api._native_b1_scope(session.ctx, {
+            n: session.ctx._decisions[n]['requested_flags'] for n in session.targets}), 'NATIVE_WRITER_AUTHORITY')
+    except (api.Denied, bridge.BridgeError, AttributeError, KeyError, TypeError):
+        raise m.StoreError('NATIVE_WRITER_AUTHORITY') from None
+
+
+def _untouched(session, target):
+    return (target not in session.sealed and session.last[target] == -1
+            and not session.commits[target] and all(f['reason_code'] == 'NOT_DISPATCHED'
+                for f in session.stages[target]))
+
+
+class _NativeGrant:
+    """One retained-parent capability, not serializable or transferable."""
+    def __init__(self, store, session):
+        self.store, self.session, self.pid = store, session, os.getpid()
+        self.run_id = session.run_id
+        self.root = store._v3_root_identity
+        self.writer = self.binding = None
+        self.revoked = False
+
+    def __copy__(self):
+        raise m.StoreError('NATIVE_WRITER_AUTHORITY')
+
+    def __deepcopy__(self, memo):
+        raise m.StoreError('NATIVE_WRITER_AUTHORITY')
+
+    def check(self, writer=None, *, finished=False):
+        m.require(not self.revoked and self.pid == os.getpid()
+                  and getattr(self.session, '_native_store_grant', None) is self
+                  and self.writer is writer and self.session.run_id == self.run_id,
+                  'NATIVE_WRITER_AUTHORITY')
+        _session_check(self.session, finished=finished)
+        self.store._check_v3_root()
+        m.require(self.store._v3_root_identity == self.root, 'NATIVE_WRITER_AUTHORITY')
+        if writer is not None:
+            m.require(writer._fd is not None and writer.run_id == self.run_id
+                      and _b1_scope(writer._j['scope']) == self.session.scope
+                      and writer._j['scope']['started_at'] == self.session.started_at
+                      and writer._j['scope']['producer_rules_sha256'] == self.session.rules_sha
+                      and writer._j['scope']['producer_rules_version'] == self.session.rules_version,
+                      'NATIVE_WRITER_AUTHORITY')
+            _recheck_directory(self.store._fd, self.run_id, writer._fd, writer._device)
+            fd = m._check_dir(writer._fd, writer._device)
+            lock = m._stat_file(writer._lock, writer._device)
+            named = m._check_file_stat(os.stat('.writer.lock', dir_fd=writer._fd, follow_symlinks=False), writer._device)
+            m.require(self.binding == (fd.st_dev, fd.st_ino, lock.st_dev, lock.st_ino)
+                      and (named.st_dev, named.st_ino) == self.binding[2:], 'RUN_IDENTITY_CHANGED')
+
+    def bind(self, writer):
+        self.check()
+        fd = m._check_dir(writer._fd, writer._device)
+        lock = m._stat_file(writer._lock, writer._device)
+        self.binding = (fd.st_dev, fd.st_ino, lock.st_dev, lock.st_ino)
+        self.writer = writer
+        writer._native_grant = self
+        self.check(writer)
+
+
+def begin_native(store, *, session):
+    _session_check(session)
+    m.require(not hasattr(session, '_native_store_grant') and session.pending is None
+              and not session.accepted and not session.uuids and not session.sealed
+              and not session.run_interrupted and all(_untouched(session, n) for n in session.targets),
+              'NATIVE_WRITER_AUTHORITY')
+    grant = _NativeGrant(store, session)
+    session._native_store_grant = grant
+    try:
+        grant.check()
+        return _begin(store, run_id=session.run_id,
+            expected_hosts=[dict(target_id=n, identity_key=n, inventory_authority_id=None) for n in session.targets],
+            requested_flags=session.scope['flags'], limits=session.scope['limits'], profile=session.scope['profile'],
+            producer_rules_raw=session.rules_raw, started_at=session.started_at, grant=grant)
+    except BaseException:
+        grant.revoked = True
+        raise
+
+
 def begin(store, *, run_id, expected_hosts, requested_flags, limits, profile,
           producer_rules_raw, started_at=None):
+    return _begin(store, run_id=run_id, expected_hosts=expected_hosts, requested_flags=requested_flags,
+                  limits=limits, profile=profile, producer_rules_raw=producer_rules_raw, started_at=started_at)
+
+
+def _begin(store, *, run_id, expected_hosts, requested_flags, limits, profile,
+           producer_rules_raw, started_at=None, grant=None):
+    if grant is not None:
+        m.require(type(grant) is _NativeGrant and grant.store is store, 'NATIVE_WRITER_AUTHORITY')
+        grant.check()
+        session = grant.session
+        m.require(run_id == session.run_id and started_at == session.started_at
+                  and requested_flags == session.scope['flags'] and limits == session.scope['limits']
+                  and profile == session.scope['profile'] and producer_rules_raw == session.rules_raw
+                  and expected_hosts == [dict(target_id=n, identity_key=n, inventory_authority_id=None)
+                                         for n in session.targets], 'NATIVE_WRITER_AUTHORITY')
     store._check(); m._rid(run_id)
     meta = v2.rules_metadata(producer_rules_raw)
     # The trusted writer samples reservation time itself. The caller may
@@ -176,8 +308,8 @@ def begin(store, *, run_id, expected_hosts, requested_flags, limits, profile,
         m.require(type(f) is dict and set(f) == set(m.NATIVE_COLLECTORS) and
                   all(type(x) is bool for x in f.values()), 'PROFILE_FLAGS')
         flags[h['host_id']] = {short: f[long] for long, short in m.NATIVE_COLLECTORS.items()}
-    s = dict(run_id=run_id, run_kind='SYNTHETIC', evidence_schema_version='1.1.0',
-             source=dict(v2.SOURCE), started_at=started, reserved_at=reserved,
+    s = dict(run_id=run_id, run_kind='SYNTHETIC' if grant is None else 'NATIVE_SCAN', evidence_schema_version='1.1.0',
+             source=dict(v2.SOURCE) if grant is None else evidence._native_v3_source(), started_at=started, reserved_at=reserved,
              hosts=hosts, limits=limits, profile=profile, flags=flags,
              batch_contract=CONTRACT, capacity_profile=CAPACITY_PROFILE, **meta)
     try:
@@ -193,16 +325,21 @@ def begin(store, *, run_id, expected_hosts, requested_flags, limits, profile,
     fd = lock = None
     try:
         m._flock(root_lock, wait=True)
+        if grant is not None: grant.check()
         m.require(not any(x.casefold() == run_id.casefold() for x in m._entries(store._fd, m.MAX_ROOT_ENTRIES)), 'RUN_ID_COLLISION')
         try:
             fd = m._mkdir(store._fd, run_id, store._device)
         except FileExistsError:
             raise m.StoreError('RUN_ID_COLLISION') from None
         lock = m._lock_file(fd, '.writer.lock', store._device, create=True); m._flock(lock)
-        with m._directory(fd, ('checkpoints',), store._device, create=True): pass
-        m._write(fd, v2.FROZEN_FILE, producer_rules_raw, store._device)
-        m._write(fd, 'journal.json', m._seal(j, MANIFEST_BYTES), store._device)
         writer = Writer(fd, lock, store._device, j)
+        if grant is not None: grant.bind(writer)
+        guard = {} if grant is None else {'before_publish': lambda: grant.check(writer)}
+        if grant is not None: grant.check(writer)
+        with m._directory(fd, ('checkpoints',), store._device, create=True): pass
+        if grant is not None: grant.check(writer)
+        m._write(fd, v2.FROZEN_FILE, producer_rules_raw, store._device, **guard)
+        m._write(fd, 'journal.json', m._seal(j, MANIFEST_BYTES), store._device, **guard)
         fd = lock = None
         return writer
     finally:
@@ -245,18 +382,20 @@ def _raw(document):
     return raw
 
 
-def _slot(kind, host=None, slot=None):
+def _slot(kind, host=None, slot=None, *, native=False):
+    slots, files = _slots(native), _files(native)
     if kind == 'detail':
-        m._id(host); m._enum(slot, SLOTS)
-        return ('details', host, slot + '.json'), SLOTS[slot]
-    m.require(type(kind) is str and kind in FILES and kind != 'legacy' and host is None and slot is None, 'INVALID_SLOT')
-    name, cap = FILES[kind]
+        m._id(host); m._enum(slot, slots)
+        return ('details', host, slot + '.json'), slots[slot]
+    m.require(type(kind) is str and kind in files and kind != 'legacy' and host is None and slot is None, 'INVALID_SLOT')
+    name, cap = files[kind]
     return (name,), cap
 
 
-def _detail_bytes(slot, value):
-    m._enum(slot, SLOTS)
-    m._json_bytes(value, SLOTS[slot])
+def _detail_bytes(slot, value, *, native=False):
+    slots = _slots(native)
+    m._enum(slot, slots)
+    m._json_bytes(value, slots[slot])
     try:
         if slot == PRODUCER_SLOTS[bridge.CERT]:
             raw = bridge.cert_assets.canonical(value)
@@ -267,14 +406,15 @@ def _detail_bytes(slot, value):
         if slot == HANDOFF: bridge.read_wire(raw)
     except (ValueError, TypeError, RecursionError, OverflowError):
         raise m.StoreError('INVALID_PRODUCER_DETAIL') from None
-    m.require(0 < len(raw) <= SLOTS[slot], 'ARTIFACT_SIZE')
+    m.require(0 < len(raw) <= slots[slot], 'ARTIFACT_SIZE')
     return raw
 
 
-def _parse_detail(hid, slot, raw):
-    m._id(hid); m._enum(slot, SLOTS)
-    value = m._loads(raw, SLOTS[slot])
-    m.require(_detail_bytes(slot, value) == raw, 'NONCANONICAL_PRODUCER_DETAIL')
+def _parse_detail(hid, slot, raw, *, native=False):
+    slots = _slots(native)
+    m._id(hid); m._enum(slot, slots)
+    value = m._loads(raw, slots[slot])
+    m.require(_detail_bytes(slot, value, native=native) == raw, 'NONCANONICAL_PRODUCER_DETAIL')
     return dict(host_id=hid, slot=slot, value=value)
 
 
@@ -348,12 +488,113 @@ class _Checkpoint(NamedTuple):
     refs: dict
     timestamp: str
     seal_sha: str
+    native_row: dict | None = None
 
 
-def _verify_checkpoint(j, body, hid, rules, seal_sha):
+def _empty_refs():
+    return dict(collection_ids=[], asset_ids=[], evidence_ids=[])
+
+
+def _native_checkpoint(j, body, hid, rules_raw, seal_sha):
+    s = j['scope']; doc = body['document']
+    # Retain the original ordered host Evidence. The seal's JSON sorting
+    # sorts object keys only, not registries or reference arrays.
+    raw = m._json_bytes(doc, 32*MIB)
+    evidence.validate_document(doc)
+    m.require(raw == evidence._encode(doc) and len(doc['hosts']) == 1, 'NONCANONICAL_EVIDENCE')
+    intent, stamp = j['intent_times'].get(hid), body['checkpoint_recorded_at']
+    h = _fragment(s, doc, hid, intent, stamp)
+    attempted, terminal = body['attempted'], body['terminal']; m._bool(attempted)
+    att = m._attempt(s, h, attempted, intent is not None)
+    m._keys(terminal, 'target_id host_state attempted reason_code collectors platform')
+    m.require(terminal['attempted'] is attempted and terminal['target_id'] == h['target_id']
+              and terminal['host_state'] == h['host_state'] and terminal['reason_code'] == h['reason_code'],
+              'TERMINAL_MISMATCH')
+    att.update(terminal=terminal, dispatch_intent_at=intent, checkpoint_recorded_at=stamp)
+    details = body['details']
+    m.require(type(details) is list and len(details) <= len(NATIVE_SLOTS), 'SLOT_LIMIT')
+    allowed = {d['slot'] for d in s['requirements']['details'] if d['host_id'] == hid}
+    values, encoded, total = {}, {}, 0
+    for d in details:
+        m._keys(d, 'host_id slot value'); slot = d['slot']
+        m.require(d['host_id'] == hid and type(slot) is str and slot in allowed and slot not in values, 'INVALID_SLOT')
+        data = _detail_bytes(slot, d['value'], native=True); total += len(data)
+        m.require(total <= 8*MIB, 'ARTIFACT_SIZE')
+        values[slot], encoded[slot] = d['value'], data
+    m.require({NATIVE_PREFIX, NATIVE_HOST_FACTS} <= values.keys(), 'REQUIRED_DETAIL_MISSING')
+    m.require(h['host_state'] != 'COMPLETE' or set(values) == allowed, 'REQUIRED_DETAIL_MISSING')
+    companions = {producer: values[slot] for producer, slot in PRODUCER_SLOTS.items() if slot in values}
+    prefix, facts = values[NATIVE_PREFIX], values[NATIVE_HOST_FACTS]
+    row = dict(prefix=prefix, facts=facts, evidence=doc, companions=companions,
+               outcomes=[terminal['platform'], *terminal['collectors']], terminal=terminal)
+    projection = native_replay._replay_host(run_id=s['run_id'], scope=_b1_scope(s),
+        started_at=s['started_at'], rules_raw=rules_raw, host=row)
+    # Exact replay binds producer semantics, the original digest, companions,
+    # flags, terminal and observed values; no synthetic terminal reducer.
+    m.require(facts['target_id'] == h['target_id'] and facts['sealed_at'] == doc['run']['finished_at'],
+              'TERMINAL_MISMATCH')
+    _order(s['reserved_at'], facts['sealed_at'], stamp)
+    from tools import native_transport as nt
+    touched = any(stage['reason_code'] not in nt._B1_PENDING for stage in facts['stages'])
+    m.require(intent is not None or not (touched or prefix['records'] or attempted), 'NATIVE_INTENT_REQUIRED')
+    if intent is not None:
+        _order(intent, facts['sealed_at'])
+        for record in prefix['records']: _order(intent, record['observed_at'], facts['sealed_at'])
+    m.require(set(companions) == set(projection.companions), 'PRODUCER_DETAIL_MISMATCH')
+    for producer, value in projection.companions.items():
+        slot = PRODUCER_SLOTS[producer]
+        m.require(encoded[slot] == _detail_bytes(slot, value, native=True), 'PRODUCER_DETAIL_MISMATCH')
+    refs = {NATIVE_PREFIX: {field: sorted(r[key] for r in doc[registry]) for field, registry, key in
+        (('collection_ids','collections','collection_id'), ('asset_ids','assets','asset_id'),
+         ('evidence_ids','evidence','evidence_id'))}, NATIVE_HOST_FACTS: _empty_refs()}
+    by_producer = {producer: set() for producer in projection.companions}
+    for c in doc['collections']:
+        m.require(c['collector_id'] in by_producer, 'FOREIGN_COLLECTOR')
+        by_producer[c['collector_id']].add(c['collection_id'])
+    for producer, ids in by_producer.items():
+        refs[PRODUCER_SLOTS[producer]] = v2._refs(doc, hid, ids)
+    for value in refs.values(): m._refs(doc, hid, value)
+    return _Checkpoint(doc, att, tuple(sorted(encoded.items())), projection, refs, stamp, seal_sha, row)
+
+
+def _native_sequence(j, checkpoints):
+    # A durable checkpoint prefix and at most the next eligible intent.
+    # Incomplete recovery has no run facts with which to invent a final stop.
+    s = j['scope']; ordered = sorted(s['hosts'], key=lambda h: h['target_id'])
+    stopped = missing = False; uuids = set(); rows = []
+    previous = s['reserved_at']; facts_bytes = prefix_bytes = 0
+    for h in ordered:
+        hid = h['host_id']; intent = j['intent_times'].get(hid); cp = checkpoints.get(hid)
+        m.require(not stopped or intent is None, 'NATIVE_INTENT_ORDER')
+        if intent is not None:
+            m.require(not missing, 'NATIVE_INTENT_ORDER'); _order(previous, intent)
+        if cp is None:
+            missing = True
+            continue
+        m.require(not missing and cp.native_row is not None, 'NATIVE_CHECKPOINT_ORDER')
+        row = cp.native_row; facts = row['facts']; rows.append(row)
+        _order(intent or previous, facts['sealed_at'], cp.timestamp)
+        previous = cp.timestamp
+        m.require(not stopped or not row['terminal']['attempted'], 'NATIVE_CHECKPOINT_ORDER')
+        for stage in facts['stages']:
+            uid = stage['task_uuid']
+            if uid is not None:
+                m.require(uid not in uuids, 'NATIVE_TASK_REUSE'); uuids.add(uid)
+        if facts['cleanup_unconfirmed'] or facts['stop_reason'] in m._native_api()._FATAL:
+            stopped = True
+        facts_bytes += len(bridge.wire_bytes(facts)); prefix_bytes += len(bridge.wire_bytes(row['prefix']))
+        m.require(facts_bytes <= 160*1024 and prefix_bytes <= 10*MIB, 'ARTIFACT_SIZE')
+    return rows
+
+
+def _verify_checkpoint(j, body, hid, rules, seal_sha, *, rules_raw=None):
     m._keys(body, CHECKPOINT_KEYS)
     m.require(body['checkpoint_version'] == VERSION, 'UNSUPPORTED_CHECKPOINT_VERSION')
-    s = j['scope']; doc = body['document']; canonical = _raw(doc)
+    s = j['scope']
+    if _native_pair(s):
+        m.require(type(rules_raw) is bytes, 'PRODUCER_RULES_MISMATCH')
+        return _native_checkpoint(j, body, hid, rules_raw, seal_sha)
+    doc = body['document']; canonical = _raw(doc)
     m.require(m._json_bytes(doc, 32*MIB) == canonical, 'NONCANONICAL_EVIDENCE')
     m.require(len(doc['hosts']) == 1, 'HOST_MANIFEST')
     intent = j['intent_times'].get(hid); stamp = body['checkpoint_recorded_at']
@@ -445,6 +686,42 @@ class Writer(m.RunWriter):
         # Only the explicitly locked recovery entry supplies this guard.
         self._recovery_guard = recovery_guard
         self._recovery_checkpoints = None
+        self._native_grant = None
+        self._native_phase = None
+        self._native_recovery = False
+        self._native_commit_check = None
+        self._native_final_check = None
+
+    def _require_native(self, *, finished=False):
+        m.require(_native_pair(self._j['scope']) and type(self._native_grant) is _NativeGrant,
+                  'NATIVE_WRITER_AUTHORITY')
+        self._native_grant.check(self, finished=finished)
+        return self._native_grant.session
+
+    def _guard_mutation(self):
+        if _native_pair(self._j['scope']):
+            if self._native_recovery:
+                m.require(self._recovery_guard is not None and self._native_phase == 'recover',
+                          'NATIVE_WRITER_AUTHORITY')
+                self._guard_recovery()
+            else:
+                m.require(self._native_phase in ('intent', 'record', 'finalize'), 'NATIVE_WRITER_AUTHORITY')
+                self._require_native(finished=self._native_phase == 'finalize')
+
+    @contextmanager
+    def _native_operation(self, phase):
+        self._require_native(finished=phase == 'finalize')
+        m.require(self._native_phase is None, 'NATIVE_WRITER_AUTHORITY')
+        self._native_phase = phase
+        try:
+            yield
+        except (bridge.BridgeError, KeyError, TypeError, IndexError, OverflowError, RecursionError):
+            self._poisoned = True
+            raise m.StoreError('INVALID_STORE_DATA') from None
+        finally:
+            self._native_phase = None
+            self._native_commit_check = None
+            self._native_final_check = None
 
     def _guard_recovery(self):
         if self._recovery_guard is not None:
@@ -452,18 +729,25 @@ class Writer(m.RunWriter):
             m.require(not m._exists(self._fd, 'run_manifest.json'), 'ALREADY_PUBLISHED')
 
     def _persist(self, parent, name, raw, *, guard=None, **kwargs):
-        if self._recovery_guard is not None:
-            check = self._guard_recovery if guard is None else guard
+        self._guard_mutation()
+        if self._recovery_guard is not None or _native_pair(self._j['scope']):
+            def check():
+                self._guard_mutation()
+                if self._native_commit_check is not None: self._native_commit_check()
+                (self._guard_recovery if guard is None else guard)()
             check()
             kwargs['before_publish'] = check
         m._write(parent, name, raw, self._device, **kwargs)
 
 
     def close(self):
+        if self._native_grant is not None and self._native_grant.writer is self:
+            self._native_grant.revoked = True
         self._cache.clear()
         super().close()
 
     def _check(self, *, mutable=True):
+        self._guard_mutation()
         m.require(self._fd is not None and not self._poisoned, 'WRITER_CLOSED_OR_FAILED')
         m._check_dir(self._fd, self._device)
         self._guard_recovery()
@@ -476,6 +760,7 @@ class Writer(m.RunWriter):
         _rules(self._fd, self._device, self._j['scope'])
 
     def _set_journal(self, j):
+        self._guard_mutation()
         _journal(j, self.run_id)
         self._persist(self._fd, 'journal.json', m._seal(j, MANIFEST_BYTES), replace_journal=True)
         self._j = j
@@ -483,6 +768,7 @@ class Writer(m.RunWriter):
     def _capacity_failure(self, stage):
         # Do not overwrite a prepared plan or a published marker. A failed
         # journal fsync is not represented as a durable blocked stage.
+        self._guard_mutation()
         self._poisoned = True
         if self._fd is not None and not m._exists(self._fd, 'prepared.json') and not m._exists(self._fd, 'run_manifest.json'):
             actual = _read_journal(self._fd, self._device, self.run_id)
@@ -493,8 +779,14 @@ class Writer(m.RunWriter):
         return max([self._j['scope']['reserved_at'], *self._j['intent_times'].values(),
                     *(c.timestamp for c in checkpoints)], key=_time)
 
-    @_operation
+    @m._public
     def dispatch_intent(self, host_id):
+        m.require(not _native_pair(self._j['scope']), 'NATIVE_WRITER_AUTHORITY')
+        return self._write_intent(host_id)
+
+    @_operation
+    def _write_intent(self, host_id):
+        self._guard_mutation()
         self._check(); self._host(host_id)
         m.require(any(self._j['scope']['flags'][host_id].values()), 'NO_EXECUTABLE_COLLECTORS')
         m.require(host_id not in self._j['intents'], 'DUPLICATE_INTENT')
@@ -505,8 +797,14 @@ class Writer(m.RunWriter):
              'intent_times': {**self._j['intent_times'], host_id: now}}
         self._set_journal(j)
 
-    @_operation
+    @m._public
     def record_host(self, fragment, *, attempted, terminal, details=None):
+        m.require(not _native_pair(self._j['scope']), 'NATIVE_WRITER_AUTHORITY')
+        return self._record_synthetic(fragment, attempted=attempted, terminal=terminal, details=details)
+
+    @_operation
+    def _record_synthetic(self, fragment, *, attempted, terminal, details=None):
+        m.require(not _native_pair(self._j['scope']), 'NATIVE_WRITER_AUTHORITY')
         self._check(); s = self._j['scope']
         raw = _raw(fragment); doc = evidence._parse_v3_raw(raw)
         m.require(len(doc['hosts']) == 1, 'HOST_MANIFEST')
@@ -522,8 +820,13 @@ class Writer(m.RunWriter):
         # the in-process witness or the bytes subsequently used by finalize.
         sealed = m._seal(body, CHECKPOINT_BYTES)
         body = m._unseal(sealed, CHECKPOINT_BYTES)
-        _, rules = _rules(self._fd, self._device, s)
-        validated = _verify_checkpoint(self._j, body, hid, rules, m._digest(sealed))
+        rules_raw, rules = _rules(self._fd, self._device, s)
+        validated = _verify_checkpoint(self._j, body, hid, rules, m._digest(sealed), rules_raw=rules_raw)
+        self._write_checkpoint(hid, sealed, validated)
+
+    def _write_checkpoint(self, hid, sealed, validated):
+        self._guard_mutation()
+        s = self._j['scope']
         with m._directory(self._fd, ('checkpoints',), self._device) as d:
             name = hid + '.json'; m.require(not m._exists(d, name), 'TERMINAL_EXISTS')
             allowed = {h['host_id'] + '.json' for h in s['hosts']}
@@ -535,12 +838,13 @@ class Writer(m.RunWriter):
                 try: size = m._stat_file(f, self._device).st_size
                 finally: os.close(f)
                 total = _checkpoint_budget(total, size)
-            m._write(d, name, sealed, self._device)
+            self._persist(d, name, sealed, guard=lambda: _recheck_directory(
+                self._fd, 'checkpoints', d, self._device))
         self._cache[hid] = validated
 
     def _checkpoints(self):
         s = self._j['scope']; allowed = {h['host_id'] for h in s['hosts']}
-        _, rules = _rules(self._fd, self._device, s)
+        rules_raw, rules = _rules(self._fd, self._device, s)
         total = 0; found = {}
         with m._directory(self._fd, ('checkpoints',), self._device) as d:
             for name in m._entries(d, 3000):
@@ -559,8 +863,9 @@ class Writer(m.RunWriter):
                     m.require(old.seal_sha == sha, 'CHECKPOINT_MISMATCH'); found[hid] = old
                 else:
                     body = m._unseal(raw, CHECKPOINT_BYTES)
-                    found[hid] = _verify_checkpoint(self._j, body, hid, rules, sha)
+                    found[hid] = _verify_checkpoint(self._j, body, hid, rules, sha, rules_raw=rules_raw)
         m.require(set(self._cache) <= set(found), 'MISSING_TERMINAL_CHECKPOINT')
+        if _native_pair(s): _native_sequence(self._j, found)
         if self._recovery_guard is not None:
             hashes = {hid: cp.seal_sha for hid, cp in found.items()}
             if self._recovery_checkpoints is not None:
@@ -569,8 +874,14 @@ class Writer(m.RunWriter):
             self._cache.update(found)
         return found
 
-    @_operation
+    @m._public
     def finalize(self, *, batch_raw, batch_rc, finished_at=None):
+        m.require(not _native_pair(self._j['scope']), 'NATIVE_WRITER_AUTHORITY')
+        return self._finalize_synthetic(batch_raw=batch_raw, batch_rc=batch_rc, finished_at=finished_at)
+
+    @_operation
+    def _finalize_synthetic(self, *, batch_raw, batch_rc, finished_at=None):
+        m.require(not _native_pair(self._j['scope']), 'NATIVE_WRITER_AUTHORITY')
         self._check(); checkpoints = self._checkpoints()
         recorded = _clock(); finished = recorded if finished_at is None else finished_at
         _order(self._latest(checkpoints.values()), recorded)
@@ -578,19 +889,128 @@ class Writer(m.RunWriter):
                               batch_raw=batch_raw, batch_rc=batch_rc)
         return self._prepare(result)
 
+    def _native_next(self, session, target, checkpoints):
+        names = [h['target_id'] for h in sorted(self._j['scope']['hosts'], key=lambda h: h['target_id'])
+                 if h['host_id'] in checkpoints]
+        m.require(names == list(session.targets[:len(names)]) and len(names) < len(session.targets)
+                  and target == session.targets[len(names)], 'NATIVE_CHECKPOINT_ORDER')
+        return next(h['host_id'] for h in self._j['scope']['hosts'] if h['target_id'] == target)
+
+    @m._public
+    def _native_dispatch_intent(self, target_id):
+        session = self._require_native()
+        with self._native_operation('intent'):
+            self._check(); checkpoints = self._checkpoints()
+            hid = self._native_next(session, target_id, checkpoints)
+            m.require(hid not in self._j['intents'], 'DUPLICATE_INTENT')
+            def check():
+                m.require(tuple(session.sealed) == session.targets[:len(checkpoints)]
+                          and _untouched(session, target_id) and session.pending is None and not session.accepted
+                          and session.plans[target_id] and not session.run_interrupted
+                          and not m._native_api()._remote_poisoned() and not m._native_api()._snapshot_poisoned()
+                          and not any(cp.native_row['facts']['cleanup_unconfirmed'] or
+                            cp.native_row['facts']['stop_reason'] in m._native_api()._FATAL for cp in checkpoints.values()),
+                          'NATIVE_INTENT_ORDER')
+            check()
+            self._native_commit_check = check
+            self._write_intent(hid)
+
+    @m._public
+    def _native_record_host(self, target_id):
+        session = self._require_native()
+        with self._native_operation('record'):
+            self._check(); checkpoints = self._checkpoints()
+            hid = self._native_next(session, target_id, checkpoints)
+            m.require(tuple(session.sealed) == session.targets[:len(checkpoints)+1]
+                      and target_id in session.sealed, 'NATIVE_CHECKPOINT_ORDER')
+            self._record_native(session, target_id, hid, checkpoints)
+
+    @_operation
+    def _record_native(self, session, target, hid, checkpoints):
+        from tools import native_transport as nt
+        self._guard_mutation()
+        row, digest = session.sealed[target]
+        try:
+            m.require(nt._b1_sha(row['facts']) == digest and row['prefix']['records'] == session._records(target)
+                      and row['facts']['stages'] == session.stages[target], 'NATIVE_CHECKPOINT_MISMATCH')
+        except m._native_api().Denied:
+            raise m.StoreError('NATIVE_CHECKPOINT_MISMATCH') from None
+        values = {NATIVE_PREFIX: row['prefix'], NATIVE_HOST_FACTS: row['facts'],
+                  **{PRODUCER_SLOTS[k]: v for k, v in row['companions'].items()}}
+        for slot, value in values.items(): _detail_bytes(slot, value, native=True)
+        now = _clock(); _order(self._latest(checkpoints.values()), now)
+        body = dict(checkpoint_version=VERSION, document=row['evidence'], attempted=row['terminal']['attempted'],
+                    terminal=row['terminal'], details=[dict(host_id=hid, slot=k, value=v)
+                    for k,v in sorted(values.items())], checkpoint_recorded_at=now)
+        sealed = m._seal(body, CHECKPOINT_BYTES)
+        raw, rules = _rules(self._fd, self._device, self._j['scope'])
+        m.require(raw == session.rules_raw, 'PRODUCER_RULES_MISMATCH')
+        cp = _verify_checkpoint(self._j, m._unseal(sealed, CHECKPOINT_BYTES), hid,
+                                rules, m._digest(sealed), rules_raw=raw)
+        m.require(m._same(cp.native_row, row, CHECKPOINT_BYTES), 'NATIVE_CHECKPOINT_MISMATCH')
+        def check():
+            current, seal = session.sealed[target]
+            m.require(current is row and seal == digest and nt._b1_sha(current['facts']) == digest
+                      and m._same(current, cp.native_row, CHECKPOINT_BYTES)
+                      and current['prefix']['records'] == session._records(target)
+                      and current['facts']['stages'] == session.stages[target], 'NATIVE_CHECKPOINT_MISMATCH')
+        self._native_commit_check = check
+        _native_sequence(self._j, {**checkpoints, hid: cp})
+        self._write_checkpoint(hid, sealed, cp)
+
+    @m._public
+    def _native_finalize(self, result, rc):
+        session = self._require_native(finished=True)
+        with self._native_operation('finalize'):
+            try:
+                return self._finalize_native(session, result, rc)
+            finally:
+                self._native_grant.revoked = True
+
+    @_operation
+    def _finalize_native(self, session, result, rc):
+        self._guard_mutation(); self._check(); checkpoints = self._checkpoints()
+        try:
+            session.validate(result, rc)
+        except m._native_api().Denied:
+            raise m.StoreError('NATIVE_CHECKPOINT_MISMATCH') from None
+        rows = _native_sequence(self._j, checkpoints)
+        m.require(len(rows) == len(session.targets) and all(m._same(cp, row, CHECKPOINT_BYTES)
+                    and m._same(row, session.sealed[n][0], CHECKPOINT_BYTES)
+                    for n, cp, row in zip(session.targets, rows, result['hosts'])), 'NATIVE_CHECKPOINT_MISMATCH')
+        run = result['run_facts']; now = _clock()
+        run_raw = bridge.wire_bytes(run)
+        batch_raw = m._json_bytes(result['manifest'])
+        derived = self._derive(checkpoints, recovery=False, recorded=now, finished=run['finished_at'],
+                batch_raw=batch_raw, batch_rc=rc, native_run_raw=run_raw)
+        def check():
+            try:
+                session.validate(result, rc)
+            except m._native_api().Denied:
+                raise m.StoreError('NATIVE_CHECKPOINT_MISMATCH') from None
+            m.require(bridge.wire_bytes(result['run_facts']) == run_raw and m._json_bytes(result['manifest']) == batch_raw
+                      and all(m._same(cp, row, CHECKPOINT_BYTES) and m._same(row, session.sealed[n][0], CHECKPOINT_BYTES)
+                              for n, cp, row in zip(session.targets, rows, result['hosts'])), 'NATIVE_CHECKPOINT_MISMATCH')
+        self._native_final_check = check
+        return self._prepare(derived)
+
     @_operation
     def _recover_unprepared(self):
+        self._guard_mutation()
         self._check(mutable=False); m.require(not m._exists(self._fd, 'prepared.json'), 'PUBLICATION_PREPARED')
         # Reject a foreign/unsafe root namespace before deriving or staging
         # anything. Unprepared recovery cannot adopt existing core slots.
-        _check_index(self._fd, self._device, {}, None, final_only=False)
+        _check_index(self._fd, self._device, {}, None, final_only=False, native=_native_pair(self._j['scope']))
         checkpoints = self._checkpoints(); now = _clock(); _order(self._latest(checkpoints.values()), now)
         result = self._derive(checkpoints, recovery=True, recorded=now, finished=None,
                               batch_raw=None, batch_rc=None)
         return self._prepare(result)
 
-    def _derive(self, checkpoints, *, recovery, recorded, finished, batch_raw, batch_rc):
+    def _derive(self, checkpoints, *, recovery, recorded, finished, batch_raw, batch_rc, native_run_raw=None):
         s = self._j['scope']; rules_raw, rules = _rules(self._fd, self._device, s)
+        native = _native_pair(s)
+        native_rows = _native_sequence(self._j, checkpoints) if native else None
+        m.require(native_run_raw is None or (native and not recovery), 'RECOVERY_STATE')
         _order(self._latest(checkpoints.values()), recorded)
         m.require(recovery or len(checkpoints) == len(s['hosts']), 'MISSING_TERMINAL_CHECKPOINT')
         hosts = []; rows = []; terminals = {}; projections = {}; companions = {}; wire_total = 0
@@ -616,8 +1036,20 @@ class Writer(m.RunWriter):
         else:
             m.require(finished is not None, 'PRODUCER_TIME_MISMATCH'); _order(s['reserved_at'], finished, recorded)
             for intent_time in self._j['intent_times'].values(): _order(intent_time, finished)
-            batch = _batch(s, terminals, batch_raw, batch_rc); state, reason = batch['run_state'], batch['reason_code']
-        document = bridge.document(s['run_id'], s['started_at'], hosts, state, finished)
+            if native:
+                run_facts = m._loads(native_run_raw, 4*1024)
+                m.require(bridge.wire_bytes(run_facts) == native_run_raw and run_facts['finished_at'] == finished,
+                          'NATIVE_RUN_FACTS_MISMATCH')
+                batch = m._loads(batch_raw, MANIFEST_BYTES)
+                m.require(m._json_bytes(batch) == batch_raw, 'NONCANONICAL_MANIFEST')
+                result = dict(run_id=s['run_id'], scope=_b1_scope(s), run_facts=run_facts,
+                              hosts=native_rows, manifest=batch)
+                projections = native_replay._replay_run(result, batch_rc, rules_raw=rules_raw)
+                companions = {n: p.companions for n, p in projections.items()}
+            else:
+                batch = _batch(s, terminals, batch_raw, batch_rc)
+            state, reason = batch['run_state'], batch['reason_code']
+        document = bridge._document(s['run_id'], s['started_at'], hosts, dict(s['source']), state, finished) if native else bridge.document(s['run_id'], s['started_at'], hosts, state, finished)
         document['run'].update(recorded_at=recorded, coverage_reason=reason)
         # Exact row byte accounting before extending each registry. Every
         # fragment is already canonical; sorting does not change byte count.
@@ -644,7 +1076,7 @@ class Writer(m.RunWriter):
         payloads = {}; entries = []; total = 0
         def add(kind, value, *, host=None, slot=None, refs=None, version=m.VERSION):
             nonlocal total
-            parts, cap = _slot(kind, host, slot)
+            parts, cap = _slot(kind, host, slot, native=native)
             m.require(type(value) is bytes and 0 < len(value) <= cap, 'ARTIFACT_SIZE')
             _budget(total + len(value), CORE_BYTES, 'CORE'); total += len(value)
             path = '/'.join(parts); m.require(path not in payloads, 'DUPLICATE_SLOT')
@@ -660,6 +1092,7 @@ class Writer(m.RunWriter):
         assessed = None; rules_sha = rule_version = None; batch_hash = None; missing = []
         if not recovery:
             add('batch', batch_raw); batch_hash = m._digest(m._json_bytes(batch))
+            if native: add(NATIVE_RUN_FACTS, native_run_raw)
             assessed = assessment._evaluate_v3_raw(document, rules)
             assessed_raw = evidence._canonical_v3_assessed(assessed); _private_data(assessed, 'ASSESSED_EVIDENCE')
             add('assessed', assessed_raw, version='1.1.0'); add('rules', rules_raw, version=s['producer_rules_version'])
@@ -671,11 +1104,12 @@ class Writer(m.RunWriter):
         else:
             missing = [dict(path=FILES[k][0], reason_code='BATCH_MANIFEST_UNAVAILABLE' if k == 'batch'
                             else 'REQUIRED_ARTIFACT_MISSING') for k in ('batch', 'assessed', 'rules', 'cff')]
+            if native: missing.append(dict(path=NATIVE_FILES[NATIVE_RUN_FACTS][0], reason_code='REQUIRED_ARTIFACT_MISSING'))
         for req in s['requirements']['details']:
             key = (req['host_id'], req['slot'])
             if key not in present:
                 m.require(next(h for h in hosts if h['host_id'] == key[0])['host_state'] != 'COMPLETE', 'REQUIRED_DETAIL_MISSING')
-                missing.append(dict(path='/'.join(_slot('detail', *key)[0]), reason_code='REQUIRED_DETAIL_MISSING'))
+                missing.append(dict(path='/'.join(_slot('detail', *key, native=native)[0]), reason_code='REQUIRED_DETAIL_MISSING'))
         counts = Counter(h['host_state'] for h in hosts)
         manifest = {k: s[k] for k in ('run_id', 'run_kind', 'source', 'started_at', 'reserved_at', 'limits', 'profile',
             'flags', 'requirements', 'evidence_schema_version', 'batch_contract', 'capacity_profile', *m._PRODUCER_SCOPE_FIELDS.split())}
@@ -692,25 +1126,29 @@ class Writer(m.RunWriter):
     def _prepare(self, result):
         # The RunStore's no-replace transaction: stage complete core, then
         # durable immutable plan, then move slots, then publish last marker.
+        self._guard_mutation()
         self._check(mutable=False)
+        native = _native_pair(self._j['scope'])
         m.require(not m._exists(self._fd, 'prepared.json') and
-                  not any(m._exists(self._fd, name) for name, _ in FILES.values()) and
+                  not any(m._exists(self._fd, name) for name, _ in _files(native).values()) and
                   not m._exists(self._fd, 'details'), 'UNPREPARED_CORE_ARTIFACT')
-        if self._recovery_guard is not None:
-            _check_index(self._fd, self._device, {}, None, final_only=False)
+        if self._recovery_guard is not None or native:
+            _check_index(self._fd, self._device, {}, None, final_only=False, native=native)
         stages = [n for n in m._entries(self._fd, m.MAX_SLOTS) if n.startswith('.stage-')]
         m.require(len(stages) < m.MAX_STAGES, 'RECOVERY_STAGE_LIMIT')
+        self._guard_mutation()
         self._guard_recovery()
         stage = '.stage-' + secrets.token_hex(16); fd = m._mkdir(self._fd, stage, self._device)
         try:
             def guard_stage():
+                self._guard_mutation()
                 self._guard_recovery()
                 _recheck_directory(self._fd, stage, fd, self._device)
             prepared = dict(prepared_version=VERSION, stage=stage, manifest=result.manifest)
             sealed = m._seal(prepared, MANIFEST_BYTES)
             for entry in result.manifest['artifacts']:
-                parts, _ = _slot(entry['kind'], entry['host_id'], entry['slot'])
-                if self._recovery_guard is not None:
+                parts, _ = _slot(entry['kind'], entry['host_id'], entry['slot'], native=native)
+                if self._recovery_guard is not None or native:
                     guard_stage()
                 with m._directory(fd, parts[:-1], self._device, create=True) as d:
                     self._persist(d, parts[-1], result.artifacts[entry['path']], guard=guard_stage)
@@ -723,11 +1161,13 @@ class Writer(m.RunWriter):
         return _parse_plan(m._read(self._fd, 'prepared.json', self._device, MANIFEST_BYTES), self._j)
 
     def _replay(self, manifest, stage, verified=None, *, published_read=False, checkpoint_seals=None):
+        native = _native_pair(self._j['scope'])
         entries = _manifest(manifest, self._j)
+        if native: _entry_metadata(manifest, entries)
         _check_index(self._fd, self._device, entries, stage, final_only=stage is None,
-                     published_ids=manifest['expected_host_ids'] if published_read else None)
+                     published_ids=manifest['expected_host_ids'] if published_read and not native else None, native=native)
         def read(entry):
-            parts, cap = _slot(entry['kind'], entry['host_id'], entry['slot'])
+            parts, cap = _slot(entry['kind'], entry['host_id'], entry['slot'], native=native)
             final = m._has_at(self._fd, parts, self._device)
             staged = stage is not None and m._has_at(stage, parts, self._device)
             m.require(final != staged, 'INCOMPLETE_PREPARED_ARTIFACT')
@@ -736,11 +1176,13 @@ class Writer(m.RunWriter):
             m.require(m._digest(raw) == entry['sha256'], 'ARTIFACT_HASH'); return raw
         if verified is None:
             batch = entries.get('batch_manifest.json')
+            run = entries.get(NATIVE_FILES[NATIVE_RUN_FACTS][0]) if native else None
             checkpoints = self._checkpoints()
             if checkpoint_seals is not None:
                 checkpoint_seals.update((hid, cp.seal_sha) for hid, cp in checkpoints.items())
             verified = self._derive(checkpoints, recovery=manifest['recovery'], recorded=manifest['recorded_at'],
-                finished=manifest['finished_at'], batch_raw=None if batch is None else read(batch), batch_rc=manifest['batch_rc'])
+                finished=manifest['finished_at'], batch_raw=None if batch is None else read(batch), batch_rc=manifest['batch_rc'],
+                **({'native_run_raw': None if run is None else read(run)} if native else {}))
         m.require(m._same(verified.manifest, manifest), 'MANIFEST_MISMATCH')
         for path, entry in entries.items():
             m.require(read(entry) == verified.artifacts[path], 'ARTIFACT_CHANGED')
@@ -748,26 +1190,28 @@ class Writer(m.RunWriter):
 
     @_operation
     def _resume(self, verified=None):
+        self._guard_mutation()
         self._check(mutable=False)
-        p = self._plan(); manifest = p['manifest']
+        p = self._plan(); manifest = p['manifest']; native = _native_pair(self._j['scope'])
         with m._directory(self._fd, (p['stage'],), self._device) as stage:
             def guard_stage():
+                self._guard_mutation()
                 self._guard_recovery()
                 _recheck_directory(self._fd, p['stage'], stage, self._device)
             result = self._replay(manifest, stage, verified)
             for entry in manifest['artifacts']:
-                parts, _ = _slot(entry['kind'], entry['host_id'], entry['slot'])
-                if self._recovery_guard is not None:
+                parts, _ = _slot(entry['kind'], entry['host_id'], entry['slot'], native=native)
+                if self._recovery_guard is not None or native:
                     guard_stage()
                 with m._directory(stage, parts[:-1], self._device) as src:
                     with m._directory(self._fd, parts[:-1], self._device, create=True) as dest:
                         if not m._has_at(self._fd, parts, self._device):
-                            if self._recovery_guard is not None:
+                            if self._recovery_guard is not None or native:
                                 guard_stage()
                             m._rename_noreplace(src, parts[-1], dest, parts[-1])
                         m._sync(dest); m._sync(src)
             marker = m._json_bytes(manifest, MANIFEST_BYTES)
-            if self._recovery_guard is None:
+            if self._recovery_guard is None and not native:
                 self._replay(manifest, None, result)
                 m._write(self._fd, 'run_manifest.json', marker, self._device)
             else:
@@ -779,6 +1223,7 @@ class Writer(m.RunWriter):
                     self._check(mutable=False)
                     m.require(m._same(self._plan(), p), 'MANIFEST_MISMATCH')
                     self._checkpoints()
+                    if self._native_final_check is not None: self._native_final_check()
                     self._replay(manifest, None, result)
                     _check_published_stage(self._fd, self._device, manifest, self._j, stage)
                     guard_stage()
@@ -797,7 +1242,7 @@ def _parse_plan(raw, journal, *, check_sizes=True):
 
 
 def _manifest(manifest, j, *, check_sizes=True):
-    m._keys(manifest, MANIFEST_KEYS); s = j['scope']
+    m._keys(manifest, MANIFEST_KEYS); s = j['scope']; native = _native_pair(s)
     m.require(manifest['manifest_version'] == VERSION and manifest['publication_state'] == 'PUBLISHED', 'UNSUPPORTED_MANIFEST_VERSION')
     for k in SCOPE_KEYS.split():
         if k != 'hosts': m.require(m._same(manifest[k], s[k]), 'FROZEN_SCOPE_MISMATCH')
@@ -816,10 +1261,11 @@ def _manifest(manifest, j, *, check_sizes=True):
         m.require(h['dispatch_intent_at'] == j['intent_times'].get(hid), 'FROZEN_SCOPE_MISMATCH')
         if h['checkpoint_recorded_at'] is not None: _order(h['dispatch_intent_at'] or s['reserved_at'], h['checkpoint_recorded_at'], manifest['recorded_at'])
     m.require(manifest['expected_host_ids'] == sorted(seen), 'HOST_MANIFEST')
-    m.require(type(manifest['artifacts']) is list and 0 < len(manifest['artifacts']) <= 66, 'SLOT_LIMIT')
+    m.require(type(manifest['artifacts']) is list and 0 < len(manifest['artifacts']) <= (77 if native else 66)
+              and type(manifest['missing_artifacts']) is list and len(manifest['missing_artifacts']) <= (75 if native else 64), 'SLOT_LIMIT')
     entries = {}; total = 0
     for row in manifest['artifacts']:
-        m._keys(row, m.ENTRY_KEYS); parts, cap = _slot(row['kind'], row['host_id'], row['slot'])
+        m._keys(row, m.ENTRY_KEYS); parts, cap = _slot(row['kind'], row['host_id'], row['slot'], native=native)
         path = '/'.join(parts)
         m.require(row['path'] == path and path not in entries, 'INVALID_SLOT_PATH')
         if row['kind'] == 'detail': m.require(row['host_id'] in expected, 'FOREIGN_HOST')
@@ -837,7 +1283,7 @@ def _manifest(manifest, j, *, check_sizes=True):
 
 
 def _check_index(fd, device, entries, stage, *, final_only, published_ids=None, admission=None,
-                 derived_signatures=None):
+                 derived_signatures=None, native=False):
     # Strict actual artifact inventory. Orphan stages/temporary names from
     # interrupted writes remain private and bounded, never become indexed.
     core = {p for p in entries if '/' not in p}; details = {}
@@ -875,7 +1321,7 @@ def _check_index(fd, device, entries, stage, *, final_only, published_ids=None, 
                 hosts = set(m._entries(dd, 10)); m.require(hosts <= set(details), 'UNINDEXED_ARTIFACT')
                 for hid in hosts:
                     with m._directory(dd, (hid,), device) as hd:
-                        actual = set(m._entries(hd, len(SLOTS))); m.require(actual <= details[hid], 'UNINDEXED_ARTIFACT')
+                        actual = set(m._entries(hd, len(_slots(native)))); m.require(actual <= details[hid], 'UNINDEXED_ARTIFACT')
                         if final_only and not staged: m.require(actual == details[hid], 'MISSING_ARTIFACT')
                 if final_only and not staged: m.require(hosts == set(details), 'MISSING_ARTIFACT')
         elif final_only and not staged:
@@ -897,13 +1343,14 @@ def _recheck_directory(parent, name, fd, device):
 
 def _check_published_stage(fd, device, manifest, journal, stage, *, published_read=False,
                            admission=None, derived_signatures=None):
+    native = _native_pair(journal['scope'])
     _check_index(fd, device, _manifest(manifest, journal, check_sizes=admission is None), stage, final_only=True,
-                 published_ids=manifest['expected_host_ids'] if published_read else None, admission=admission,
-                 derived_signatures=derived_signatures)
+                 published_ids=manifest['expected_host_ids'] if published_read and not native else None, admission=admission,
+                 derived_signatures=derived_signatures, native=native)
     # Current stage cannot retain any indexed core file after publication.
     # Empty generated directories may remain.
     for entry in manifest['artifacts']:
-        parts, _ = _slot(entry['kind'], entry['host_id'], entry['slot'])
+        parts, _ = _slot(entry['kind'], entry['host_id'], entry['slot'], native=native)
         m.require(not m._has_at(stage, parts, device), 'DUPLICATE_ARTIFACT')
 
 
@@ -964,8 +1411,9 @@ def _derived_shape(fd, device, ids, present, *, admission=None, signatures=None)
 def _entry_metadata(manifest, entries):
     """Closed typed declarations for pre-replay admission, not core proof."""
     required = {(x['host_id'], x['slot']) for x in manifest['requirements']['details']}
-    recovery = manifest['recovery']
+    recovery = manifest['recovery']; native = _native_pair(manifest)
     kinds = {'evidence', v2.RULES_KIND} | (set() if recovery else {'assessed', 'rules', 'batch', 'cff'})
+    if native and not recovery: kinds.add(NATIVE_RUN_FACTS)
     m.require({row['kind'] for row in entries.values() if row['kind'] != 'detail'} == kinds, 'INVALID_SLOT')
     m.require(entries[v2.RULES_FILE]['sha256'] == manifest['producer_rules_sha256'], 'PRODUCER_RULES_MISMATCH')
     if not recovery:
@@ -983,16 +1431,17 @@ def _entry_metadata(manifest, entries):
             m.require((hid, slot) in required, 'INVALID_DETAIL_REQUIREMENT'); details.add((hid, slot))
         for field, ref_kind in (('collection_ids', 'collection'), ('asset_ids', 'asset'), ('evidence_ids', 'evidence')):
             refs = row[field]
-            m.require(type(refs) is list and (kind == 'detail' or not refs), 'INVALID_REFS')
+            m.require(type(refs) is list and ((kind == 'detail' and slot != NATIVE_HOST_FACTS) or not refs), 'INVALID_REFS')
             for ref in refs: m._id(ref, ref_kind)
             m.require(refs == sorted(set(refs)), 'INVALID_REFS')
     missing = []
     if recovery:
         missing += [dict(path=FILES[k][0], reason_code='BATCH_MANIFEST_UNAVAILABLE' if k == 'batch'
                         else 'REQUIRED_ARTIFACT_MISSING') for k in ('batch', 'assessed', 'rules', 'cff')]
+        if native: missing.append(dict(path=NATIVE_FILES[NATIVE_RUN_FACTS][0], reason_code='REQUIRED_ARTIFACT_MISSING'))
     for hid, slot in required - details:
         m.require(hosts[hid]['host_state'] != 'COMPLETE', 'REQUIRED_DETAIL_MISSING')
-        missing.append(dict(path='/'.join(_slot('detail', hid, slot)[0]), reason_code='REQUIRED_DETAIL_MISSING'))
+        missing.append(dict(path='/'.join(_slot('detail', hid, slot, native=native)[0]), reason_code='REQUIRED_DETAIL_MISSING'))
     m.require(manifest['missing_artifacts'] == sorted(missing, key=lambda x:x['path']), 'INVALID_SLOT')
 
 
@@ -1002,10 +1451,13 @@ def _core_stats(fd, lock, device, manifest, journal, plan, *, admission=None, de
     Charge actual/declared maximum once per logical slot before replay, and
     never inspect unindexed stage contents or trust receipt paths.
     """
+    native = _native_pair(journal['scope'])
+    # Catalog admission stays synthetic-only; explicit open/recover handle native.
+    m.require(admission is None or not native, 'BATCH_CONTRACT')
     entries = _manifest(manifest, journal, check_sizes=admission is None)
     _entry_metadata(manifest, entries)
     if admission is not None and (sum(row['size'] for row in entries.values()) > CORE_BYTES or
-            any(row['size'] > _slot(row['kind'], row['host_id'], row['slot'])[1] for row in entries.values())):
+            any(row['size'] > _slot(row['kind'], row['host_id'], row['slot'], native=native)[1] for row in entries.values())):
         # Only diagnose declared overflow after the rest of the original
         # manifest schema is valid. The projection never reaches replay or
         # the published reader; actual files still need safe fixed stat.
@@ -1049,7 +1501,7 @@ def _core_stats(fd, lock, device, manifest, journal, plan, *, admission=None, de
     # Each core slot has been validated against the closed V3 grammar.
     total = 0
     for path, row in sorted(entries.items()):
-        parts, cap = _slot(row['kind'], row['host_id'], row['slot'])
+        parts, cap = _slot(row['kind'], row['host_id'], row['slot'], native=native)
         if len(parts) > 1:
             with m._directory(fd, ('details',), device) as d:
                 result['details'] = _dir_signature(d, device)
@@ -1146,6 +1598,9 @@ def recover(store, run_id):
         try:
             j = _read_journal(fd, store._device, run_id)
             with Writer(os.dup(fd), os.dup(lock), store._device, j, recovery_guard=recheck) as writer:
+                if _native_pair(j['scope']):
+                    writer._native_recovery = True
+                    writer._native_phase = 'recover'
                 return writer._resume() if m._exists(fd, 'prepared.json') else writer._recover_unprepared()
         except FileNotFoundError:
             raise m.StoreError('INCOMPLETE_RUN') from None
@@ -1164,7 +1619,8 @@ def manifest_schema_v3():
     def ref(v): return {'$ref': '#/$defs/' + v}
     def add(obj, **values): obj['properties'].update(values); obj['required'].extend(values)
     timestamp = fields['recorded_at']; sha = defs['artifact']['properties']['sha256']; version = defs['artifact']['properties']['format_version']
-    fields.update(manifest_version=const(VERSION), run_kind=const('SYNTHETIC'), source=const(dict(v2.SOURCE)),
+    fields.update(manifest_version=const(VERSION), run_kind={'enum': ['SYNTHETIC', 'NATIVE_SCAN']},
+                  source={'enum': [dict(v2.SOURCE), evidence._native_v3_source()]},
                   evidence_schema_version=const('1.1.0'), batch_contract=const(CONTRACT), started_at=timestamp,
                   limits=ref('limits'), profile={'enum': ['baseline', 'extended']}, flags=fields['flags']['anyOf'][0])
     add(schema, capacity_profile=const(CAPACITY_PROFILE), reserved_at=timestamp, recovered_at=nullable(timestamp),
@@ -1191,20 +1647,46 @@ def manifest_schema_v3():
     terminal = deepcopy(defs['native_terminal']); terminal['properties']['collectors']['items'] = ref('v3_outcome')
     add(terminal, platform=ref('v3_platform_outcome'))
     defs.update(v3_outcome=outcome, v3_platform_outcome=platform_outcome, v3_terminal=terminal)
-    defs['detail_requirement']['properties']['slot'] = {'enum': list(SLOTS)}
-    req = defs['requirements']['properties']; req.update(assessment=const(True), cff=const(True)); req['details']['maxItems'] = 60
-    path = {'type': 'string', 'pattern': '^(?:' + '|'.join(re.escape(n) for k, (n, _) in FILES.items() if k != 'legacy') +
-            r'|details/h-[0-9a-f]{64}/(?:' + '|'.join(SLOTS) + r')\.json)$(?![\s\S])', 'maxLength': 150}
-    artifact = defs['artifact']; artifact['properties'].update(kind={'enum': [k for k in FILES if k != 'legacy'] + ['detail']},
-        slot=nullable({'enum': list(SLOTS)}), path=path, required=const(True))
+    union_slots = {**SLOTS, **NATIVE_SLOTS}
+    union_files = NATIVE_FILES
+    def path_schema(files, slots):
+        return {'type': 'string', 'pattern': '^(?:' + '|'.join(re.escape(n) for k, (n, _) in files.items() if k != 'legacy') +
+                r'|details/h-[0-9a-f]{64}/(?:' + '|'.join(slots) + r')\.json)$(?![\s\S])', 'maxLength': 150}
+    defs['detail_requirement']['properties']['slot'] = {'enum': list(union_slots)}
+    req = defs['requirements']['properties']; req.update(assessment=const(True), cff=const(True)); req['details']['maxItems'] = 70
+    path = path_schema(union_files, union_slots)
+    artifact = defs['artifact']; artifact['properties'].update(kind={'enum': [k for k in union_files if k != 'legacy'] + ['detail']},
+        slot=nullable({'enum': list(union_slots)}), path=path, required=const(True))
     artifact['allOf'] = [{'if': {'properties': {'kind': const(k)}}, 'then': {'properties': {
         'size': {'maximum': cap}, 'host_id': const(None), 'slot': const(None), 'path': const(name)}}}
-        for k, (name, cap) in FILES.items() if k != 'legacy']
+        for k, (name, cap) in union_files.items() if k != 'legacy']
     artifact['allOf'].append({'if': {'properties': {'kind': const('detail')}}, 'then': {'properties': {
-        'host_id': defs['host']['properties']['host_id'], 'slot': {'enum': list(SLOTS)}}}})
+        'host_id': defs['host']['properties']['host_id'], 'slot': {'enum': list(union_slots)}}}})
     artifact['allOf'].extend({'if': {'properties': {'slot': const(slot)}}, 'then': {'properties': {'size': {'maximum': cap}}}}
-                             for slot, cap in SLOTS.items())
-    defs['missing']['properties']['path'] = path; fields['artifacts']['maxItems'] = 66; fields['missing_artifacts']['maxItems'] = 64
+                             for slot, cap in union_slots.items())
+    # Closed path/slot choices as well as the overall namespace. The runtime
+    # additionally binds the host ID segment and the exact required refs.
+    artifact['allOf'].extend({'if': {'properties': {'slot': const(slot)}}, 'then': {'properties': {
+        'path': {'pattern': r'^details/h-[0-9a-f]{64}/' + re.escape(slot) + r'\.json$(?![\s\S])'}}}}
+        for slot in (NATIVE_PREFIX, NATIVE_HOST_FACTS))
+    empty = {k: {'maxItems': 0} for k in ('collection_ids', 'asset_ids', 'evidence_ids')}
+    artifact['allOf'].append({'if': {'properties': {'slot': const(NATIVE_HOST_FACTS)}}, 'then': {'properties': {**empty, 'format_version': const(m.VERSION)}}})
+    artifact['allOf'].append({'if': {'properties': {'kind': const(NATIVE_RUN_FACTS)}},
+        'then': {'properties': {**empty, 'format_version': const(m.VERSION)}}})
+    defs['missing']['properties']['path'] = path; fields['artifacts']['maxItems'] = 77; fields['missing_artifacts']['maxItems'] = 75
+    def pair_branch(native):
+        slots, files = _slots(native), _files(native); namespace = path_schema(files, slots)
+        return {'properties': {
+            'source': const(evidence._native_v3_source() if native else dict(v2.SOURCE)),
+            'requirements': {'properties': {'details': {'maxItems': 70 if native else 60,
+                'items': {'properties': {'slot': {'enum': list(slots)}}}}}},
+            'artifacts': {'maxItems': 77 if native else 66, 'items': {'properties': {
+                'kind': {'enum': [k for k in files if k != 'legacy'] + ['detail']},
+                'slot': nullable({'enum': list(slots)}), 'path': namespace}}},
+            'missing_artifacts': {'maxItems': 75 if native else 64, 'items': {'properties': {'path': namespace}}}}}
+    run_artifact = {'properties': {'kind': const(NATIVE_RUN_FACTS)}}
+    run_missing = {'properties': {'path': const(NATIVE_FILES[NATIVE_RUN_FACTS][0]),
+                                  'reason_code': const('REQUIRED_ARTIFACT_MISSING')}}
     schema['allOf'] = [{'if': {'properties': {'recovery': const(False)}}, 'then': {'properties': {
         'finished_at': timestamp, 'recovered_at': const(None), 'rule_version': version, 'rules_sha256': sha,
         'batch_rc': {'type': 'integer', 'enum': [0, 5, 6, 7]}, 'batch_canonical_sha256': sha,
@@ -1212,4 +1694,12 @@ def manifest_schema_v3():
             'checkpoint_recorded_at': timestamp, 'attempted': {'type': 'boolean'}}}}}}, 'else': {'properties': {
         'finished_at': const(None), 'recovered_at': timestamp, 'rule_version': const(None), 'rules_sha256': const(None),
         'batch_rc': const(None), 'batch_canonical_sha256': const(None), 'batch_missing_reason': const('BATCH_MANIFEST_UNAVAILABLE')}}}]
+    schema['allOf'].append({'if': {'properties': {'run_kind': const('NATIVE_SCAN')}},
+                            'then': pair_branch(True), 'else': pair_branch(False)})
+    schema['allOf'].append({'if': {'properties': {'run_kind': const('NATIVE_SCAN'), 'recovery': const(False)}},
+                            'then': {'properties': {'artifacts': {'contains': run_artifact},
+                                                    'missing_artifacts': {'not': {'contains': run_missing}}}}})
+    schema['allOf'].append({'if': {'properties': {'run_kind': const('NATIVE_SCAN'), 'recovery': const(True)}},
+                            'then': {'properties': {'artifacts': {'not': {'contains': run_artifact}},
+                                                    'missing_artifacts': {'contains': run_missing}}}})
     return schema
