@@ -122,7 +122,7 @@ def _read(published, entries, kind, host=None, slot=None):
     return entry, value
 
 
-def _fragment(published, hid):
+def _fragment(published, hid, *, native=False):
     """Index one host once; never pass the entire V3 document to a V1 cap."""
     m, doc = published.manifest, published.document
     run = doc['run']
@@ -151,7 +151,8 @@ def _fragment(published, hid):
         _require(m['recovery'] is True and h['checkpoint_recorded_at'] is None and h['attempted'] is not True)
     else:
         _require(type(h['attempted']) is bool and h['checkpoint_recorded_at'] is not None)
-        v3._terminal(m, original, h['terminal'], h['attempted'])
+        if not native:
+            v3._terminal(m, original, h['terminal'], h['attempted'])
         v3._order(h['dispatch_intent_at'] or m['reserved_at'], h['checkpoint_recorded_at'], m['recorded_at'])
     fragment = {**doc, 'run': {**run, 'expected_host_ids': [hid], 'run_state': store._run_state([original])},
                 'hosts': [original]}
@@ -197,7 +198,14 @@ def _proof(published, entries, host, fragment):
         _require(not ssh_ids and (not ssh_rows or ssh_rows[0]['snapshot'] is None))
         return None
     _require(len(ssh_rows) == 1 and handoff['connection'] == 'CONNECTED')
-    row = ssh_rows[0]
+    return _paired_key_record(published, entries, host, fragment, ssh_rows[0])
+
+
+def _paired_key_record(published, entries, host, fragment, row, *, native=False):
+    m = published.manifest
+    hid, rid = host['host_id'], m['run_id']
+    collections = fragment['collections']
+    ssh_ids = {c['collection_id'] for c in collections if c['collector_id'] == bridge.SSH}
     bridge.shape(row, ('producer_id', 'observed_at', 'reason_code', 'rc', 'cleanup_confirmed', 'snapshot'))
     snapshot = row['snapshot']
     _require(type(snapshot) is dict and row['cleanup_confirmed'] is True)
@@ -206,10 +214,18 @@ def _proof(published, entries, host, fragment):
     else:
         _require(row['reason_code'] == 'PLATFORM_GAP' and row['rc'] is None)
     v3._order(host['dispatch_intent_at'], row['observed_at'], host['checkpoint_recorded_at'], m['recorded_at'])
-    entry, detail = _read(published, entries, 'detail', hid, _SLOT)
+    read = _native_read if native else _read
+    entry, detail = read(published, entries, 'detail', hid, _SLOT)
     _refs(entry, fragment, ssh_ids)
+    if native:
+        from tools import native_transport
+        source = dict(evidence._native_v3_source(), producer_id=bridge.SSH,
+                      producer_version=bridge.VERSIONS[bridge.SSH],
+                      input_sha256=native_transport._b1_sha(snapshot))
+    else:
+        source = bridge._source(bridge.SSH, snapshot)
     _require(detail['run_id'] == rid and detail['host_id'] == hid and detail['observed_at'] == row['observed_at']
-             and detail['source'] == bridge._source(bridge.SSH, snapshot))
+             and detail['source'] == source)
     _require(detail['flags'] == {f: v2.flags(m, hid)[f] for f in ssh.FLAGS})
     # Match the complete typed snapshot, including non-key/config rows.
     # The original paired validator below checks exact order, grammar, IDs,
@@ -221,7 +237,7 @@ def _proof(published, entries, host, fragment):
     reconstructed['slots'] = {r['slot']: {**{k: r[k] for k in ('state', 'reason', 'rc', 'gaps')},
                                           'rows': [o['row'] for o in r['observations']]} for r in slots}
     _require(reconstructed == snapshot)
-    re, rules_raw = _read(published, entries, v2.RULES_KIND)
+    re, rules_raw = read(published, entries, v2.RULES_KIND)
     _require(re['format_version'] == m['producer_rules_version'] and
              re['sha256'] == m['producer_rules_sha256'] and
              all(re[k] == [] for k in ('collection_ids', 'asset_ids', 'evidence_ids')))
@@ -235,14 +251,101 @@ def _proof(published, entries, host, fragment):
     return keys
 
 
-def _project(published, hid):
+def _native_read(published, entries, kind, host=None, slot=None):
+    """Read a host-local retained slot from the verified B4a inventory."""
+    key = (kind, host, slot)
+    parts, cap = v3._slot(*key, native=True)
+    entry = entries[key]
+    path = '/'.join(parts)
+    raw = published.artifacts[path]
+    _require((entry['kind'], entry['host_id'], entry['slot']) == key and
+             entry['path'] == path and entry['required'] is True and
+             type(raw) is bytes and type(entry['size']) is int and
+             0 < len(raw) == entry['size'] <= cap and store._digest(raw) == entry['sha256'])
+    value = v3._parse_detail(host, slot, raw, native=True)['value'] if kind == 'detail' else raw
+    return entry, value
+
+
+def _native_proof(published, context, host, fragment):
+    """Bind the actual committed native SSH record, never a synthetic handoff.
+
+    B4a has already verified the full closed inventory, original prefix and
+    facts, digests, ordered batch, terminal, and host-local source registry.
+    Here recheck the selected host's retained stage/record correspondence
+    and the paired SSH detail under its original frozen rules. This is a
+    bounded consistency check, not producer replay or a new trust witness.
+    """
+    from tools import native_replay, native_transport as nt
+    m, entries = published.manifest, context.entries
+    hid = host['host_id']
+    target = host['target_id']
+    # Context entries are actual manifest rows, not caller-supplied proof.
+    local = {('detail', hid, e['slot']): e for e in m['artifacts']
+             if e['kind'] == 'detail' and e['host_id'] == hid}
+    _require(set(local) == {k for k in entries if k[0] == 'detail' and k[1] == hid}
+             and all(entries[k] is e for k, e in local.items()))
+    prefix_key = ('detail', hid, v3.NATIVE_PREFIX)
+    facts_key = ('detail', hid, v3.NATIVE_HOST_FACTS)
+    ssh_key = ('detail', hid, _SLOT)
+    ssh_ids = {c['collection_id'] for c in fragment['collections'] if c['collector_id'] == bridge.SSH}
+    if host['terminal'] is None:
+        _require(m['recovery'] is True and not local and
+                 not any(fragment[k] for k in ('collections', 'assets', 'evidence')))
+        return None
+    _require(prefix_key in local and facts_key in local)
+    prefix_entry, prefix = _native_read(published, entries, *prefix_key)
+    facts_entry, facts = _native_read(published, entries, *facts_key)
+    for name, key in (('collections', 'collection_id'), ('assets', 'asset_id'), ('evidence', 'evidence_id')):
+        ids = sorted(r[key] for r in fragment[name])
+        field = key + 's'
+        _require(prefix_entry[field] == ids and facts_entry[field] == [])
+    flags = v2.flags(m, hid)
+    bridge._native_prefix_envelope(prefix, m['run_id'], target, flags)
+    _require(facts['run_id'] == m['run_id'] and facts['target_id'] == target and
+             facts['rules_sha256'] == m['producer_rules_sha256'] and
+             facts['prefix_sha256'] == nt._b1_sha(prefix) and
+             facts['terminal_sha256'] == nt._b1_sha(host['terminal']))
+    v3._order(host['dispatch_intent_at'] or m['reserved_at'], facts['sealed_at'],
+              host['checkpoint_recorded_at'], m['recorded_at'])
+    records = prefix['records']
+    plan = bridge._native_a2_plan(flags)
+    try:
+        nt._b1_validate_stages(facts['stages'], plan, records, set())
+        native_replay._stage_semantics(facts, plan, records, flags)
+    except nt.batch.Denied:
+        raise _ProjectionError('INVALID_V3_KEY_PROOF') from None
+    ssh_rows = [r for r in records if r['producer_id'] == bridge.SSH]
+    _require(len(ssh_rows) <= 1)
+    if not ssh_rows or ssh_rows[0]['snapshot'] is None:
+        _require(ssh_key not in local and not ssh_ids)
+        return None
+    _require(ssh_key in local and host['attempted'] is True and host['dispatch_intent'] is True)
+    return _paired_key_record(published, entries, host, fragment, ssh_rows[0], native=True)
+
+
+def _native_context(published, context):
+    from tools import portal_indexes
+    m = published.manifest
+    if context is None:
+        context = portal_indexes._v3_projection_context(published)
+    _require(type(context) is portal_indexes._V3ProjectionContext and
+             context.published is published and context.native is True)
+    _require(all(context.scope[k] == m[k] for k in v3.SCOPE_KEYS.split() if k != 'hosts') and
+             context.scope['hosts'] == [dict(store._host_identity(h), host_state='NOT_ATTEMPTED',
+                                            reason_code='NOT_ATTEMPTED') for h in m['hosts']])
+    return context
+
+
+def _project(published, hid, *, _context=None):
     _require(type(published) is store.PublishedRun and type(published.manifest) is dict,
              'UNVERIFIED_V3_SNAPSHOT')
     m = published.manifest
     _require(m.get('manifest_version') == v3.VERSION and m.get('batch_contract') == v3.CONTRACT and
              m.get('capacity_profile') == v3.CAPACITY_PROFILE and m.get('publication_state') == 'PUBLISHED' and
-             m.get('run_kind') == 'SYNTHETIC' and m.get('evidence_schema_version') == '1.1.0' and
-             m.get('source') == v2.SOURCE, 'UNVERIFIED_V3_SNAPSHOT')
+             m.get('evidence_schema_version') == '1.1.0' and
+             (m.get('run_kind'), m.get('source')) in (('SYNTHETIC', v2.SOURCE),
+                 ('NATIVE_SCAN', evidence._native_v3_source())), 'UNVERIFIED_V3_SNAPSHOT')
+    native = m['run_kind'] == 'NATIVE_SCAN'
     store._keys(m, v3.MANIFEST_KEYS)
     store._rid(m['run_id']); store._id(hid)
     _require(type(m['recovery']) is bool)
@@ -250,9 +353,15 @@ def _project(published, hid):
         _require(m['finished_at'] is None and m['recovered_at'] == m['recorded_at'])
     else:
         _require(m['recovered_at'] is None and m['finished_at'] is not None)
-    host, fragment = _fragment(published, hid)
-    entries = _entries(published)
-    record = _proof(published, entries, host, fragment)
+    if native:
+        context = _native_context(published, _context)
+        host, fragment = _fragment(published, hid, native=True)
+        record = _native_proof(published, context, host, fragment)
+    else:
+        _require(_context is None)
+        host, fragment = _fragment(published, hid)
+        entries = _entries(published)
+        record = _proof(published, entries, host, fragment)
     state = record['state'] if record is not None else None
     cid = (record['collection_id'],) if record is not None else ()
     rid = m['run_id']
@@ -313,14 +422,15 @@ def _project(published, hid):
     return result(keys, sorted(omissions))
 
 
-def _project_verified_v3_keys(published, host_id):
+def _project_verified_v3_keys(published, host_id, *, _context=None):
     """Return closed, deterministic, host-local descriptors and omissions.
 
     Only for the trusted replay caller chain, under its snapshot ownership.
+    The private CBOM batch may reuse its own same-snapshot B4a context.
     No public admission, caller-supplied proof, or fallback to generic assets.
     """
     try:
-        return _project(published, host_id)
+        return _project(published, host_id, _context=_context)
     except _ProjectionError:
         raise
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, StopIteration,
