@@ -831,3 +831,250 @@ def test_c4a_refuse_any_existing_marker(root, monkeypatch, kind):
         with pytest.raises(store.StoreError, match='ALREADY_PUBLISHED'):
             s.recover_v3(RID)
         assert _c4a_snapshot(root/RID) == before
+
+
+# Native tests use actual B1 scheduler fixtures; metadata mutations below
+# are exclusively offline negative cases, never a synthetic authority grant.
+from test_batch_context import native as native
+import test_batch_context as tb
+
+
+@pytest.fixture
+def native_store_b2b_run(native, monkeypatch, root):
+    with store.RunStore(root) as s:
+        state = tb._b2b_store_hooks(monkeypatch, s)
+        try:
+            tb.test_native_transport_b1_multi_host_terminal(native, monkeypatch, 'normal')
+        finally:
+            if 'writer' in state: state['writer'].close()
+        result=state['result']; rid=result['run_id']; published=state['published']
+        assert published == s.open_v3(rid)
+        yield s, root/rid, result, published
+
+
+def _b2b_write(path, raw):
+    path.write_bytes(raw);path.chmod(0o600)
+
+
+def _b2b_metadata(run, change):
+    marker=run/'run_manifest.json';plan=run/'prepared.json'
+    m=store._loads(marker.read_bytes(),v3.MANIFEST_BYTES)
+    p=store._unseal(plan.read_bytes(),v3.MANIFEST_BYTES)
+    change(m);p['manifest']=m
+    _b2b_write(marker,store._json_bytes(m,v3.MANIFEST_BYTES));_b2b_write(plan,store._seal(p,v3.MANIFEST_BYTES))
+
+
+def _b2b_rehash_artifact(run, path, raw):
+    _b2b_write(run/path,raw)
+    def update(m):
+        row=next(e for e in m['artifacts'] if e['path']==path)
+        row.update(size=len(raw),sha256=hashlib.sha256(raw).hexdigest())
+    _b2b_metadata(run,update)
+
+
+def test_native_store_b2b_tamper(native_store_b2b_run):
+    from tools import native_transport as nt
+    s,run,result,published=native_store_b2b_run; rid=result['run_id']
+    original=tb._b2b_snapshot(run)
+    h=result['hosts'][0];hid=h['evidence']['hosts'][0]['host_id'];cp_path=run/'checkpoints'/(hid+'.json')
+    facts_file=f'details/{hid}/{v3.NATIVE_HOST_FACTS}.json';prefix_file=f'details/{hid}/{v3.NATIVE_PREFIX}.json'
+    def restore():
+        for rel,raw in original.items(): _b2b_write(run/rel,raw)
+    def rejected(label, mutate):
+        mutate(); before=tb._b2b_snapshot(run)
+        try:
+            with pytest.raises(store.StoreError):s.open_v3(rid)
+            assert tb._b2b_snapshot(run)==before,label
+            with pytest.raises(store.StoreError):s.recover_v3(rid)
+        finally: restore()
+        assert s.open_v3(rid)==published,label
+    def cp_mutation(change, *, rehash=True):
+        b=store._unseal(cp_path.read_bytes(),v3.CHECKPOINT_BYTES);vals={d['slot']:d['value'] for d in b['details']}
+        facts=vals[v3.NATIVE_HOST_FACTS];prefix=vals[v3.NATIVE_PREFIX]
+        change(b,vals,facts,prefix)
+        if rehash:
+            facts['prefix_sha256']=nt._b1_sha(prefix);facts['evidence_sha256']=nt._b1_hash(evidence._encode(b['document']))
+            companions={p:vals[k] for p,k in v3.PRODUCER_SLOTS.items() if k in vals}
+            facts['companions_sha256']=nt._b1_sha(companions)
+            facts['terminal_sha256']=nt._b1_sha(b['terminal'])
+            facts['outcomes_sha256']=nt._b1_sha([b['terminal']['platform'],*b['terminal']['collectors']])
+            # Rebuild the indexed artifact digests/plan too. A matching
+            # collection of hashes is not a valid replay of a contradiction.
+            for d in b['details']:
+                slot=d['slot'];path=f'details/{hid}/{slot}.json'
+                _b2b_rehash_artifact(run,path,v3._detail_bytes(slot,d['value'],native=True))
+            rf=store._loads((run/'native-run-facts.json').read_bytes(),4096)
+            rf['host_facts_sha256s'][0]=nt._b1_sha(facts)
+            _b2b_rehash_artifact(run,'native-run-facts.json',bridge.wire_bytes(rf))
+        _b2b_write(cp_path,store._seal(b,v3.CHECKPOINT_BYTES))
+    def canonicalize(b,vals,facts,prefix):
+        raw=evidence._encode(b['document']);canonical=evidence._canonical_bytes(b['document']);assert raw!=canonical
+        b['document']=json.loads(canonical)
+    rejected('canonicalized original document with recomputed hashes',lambda:cp_mutation(canonicalize))
+    rejected('prefix timestamp',lambda:cp_mutation(lambda b,v,f,p:p['records'][0].update(observed_at='2000-01-01T00:00:00Z')))
+    rejected('cross-host UUID',lambda:cp_mutation(lambda b,v,f,p:f['stages'][0].update(task_uuid=result['hosts'][1]['facts']['stages'][0]['task_uuid'])))
+    rejected('wrong sealed host',lambda:cp_mutation(lambda b,v,f,p:f.update(target_id=result['scope']['target_ids'][1])))
+    rejected('wrong host facts digest',lambda:cp_mutation(lambda b,v,f,p:f.update(evidence_sha256='0'*64),rehash=False))
+    rejected('wrong companion',lambda:cp_mutation(lambda b,v,f,p:v[v3.PRODUCER_SLOTS[bridge.PLATFORM]].update(unexpected=True)))
+    rejected('missing host facts',lambda:cp_mutation(lambda b,v,f,p:b.update(details=[d for d in b['details'] if d['slot']!=v3.NATIVE_HOST_FACTS]),rehash=False))
+    rejected('extra synthetic slot',lambda:cp_mutation(lambda b,v,f,p:b['details'].append(dict(host_id=hid,slot=v3.HANDOFF,value={})),rehash=False))
+    rejected('duplicate keys',lambda:_b2b_rehash_artifact(run,'native-run-facts.json',b'{"lifecycle_version":1,"lifecycle_version":1}'))
+    rejected('unknown run facts field',lambda:_b2b_rehash_artifact(run,'native-run-facts.json',b'{"extra":true}'))
+    rejected('missing run facts file',lambda:(run/'native-run-facts.json').unlink())
+    rejected('run facts size',lambda:_b2b_rehash_artifact(run,'native-run-facts.json',b' '*4097))
+    rejected('prefix refs',lambda:_b2b_metadata(run,lambda m:next(x for x in m['artifacts'] if x['path']==prefix_file).update(collection_ids=[])))
+    rejected('facts refs',lambda:_b2b_metadata(run,lambda m:next(x for x in m['artifacts'] if x['path']==facts_file).update(collection_ids=[h['evidence']['collections'][0]['collection_id']])))
+    rejected('foreign source',lambda:_b2b_metadata(run,lambda m:m.update(source=dict(v2.SOURCE))))
+    rejected('wrong kind',lambda:_b2b_metadata(run,lambda m:m.update(run_kind='SYNTHETIC')))
+    rejected('wrong artifact path',lambda:_b2b_metadata(run,lambda m:next(x for x in m['artifacts'] if x['kind']==v3.NATIVE_RUN_FACTS).update(path='../outside.json')))
+    # The parser and secret walk reject even a correctly digested raw object.
+    rejected('secret field',lambda:_b2b_rehash_artifact(run,'native-run-facts.json',b'{"password":"FIXTURE"}'))
+    rejected('marker corruption',lambda:_b2b_write(run/'run_manifest.json',b'{}'))
+    target=run/'native-run-facts.json';other=run.parent/'synthetic-same-bytes';_b2b_write(other,target.read_bytes())
+    for mode in ('symlink','hardlink','mode'):
+        if mode=='mode':target.chmod(0o644)
+        else:
+            target.unlink()
+            if mode=='symlink':target.symlink_to(other)
+            else:target.hardlink_to(other)
+        try:
+            with pytest.raises(store.StoreError):s.open_v3(rid)
+        finally:
+            if mode!='mode':target.unlink()
+            _b2b_write(target,original['native-run-facts.json'])
+        assert s.open_v3(rid)==published
+
+
+def test_native_store_b2b_schema_and_caps(native_store_b2b_run):
+    import jsonschema
+    s,run,result,published=native_store_b2b_run
+    schema=v3.manifest_schema_v3();validator=jsonschema.Draft202012Validator(schema)
+    assert json.loads((f.ROOT/'schemas/run-manifest-1.1.0.schema.json').read_bytes())==schema
+    validator.validate(published.manifest)
+    assert len(v3.SLOTS)==6 and len(v3.NATIVE_SLOTS)==7 and v3.HANDOFF not in v3.NATIVE_SLOTS
+    assert v3.NATIVE_SLOTS[v3.NATIVE_PREFIX]==1048576 and v3.NATIVE_SLOTS[v3.NATIVE_HOST_FACTS]==16384
+    assert v3.NATIVE_FILES[v3.NATIVE_RUN_FACTS]==('native-run-facts.json',4096)
+    assert v3._checkpoint_budget(360*v3.MIB,40*v3.MIB)==400*v3.MIB
+    with pytest.raises(store.StoreError):v3._checkpoint_budget(360*v3.MIB,40*v3.MIB+1)
+    with pytest.raises(store.StoreError):v3._checkpoint_budget(360*v3.MIB+1,40*v3.MIB)
+    for slot,n in ((v3.NATIVE_PREFIX,1048576),(v3.NATIVE_HOST_FACTS,16384)):
+        # Bounded before parse; schema/semantic replay is not relaxed.
+        with pytest.raises(store.StoreError):v3._parse_detail(published.manifest['hosts'][0]['host_id'],slot,b' '* (n+1),native=True)
+        with pytest.raises(store.StoreError):v3._slot('detail',published.manifest['hosts'][0]['host_id'],slot)
+    with pytest.raises(store.StoreError):v3._slot('detail',published.manifest['hosts'][0]['host_id'],v3.HANDOFF,native=True)
+    for kind in ('RAW_EVIDENCE','ASSESSED_EVIDENCE','CFF','CORE'):
+        cap={'RAW_EVIDENCE':64,'ASSESSED_EVIDENCE':96,'CFF':128,'CORE':256}[kind]*v3.MIB
+        v3._budget(cap,cap,kind)
+        with pytest.raises(v3.CapacityError):v3._budget(cap+1,cap,kind)
+    # Schema count-boundary metadata only: all paths unique, with the
+    # correct fixed namespace. This is not a claimed 77-artifact run.
+    m=copy.deepcopy(published.manifest)
+    hids=['h-'+format(i,'064x') for i in range(10)]
+    entries=[e for e in m['artifacts'] if e['kind']!='detail']
+    model=next(e for e in m['artifacts'] if e['slot']==v3.NATIVE_HOST_FACTS)
+    details=[dict(model,host_id=hid,slot=slot,path=f'details/{hid}/{slot}.json')
+             for hid in hids for slot in v3.NATIVE_SLOTS]
+    m['artifacts']=entries+details
+    assert len(m['artifacts'])==77 and validator.is_valid(m)
+    m['artifacts'].append(dict(details[0],host_id='h-'+'f'*64,path='details/h-'+'f'*64+'/'+details[0]['slot']+'.json'))
+    assert not validator.is_valid(m)
+    j=store._unseal((run/'journal.json').read_bytes(),v3.MANIFEST_BYTES)
+    with pytest.raises(store.StoreError,match='SLOT_LIMIT'):v3._manifest(m,j)
+    for key,value in (('source',dict(v2.SOURCE)),('run_kind','SYNTHETIC')):
+        altered=copy.deepcopy(published.manifest);altered[key]=value;assert not validator.is_valid(altered)
+    altered=copy.deepcopy(published.manifest)
+    altered['requirements']['details']=[dict(host_id=hid,slot=slot) for hid in hids for slot in v3.NATIVE_SLOTS]
+    assert len(altered['requirements']['details'])==70 and validator.is_valid(altered)
+    altered['requirements']['details'].append(dict(host_id='h-'+'f'*64,slot=v3.NATIVE_PREFIX))
+    assert not validator.is_valid(altered)
+    altered=copy.deepcopy(published.manifest)
+    missing=[dict(path=d['path'],reason_code='REQUIRED_DETAIL_MISSING') for d in details]
+    missing += [dict(path=v3.NATIVE_FILES[k][0],reason_code='REQUIRED_ARTIFACT_MISSING') for k in ('evidence','assessed','rules','cff','batch')]
+    altered['missing_artifacts']=missing
+    assert len(missing)==75 and validator.is_valid(altered)
+    altered['missing_artifacts'].append(dict(path=v3.FILES[v2.RULES_KIND][0],reason_code='REQUIRED_ARTIFACT_MISSING'))
+    assert not validator.is_valid(altered)
+    # Public/version fallback and catalog header admission remain closed.
+    for action in (s.open,s.recover):
+        with pytest.raises(store.StoreError):action(result['run_id'])
+    from tools import run_catalog
+    assert not run_catalog._v3_header(published.manifest,result['run_id'],v3,v2)
+    with pytest.raises(store.StoreError):run_catalog._admitted_entries(published.manifest,result['run_id'])
+    with pytest.raises(store.StoreError):s._begin_native_v3(session=published)
+
+
+@pytest.mark.parametrize('mode', ['prepared', 'unprepared'])
+def test_native_store_b2b_r1_exclusive_recovery(native, monkeypatch, root, mode):
+    import os
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from tools import native_transport as nt
+    with store.RunStore(root) as s:
+        state = tb._b2b_store_hooks(monkeypatch, s, fault=mode)
+        try:
+            tb.test_native_transport_b1_multi_host_terminal(native, monkeypatch, 'normal')
+            w = state['writer']; run = root/w.run_id; rid = w.run_id
+            before = tb._b2b_r1_namespace(run)
+            with v3.Writer(os.dup(w._fd), os.dup(w._lock), w._device, w._j,
+                           recovery_guard=lambda: None) as reader:
+                for call in (lambda: reader._recover_unprepared(), lambda: reader._prepare(None),
+                             lambda: reader._resume(), lambda: reader._resume(verified=object()),
+                             lambda: reader._persist(reader._fd, 'run_manifest.json', b'{}'),
+                             lambda: reader._capacity_failure('RAW_EVIDENCE')):
+                    with pytest.raises(store.StoreError): call()
+                    assert tb._b2b_r1_namespace(run) == before
+                @contextmanager
+                def borrowed(run_id, *, shared):
+                    assert run_id == rid and shared is False
+                    yield reader._fd, reader._lock, lambda: None
+                # Merely exposing the shape of the actual lock context is
+                # not exclusive RunStore recovery authority.
+                fake = SimpleNamespace(_device=reader._device, _locked_v3_run=borrowed)
+                with pytest.raises(store.StoreError, match='NATIVE_WRITER_AUTHORITY'):
+                    v3.recover(fake, rid)
+                assert tb._b2b_r1_namespace(run) == before
+            for call in (lambda: w._recover_unprepared(), lambda: w._resume(),
+                         lambda: w._prepare(None), lambda: w._capacity_failure('RAW_EVIDENCE')):
+                with pytest.raises(store.StoreError): call()
+                assert tb._b2b_r1_namespace(run) == before
+        finally:
+            if 'writer' in state: state['writer'].close()
+        assert nt._B1_ACTIVE.get() is None
+        resume, persist = v3.Writer._resume, v3.Writer._persist
+        seen = set()
+        def reject(call):
+            original = tb._b2b_r1_namespace(run)
+            with pytest.raises(store.StoreError): call()
+            assert tb._b2b_r1_namespace(run) == original
+        def resuming(writer, verified=None):
+            tx = writer._native_transition
+            assert tx.kind == 'recover-'+mode and writer._native_grant is None
+            reject(lambda: resume(writer, verified=tx.result))
+            reject(lambda: writer._recover_unprepared())
+            reject(lambda: writer._prepare(tx.result))
+            seen.add('resume')
+            return resume(writer, verified=verified)
+        def persisting(writer, fd, name, raw, **kw):
+            tx = writer._native_transition
+            if tx.step not in seen:
+                reject(lambda: persist(writer, fd, name, raw+b'\n', **kw))
+                reject(lambda: persist(writer, fd, 'unexpected.json', raw, **kw))
+                reject(lambda: persist(writer, fd, name, raw, guard=lambda: None, **kw))
+                seen.add(tx.step)
+            return persist(writer, fd, name, raw, **kw)
+        with monkeypatch.context() as mp:
+            mp.setattr(v3.Writer, '_resume', resuming)
+            mp.setattr(v3.Writer, '_persist', persisting)
+            recovered = s.recover_v3(rid)
+        assert {'resume','marker'} <= seen
+        assert recovered == s.open_v3(rid)
+        assert tb._b2b_r1_namespace(run/'checkpoints') == {
+            key[len('checkpoints/'):]: value for key, value in before.items()
+            if key.startswith('checkpoints/')}
+        if mode == 'prepared':
+            assert recovered.manifest == store._unseal((run/'prepared.json').read_bytes(),v3.MANIFEST_BYTES)['manifest']
+            assert recovered.manifest['batch_rc'] == state['rc']
+        else:
+            assert recovered.manifest['finished_at'] is None and recovered.manifest['batch_rc'] is None
+            assert 'native-run-facts.json' not in recovered.artifacts
+        with pytest.raises(store.StoreError): s.recover_v3(rid)

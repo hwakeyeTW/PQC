@@ -254,3 +254,56 @@ B2b Store admission, schema, raw/canonical pairing and recovery, B3 live
 integration, B4 consumers and ENTRY remain separately authorized work. The
 synthetic Store contract above is unchanged; no new public interface or
 production support is introduced here.
+
+### B2b private native V3 publication and recovery
+
+Native admission is the closed `NATIVE_SCAN` / `NATIVE_COLLECTOR` source
+pair with producer `pqc-producer-bridge`, version `1.0.0`, origin
+`i2-native-a2` and null input digest. Synthetic V3 retains its original
+pair, slots, validation, capacity and publication bytes. No public or
+legacy entry acquires native authority.
+
+The private `RunStore._begin_native_v3(session=...)` reserves a run only
+for the active original parent B1 session, before any stage is touched.
+The session owns a one-time grant bound to the writer and retained root,
+run and lock. `_native_dispatch_intent(target_id)` durably records the
+next eligible target before dispatch; intent is not proof of acquisition.
+`_native_record_host(target_id)` accepts only the actual sealed session
+row in target order, rechecks frozen rules, scope, stage facts and digest,
+and persists an immutable checkpoint. Generic writer mutations cannot
+admit native values. `_native_finalize(result, rc)` requires successful
+B1 finish while the exact session remains active in its context, before
+context reset. It revalidates the original result and all durable host
+checkpoints, consumes the grant once and publishes the marker last.
+These private APIs do not attach hooks to the product scheduler.
+
+Every native checkpoint retains the original ordered host Evidence and
+requires `native-prefix-v1` and `native-host-facts-v1` plus the exact
+replayed producer companions. The original B1 Evidence digest is checked
+before aggregate canonicalization. The prefix binds the host's actual
+collection, asset and Evidence references; lifecycle facts have no refs.
+Normal publication retains `native-run-facts.json` and verifies full
+B2a replay in target order, original RC and finished time, rules,
+canonical aggregate raw/assessed Evidence and CFF. Host ID ordering is
+not used as a replacement for target ordering. No raw receipt is invented.
+
+Open and prepared recovery revalidate actual bytes, checkpoint seals,
+index and replay using the pinned V3 filesystem/lock mechanism. Prepared
+recovery resumes the exact original plan, retaining acquisition times and
+RC. Unprepared recovery validates the durable checkpoint prefix and intent
+order, preserves the sealed observations and does not dispatch or create
+run facts or a finish time. A missing checkpoint after intent is unknown;
+without intent it is not attempted. Missing normal-only artifacts are
+explicitly reported. An existing publication marker cannot be overwritten.
+
+Native uses at most 77 artifacts, 70 detail requirements and 75 missing
+entries, versus the unchanged synthetic 66/60/64. Prefix and host facts
+caps are 1 MiB and 16 KiB, run facts 4 KiB; the original conjunctive host
+8 MiB detail, 32 MiB Evidence, 40 MiB checkpoint, 400 MiB run checkpoints,
+raw/assessed/CFF/core and other R2-P limits remain. These are independent
+limits, not a promise that every maximum fits simultaneously. Native
+reader results and offline replay do not confer writer authority. The
+cooperating local UID model is unchanged; no arbitrary same-UID Python
+sandbox or lost-receipt authenticity claim is made. Catalog remains
+synthetic-only. Scheduler integration, consumers, public live entry and
+actual environment acceptance remain B3, B4, ENTRY and #28 respectively.

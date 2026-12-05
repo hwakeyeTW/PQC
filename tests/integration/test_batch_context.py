@@ -5277,3 +5277,538 @@ def test_native_transport_b2a_r1_final_cleanup_only(native, monkeypatch):
     assert list(seals) == [A, B] and run['hosts'] == [seals[h][0] for h in (A, B)]
     assert facts['host_facts_sha256s'] == [seals[h][1] for h in (A, B)]
     assert all(r['terminal']['host_state'] == 'COMPLETE' and not r['facts']['cleanup_unconfirmed'] for r in run['hosts'])
+
+
+def _b2b_snapshot(path):
+    return {str(p.relative_to(path)): p.read_bytes() for p in path.rglob('*') if p.is_file()}
+
+
+def _b2b_store_hooks(monkeypatch, store, *, fault=None):
+    """Exercise only the real scheduler seam; never create a session grant."""
+    import copy
+    from tools import native_transport as nt, run_store as rs, run_store_v3 as v3
+    state = {}
+    collect, seal, finish = nt._collect_a1_host, nt._B1Session.seal, nt._B1Session.finish
+    def reject(call, root):
+        before = _b2b_snapshot(root)
+        with pytest.raises(rs.StoreError): call()
+        assert _b2b_snapshot(root) == before
+        state.setdefault('rejected', []).append(True)
+    def reserve(session):
+        if 'writer' not in state:
+            state['session'] = session
+            state['writer'] = store._begin_native_v3(session=session)
+        assert state['session'] is session
+        return state['writer']
+    def collecting(ctx, run_id, name, *args, session=None, **kwargs):
+        if fault == 'touched-reserve':
+            value = collect(ctx, run_id, name, *args, session=session, **kwargs)
+            reject(lambda: store._begin_native_v3(session=session), store_path)
+            return value
+        writer = reserve(session)
+        if fault == 'authority' and name == session.targets[0]:
+            hid = next(h['host_id'] for h in writer.scope['hosts'] if h['target_id'] == name)
+            root = store_path / run_id
+            for call in (lambda: store._begin_native_v3(session=session),
+                         lambda: store._begin_native_v3(session=copy.copy(session)),
+                         lambda: store._begin_native_v3(session=session.scope),
+                         lambda: writer._native_dispatch_intent('foreign.example.invalid'),
+                         lambda: writer._native_dispatch_intent(session.targets[-1]),
+                         lambda: writer._native_record_host(name), lambda: writer._native_finalize({}, 0),
+                         lambda: writer.dispatch_intent(hid), lambda: rs.RunWriter.dispatch_intent(writer, hid),
+                         lambda: writer.record_host({}, attempted=True, terminal={}),
+                         lambda: writer.finalize(batch_raw=b'{}', batch_rc=0),
+                         lambda: writer._set_journal(writer._j), lambda: writer._capacity_failure('CORE')):
+                reject(call, root)
+            with v3.Writer(os.dup(writer._fd), os.dup(writer._lock), writer._device, writer._j) as reader:
+                for call in (lambda: reader._native_dispatch_intent(name), lambda: reader._native_record_host(name),
+                             lambda: reader._native_finalize({}, 0), lambda: reader._prepare(None),
+                             lambda: reader._persist(reader._fd, 'unexpected.json', b'{}')):
+                    reject(call, root)
+            with v3.Writer(os.dup(writer._fd), os.dup(writer._lock), writer._device, writer._j,
+                           recovery_guard=lambda: None) as recovery:
+                reject(lambda: recovery._native_dispatch_intent(name), root)
+                reject(lambda: recovery._recover_unprepared(), root)
+            before = _b2b_snapshot(root)
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    for call in (lambda: writer._native_dispatch_intent(name),
+                                 lambda: store._begin_native_v3(session=session)):
+                        try: call()
+                        except rs.StoreError: pass
+                        else: os._exit(91)
+                    os._exit(0)
+                except BaseException: os._exit(92)
+            _, status = os.waitpid(pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 0 and _b2b_snapshot(root) == before
+            state['fork_rejected'] = True
+        if fault != 'no-intent':
+            writer._native_dispatch_intent(name)
+        if fault == 'authority' and name == session.targets[0]:
+            # Duplicate must not change the durable intent.
+            reject(lambda: writer._native_dispatch_intent(name), store_path/run_id)
+        return collect(ctx, run_id, name, *args, session=session, **kwargs)
+    def sealing(session, name, stop, cancelled):
+        if fault == 'touched-reserve': return seal(session, name, stop, cancelled)
+        writer = reserve(session)
+        value = seal(session, name, stop, cancelled)
+        if fault in ('unprepared', 'no-intent', 'altered-row', 'foreign-rules', 'foreign-scope') and name != session.targets[0]:
+            return value
+        if fault in ('no-intent', 'altered-row', 'foreign-rules', 'foreign-scope'):
+            row = session.sealed[name][0]
+            root = store_path/session.run_id
+            if fault == 'no-intent':
+                reject(lambda: writer._native_record_host(name), root)
+            elif fault == 'altered-row':
+                before = row['terminal']['reason_code']; row['terminal']['reason_code'] = 'STOPPED'
+                try: reject(lambda: writer._native_record_host(name), root)
+                finally: row['terminal']['reason_code'] = before
+            elif fault == 'foreign-rules':
+                raw = session.rules_raw; session.rules_raw = raw+b'\n'
+                try: reject(lambda: writer._native_record_host(name), root)
+                finally: session.rules_raw = raw
+            else:
+                flags = session.scope['flags'][name]
+                before = flags['pqc_collect_packages']; flags['pqc_collect_packages'] = not before
+                try: reject(lambda: writer._native_record_host(name), root)
+                finally: flags['pqc_collect_packages'] = before
+            return value
+        writer._native_record_host(name)
+        return value
+    def finishing(session, stop, cancelled, cleanup):
+        value = finish(session, stop, cancelled, cleanup)
+        rc, result = value
+        state.update(rc=rc, result=result)
+        if fault in ('prepared', 'marker', 'capacity', 'pin'):
+            writer = state['writer']; root = store_path/session.run_id
+            with monkeypatch.context() as m:
+                if fault == 'prepared':
+                    def fail_resume(*a, **k): raise rs.StoreError('FIXTURE_PREPARED')
+                    m.setattr(v3.Writer, '_resume', fail_resume)
+                elif fault == 'capacity':
+                    m.setattr(v3, 'RAW_BYTES', 1000)
+                else:
+                    write = rs._write
+                    def fail_marker(fd, name, raw, device, **kw):
+                        if name == 'run_manifest.json':
+                            guard = kw['before_publish']
+                            def interrupted():
+                                if fault == 'pin':
+                                    # Retained FD/lock still point at the real run, but
+                                    # the named identity has drifted at the marker boundary.
+                                    (root/'.writer.lock').rename(root/'.writer.lock.fixture')
+                                    (root/'.writer.lock').touch(mode=0o600)
+                                    try: guard()
+                                    finally:
+                                        (root/'.writer.lock').unlink()
+                                        (root/'.writer.lock.fixture').rename(root/'.writer.lock')
+                                else:
+                                    guard()
+                                    raise OSError('fixture crash before marker')
+                            kw['before_publish'] = interrupted
+                        return write(fd, name, raw, device, **kw)
+                    m.setattr(rs, '_write', fail_marker)
+                with pytest.raises(rs.StoreError) as exc: writer._native_finalize(result, rc)
+                state['publication_error'] = exc.value.code
+            assert not (root/'run_manifest.json').exists()
+        elif fault not in ('unprepared', 'post-reset', 'touched-reserve', 'no-intent',
+                           'altered-row', 'foreign-rules', 'foreign-scope'):
+            state['published'] = state['writer']._native_finalize(result, rc)
+        return value
+    store_path = state['root'] = Path(os.readlink(f'/proc/self/fd/{store._fd}'))
+    monkeypatch.setattr(nt, '_collect_a1_host', collecting)
+    monkeypatch.setattr(nt._B1Session, 'seal', sealing)
+    monkeypatch.setattr(nt._B1Session, 'finish', finishing)
+    return state
+
+
+@pytest.mark.parametrize('mode', ['all', 'disabled', 'guard', 'ordinary-platform', 'ordinary-rpm',
+    'cancel-accepted', 'unknown-cleanup', 'unknown-cancel', 'ssh-halt-timeout', 'mixed'])
+def test_native_transport_b2b_publish(native, monkeypatch, tmp_path, mode):
+    from tools import run_store as rs, run_store_v3 as v3, native_transport as nt, scan_collectors as br, evidence
+    root = tmp_path/'private-store'; root.mkdir(mode=0o700)
+    with rs.RunStore(root) as store:
+        state = _b2b_store_hooks(monkeypatch, store)
+        try:
+            test_native_transport_b1_lifecycle(native, monkeypatch, mode)
+        finally:
+            if 'writer' in state: state['writer'].close()
+        result, rc, published = state['result'], state['rc'], state['published']
+        assert nt._B1_ACTIVE.get() is None and nt._B1_PROJECTION.get() is None
+        assert published == store.open_v3(result['run_id'])
+        assert published.manifest['run_kind'] == 'NATIVE_SCAN' and published.manifest['source'] == evidence._native_v3_source()
+        assert published.manifest['batch_rc'] == rc and published.manifest['finished_at'] == result['run_facts']['finished_at']
+        assert published.artifacts['native-run-facts.json'] == br.wire_bytes(result['run_facts'])
+        for row in result['hosts']:
+            hid = row['evidence']['hosts'][0]['host_id']; base = root/result['run_id']
+            cp = rs._unseal((base/'checkpoints'/(hid+'.json')).read_bytes(), v3.CHECKPOINT_BYTES)
+            assert evidence._encode(cp['document']) == evidence._encode(row['evidence'])
+            assert nt._b1_hash(evidence._encode(cp['document'])) == row['facts']['evidence_sha256']
+            assert published.artifacts[f'details/{hid}/{v3.NATIVE_PREFIX}.json'] == br.wire_bytes(row['prefix'])
+            assert published.artifacts[f'details/{hid}/{v3.NATIVE_HOST_FACTS}.json'] == br.wire_bytes(row['facts'])
+            assert next(h['terminal'] for h in published.manifest['hosts'] if h['host_id']==hid) == row['terminal']
+        if mode == 'all':
+            doc = result['hosts'][0]['evidence']
+            assert evidence._encode(doc) != evidence._canonical_bytes(doc)
+        import jsonschema
+        jsonschema.Draft202012Validator(v3.manifest_schema_v3()).validate(published.manifest)
+        with pytest.raises(rs.StoreError): store.recover_v3(result['run_id'])
+
+
+def _b2b_no_ansible(root, rid, operation):
+    """Fresh local Python, not the restored Ansible runtime or a stub."""
+    import subprocess
+    code = '''
+import importlib.util, os, pathlib, sys
+assert importlib.util.find_spec('ansible') is None and os.geteuid()!=0
+sys.path.insert(0, sys.argv[1])
+from tools import run_store, native_transport, batch_execution
+
+def deny(*a, **kw):
+    raise AssertionError('OFFLINE_STORE_ATTEMPTED_ACQUISITION')
+for name in ('_prepare', '_stage', '_worker', '_run', '_b1_rules', '_native_io'):
+    setattr(native_transport, name, deny)
+batch_execution._execute_native_collectors_b1 = deny
+root, rid, mode = sys.argv[2:]
+with run_store.RunStore(pathlib.Path(root)) as s:
+    if mode == 'recover':
+        result = s.recover_v3(rid)
+        assert result == s.open_v3(rid)
+    else:
+        result = s.open_v3(rid)
+    assert result.manifest['run_kind'] == 'NATIVE_SCAN'
+assert importlib.util.find_spec('ansible') is None and not any(n=='ansible' or n.startswith('ansible.') for n in sys.modules)
+print('NO_ANSIBLE_NATIVE_STORE_PASS', mode, result.manifest['batch_rc'])
+'''
+    result = subprocess.run(['/opt/pyvenv/bin/python', '-I', '-B', '-c', code, str(ROOT), str(root), rid, operation],
+        env=dict(PATH='/usr/bin:/bin', HOME=os.environ['HOME'], LC_ALL='C.UTF-8'), capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert 'NO_ANSIBLE_NATIVE_STORE_PASS '+operation in result.stdout
+    print(result.stdout.strip())
+
+
+@pytest.mark.parametrize('mode', ['normal', 'last-host-cancel', 'run-final-cleanup', 'run-final-only', 'ten'])
+def test_native_transport_b2b_order_and_capacity(native, monkeypatch, tmp_path, mode):
+    from tools import run_store as rs, run_store_v3 as v3, scan_collectors as br
+    root = tmp_path/'native-store'; root.mkdir(mode=0o700)
+    with rs.RunStore(root) as store:
+        state = _b2b_store_hooks(monkeypatch, store)
+        try:
+            if mode == 'ten': test_native_transport_b1_facts_capacity_and_substitution(native, monkeypatch)
+            elif mode == 'run-final-only': test_native_transport_b2a_r1_final_cleanup_only(native, monkeypatch)
+            else: test_native_transport_b1_multi_host_terminal(native, monkeypatch, mode)
+        finally:
+            if 'writer' in state: state['writer'].close()
+        result = state['result']; rc = state['rc']; published = state['published']
+        assert published == store.open_v3(result['run_id'])
+        assert published.manifest['batch_rc'] == rc
+        assert br.wire_bytes(result['run_facts']) == published.artifacts['native-run-facts.json']
+        assert [r['facts']['target_id'] for r in result['hosts']] == result['scope']['target_ids']
+        assert len(published.manifest['hosts']) == (10 if mode=='ten' else 2)
+        if mode == 'normal':
+            assert rc == 0
+            _b2b_no_ansible(root, result['run_id'], 'open')
+        elif mode == 'run-final-only': assert rc == 5
+        elif mode in ('last-host-cancel', 'run-final-cleanup'): assert rc == 7
+        if mode == 'ten':
+            assert all(len([d for d in published.manifest['requirements']['details'] if d['host_id']==h['host_id']]) >= 2
+                       for h in published.manifest['hosts'])
+            assert len(published.artifacts) <= 77
+            assert sum(map(len,published.artifacts.values())) <= v3.CORE_BYTES
+            print('NATIVE_STORE_TEN_HOSTS', len(published.artifacts), sum(map(len,published.artifacts.values())))
+
+
+@pytest.mark.parametrize('mode', ['prepared', 'marker', 'pin', 'unprepared', 'unprepared-no-intent', 'capacity'])
+def test_native_transport_b2b_recovery(native, monkeypatch, tmp_path, mode):
+    from tools import run_store as rs, run_store_v3 as v3
+    root = tmp_path/'native-recovery'; root.mkdir(mode=0o700)
+    with rs.RunStore(root) as store:
+        fault = 'unprepared' if mode.startswith('unprepared') else mode
+        state = _b2b_store_hooks(monkeypatch, store, fault=fault)
+        try:
+            if mode == 'unprepared-no-intent': test_native_transport_b1_lifecycle(native, monkeypatch, 'all')
+            else: test_native_transport_b1_multi_host_terminal(native, monkeypatch, 'normal')
+        finally:
+            if 'writer' in state: state['writer'].close()
+        result, rc = state['result'], state['rc']; rid = result['run_id']; run = root/rid
+        assert not (run/'run_manifest.json').exists()
+        original = _b2b_snapshot(run/'checkpoints')
+        assert len(original) == (1 if mode.startswith('unprepared') else 2)
+        if mode == 'capacity':
+            j = rs._unseal((run/'journal.json').read_bytes(), v3.MANIFEST_BYTES)
+            assert j['blocked_capacity_stage'] == 'RAW_EVIDENCE' and state['publication_error'] == 'V3_CAPACITY_LIMIT'
+        if mode in ('prepared', 'marker', 'pin'):
+            plan = rs._unseal((run/'prepared.json').read_bytes(), v3.MANIFEST_BYTES)
+            expected = plan['manifest']
+            if mode=='pin': assert state['publication_error']=='RUN_IDENTITY_CHANGED'
+        else: assert not (run/'prepared.json').exists()
+        if mode == 'unprepared': _b2b_no_ansible(root, rid, 'recover')
+        recovered = store.open_v3(rid) if mode=='unprepared' else store.recover_v3(rid)
+        assert recovered == store.open_v3(rid) and _b2b_snapshot(run/'checkpoints') == original
+        if mode in ('prepared','marker','pin'):
+            assert recovered.manifest == expected and recovered.manifest['batch_rc'] == rc
+            assert recovered.manifest['finished_at'] == result['run_facts']['finished_at']
+        else:
+            m = recovered.manifest
+            assert m['recovery'] is True and m['finished_at'] is None and m['batch_rc'] is None
+            assert all(n not in recovered.artifacts for n in ('native-run-facts.json','batch_manifest.json',
+                       'assessed_evidence.json','assessment_rules.json','cff_projection.json'))
+            assert dict(path='native-run-facts.json',reason_code='REQUIRED_ARTIFACT_MISSING') in m['missing_artifacts']
+            if mode.startswith('unprepared'):
+                first, second = sorted(m['hosts'], key=lambda h:h['target_id'])
+                assert first['terminal'] == result['hosts'][0]['terminal']
+                assert second['terminal'] is None and second['checkpoint_recorded_at'] is None
+                assert (second['attempted'], second['host_state'],second['reason_code']) == (
+                    (None,'ERROR','OUTCOME_UNKNOWN') if mode=='unprepared' else (False,'NOT_ATTEMPTED','NOT_ATTEMPTED'))
+        with pytest.raises(rs.StoreError): store.recover_v3(rid)
+
+
+@pytest.mark.parametrize('fault', ['authority', 'post-reset', 'touched-reserve', 'no-intent', 'altered-row', 'foreign-rules', 'foreign-scope'])
+def test_native_transport_b2b_writer_denial(native, monkeypatch, tmp_path, fault):
+    import copy
+    from tools import native_transport as nt, native_replay as replay, run_store as rs
+    root = tmp_path/'native-authority'; root.mkdir(mode=0o700)
+    with rs.RunStore(root) as store:
+        original = nt._B1Session.__init__
+        def before_active(session,*a,**kw):
+            original(session,*a,**kw)
+            assert nt._B1_ACTIVE.get() is None
+            with pytest.raises(rs.StoreError):store._begin_native_v3(session=session)
+            assert not list(root.iterdir())
+        monkeypatch.setattr(nt._B1Session,'__init__',before_active)
+        state = _b2b_store_hooks(monkeypatch,store,fault=fault)
+        try:
+            test_native_transport_b1_lifecycle(native,monkeypatch,'all')
+            result = state['result'];rc=state['rc'];before=_b2b_snapshot(root)
+            assert nt._B1_ACTIVE.get() is None
+            raw=(ROOT/'config/assessment_rules.yml').read_bytes()
+            projection=replay._replay_run(result,rc,rules_raw=raw)
+            for value in (result,projection,next(iter(projection.values())),state.get('session')):
+                with pytest.raises(rs.StoreError):store._begin_native_v3(session=value)
+            if 'writer' in state:
+                writer=state['writer']
+                for call in (lambda:writer._native_finalize(result,rc),lambda:writer._native_dispatch_intent(A),
+                             lambda:writer._native_record_host(A)):
+                    with pytest.raises(rs.StoreError):call()
+            assert _b2b_snapshot(root)==before
+            if fault=='authority': assert state['fork_rejected'] and len(state['rejected'])>=16 and 'published' in state
+            elif fault=='post-reset': assert not (root/result['run_id']/'run_manifest.json').exists()
+            elif fault=='touched-reserve': assert not list(root.iterdir()) and state['rejected']
+            else:
+                assert state['rejected'] and not list((root/result['run_id']/'checkpoints').glob('*.json'))
+        finally:
+            if 'writer' in state:state['writer'].close()
+
+
+@pytest.mark.parametrize('mode', ['ordinary','cancel','unknown-cleanup'])
+def test_native_transport_b2b_selected_later(native, monkeypatch, tmp_path, mode):
+    from tools import run_store as rs
+    root=tmp_path/'later-store';root.mkdir(mode=0o700)
+    with rs.RunStore(root) as store:
+        state=_b2b_store_hooks(monkeypatch,store)
+        try: test_native_transport_b1_selected_later_host(native,monkeypatch,mode)
+        finally:
+            if 'writer' in state: state['writer'].close()
+        result=state['result'];published=store.open_v3(result['run_id']);assert published==state['published']
+        first,later=sorted(published.manifest['hosts'],key=lambda h:h['target_id'])
+        assert first['dispatch_intent'] is True
+        assert later['dispatch_intent'] is (mode=='ordinary')
+        assert later['terminal']==result['hosts'][1]['terminal']
+        if mode!='ordinary':
+            # Even a fully resealed journal cannot assign an intent after a
+            # known stop in the durable prefix. No write on failed open.
+            run=root/result['run_id'];path=run/'journal.json';raw=path.read_bytes()
+            from tools import run_store_v3 as v3
+            j=rs._unseal(raw,v3.MANIFEST_BYTES)
+            hid=later['host_id'];j['intents']=sorted([*j['intents'],hid]);j['intent_times'][hid]=later['checkpoint_recorded_at']
+            path.write_bytes(rs._seal(j,v3.MANIFEST_BYTES))
+            try:
+                with pytest.raises(rs.StoreError):store.open_v3(result['run_id'])
+            finally:path.write_bytes(raw)
+            assert store.open_v3(result['run_id'])==published
+
+
+def test_native_transport_b2b_public_deny(native):
+    test_no_public_live_contract(native)
+
+
+def _b2b_r1_namespace(path):
+    """Include empty directories and modes, not just existing file bytes."""
+    import stat
+    return {str(p.relative_to(path)): (stat.S_IMODE(p.stat().st_mode),
+            None if p.is_dir() else p.read_bytes()) for p in path.rglob('*')}
+
+
+def test_native_transport_b2b_r1_operation_authority(native, monkeypatch, tmp_path):
+    import copy
+    from tools import run_store as rs, run_store_v3 as v3
+    root = tmp_path/'native-transition'; root.mkdir(mode=0o700)
+    seen = set()
+    with rs.RunStore(root) as store:
+        state = _b2b_store_hooks(monkeypatch, store)
+        dispatch, intent, checkpoint = (v3.Writer._native_dispatch_intent,
+                    v3.Writer._write_intent, v3.Writer._write_checkpoint)
+        persist, prepare, finalize, write = (v3.Writer._persist, v3.Writer._prepare,
+                    v3.Writer._native_finalize, rs._write)
+        directory = v3.Writer._native_slot_directory
+        def reject(w, call):
+            before = _b2b_r1_namespace(root/w.run_id)
+            with pytest.raises(rs.StoreError): call()
+            assert _b2b_r1_namespace(root/w.run_id) == before
+            assert not w._poisoned and not w._native_grant.revoked
+        def other(w, hid):
+            return next(h['host_id'] for h in w.scope['hosts'] if h['host_id'] != hid)
+        def legacy(w, hid):
+            for call in (lambda: rs.RunWriter.dispatch_intent(w, hid),
+                         lambda: rs.RunWriter.record_host(w, {}, attempted=True),
+                         lambda: rs.RunWriter.finalize(w, {}),
+                         lambda: rs.RunWriter._recover_unprepared(w),
+                         lambda: rs.RunWriter._prepare(w, None),
+                         lambda: rs.RunWriter._resume(w),
+                         lambda: w._recover_unprepared(), lambda: w._prepare(None),
+                         lambda: w._resume(), lambda: w._capacity_failure('RAW_EVIDENCE'),
+                         lambda: w._persist(w._fd, 'run_manifest.json', b'{}')):
+                reject(w, call)
+        def dispatching(w, target):
+            if target == A:
+                assert w._native_grant.session.targets == (A, B)
+                hid = next(h['host_id'] for h in w.scope['hosts'] if h['target_id'] == B)
+                def original_h_path():
+                    with w._native_operation('intent'):
+                        intent(w, hid)
+                reject(w, original_h_path)
+                reject(w, lambda: intent(w, hid))
+                reject(w, lambda: checkpoint(w, hid, b'{}', None))
+                legacy(w, hid); seen.add('H-path-denied')
+            return dispatch(w, target)
+        def intenting(w, hid):
+            if 'intent' not in seen:
+                bad = other(w, hid)
+                reject(w, lambda: intent(w, bad))
+                j = copy.deepcopy(w._j)
+                j['intents'] = [bad]; j['intent_times'] = {bad: j['scope']['reserved_at']}
+                reject(w, lambda: w._set_journal(j))
+                reject(w, lambda: checkpoint(w, bad, b'{}', None))
+                legacy(w, bad); seen.add('intent')
+            return intent(w, hid)
+        def recording(w, hid, sealed, validated):
+            if 'record' not in seen:
+                reject(w, lambda: checkpoint(w, other(w, hid), sealed, validated))
+                reject(w, lambda: checkpoint(w, hid, sealed+b'\n', validated))
+                alternate = rs._unseal(sealed, v3.CHECKPOINT_BYTES)
+                alternate['checkpoint_recorded_at'] = '2026-01-01T00:00:00Z'
+                reject(w, lambda: checkpoint(w, hid, rs._seal(alternate, v3.CHECKPOINT_BYTES), validated))
+                reject(w, lambda: checkpoint(w, hid, sealed, None))
+                reject(w, lambda: intent(w, hid)); legacy(w, hid); seen.add('record')
+            return checkpoint(w, hid, sealed, validated)
+        def persisting(w, fd, name, raw, **kw):
+            tx = w._native_transition
+            if tx is not None and 'persist-'+tx.step not in seen:
+                reject(w, lambda: persist(w, fd, name, raw+b'\n', **kw))
+                reject(w, lambda: persist(w, fd, 'unexpected.json', raw, **kw))
+                reject(w, lambda: persist(w, fd, name, raw, guard=lambda: None, **kw))
+                if fd != w._fd:
+                    reject(w, lambda: persist(w, w._fd, name, raw, **kw))
+                seen.add('persist-'+tx.step)
+            return persist(w, fd, name, raw, **kw)
+        def slot_directory(w, parts, *, staged, create=False):
+            step = 'directory-'+w._native_transition.step
+            if step not in seen:
+                def wrong_path():
+                    with directory(w, ('unexpected',), staged=staged, create=True): pass
+                reject(w, wrong_path)
+                reject(w, lambda: persist(w, w._fd, 'run_manifest.json', b'{}'))
+                seen.add(step)
+            return directory(w, parts, staged=staged, create=create)
+        def preparing(w, result):
+            if result is None or w._native_transition is None or w._native_transition.step != 'prepare':
+                return prepare(w, result)
+            reject(w, lambda: prepare(w, result._replace(artifacts=dict(result.artifacts))))
+            bad = dict(result.artifacts); bad[next(iter(bad))] = b'wrong'
+            reject(w, lambda: prepare(w, result._replace(artifacts=bad)))
+            reject(w, lambda: w._resume(verified=result))
+            reject(w, lambda: w._recover_unprepared())
+            seen.add('wrong-result')
+            return prepare(w, result)
+        def finalizing(w, result, rc):
+            altered = copy.deepcopy(result); altered['run_facts']['finished_at'] = '2020-01-01T00:00:00Z'
+            reject(w, lambda: finalize(w, altered, rc))
+            reject(w, lambda: finalize(w, result, False))
+            seen.add('wrong-finish')
+            return finalize(w, result, rc)
+        def writing(fd, name, raw, device, **kw):
+            w = state.get('writer'); tx = w._native_transition if w else None
+            if tx is not None and tx.pending is not None and 'before_publish' in kw:
+                step = 'commit-'+tx.step
+                if step not in seen:
+                    check = kw['before_publish']; replacement = kw.get('replace_journal', False)
+                    def guarded():
+                        # The actual temporary inode is already durable here.
+                        # Even an exact replay of the in-flight write must fail.
+                        reject(w, lambda: persist(w, fd, name, raw, replace_journal=replacement))
+                        reject(w, lambda: persist(w, fd, name, raw+b'\n', replace_journal=replacement))
+                        reject(w, lambda: persist(w, fd, 'unexpected.json', raw))
+                        seen.add(step); check()
+                    kw['before_publish'] = guarded
+            return write(fd, name, raw, device, **kw)
+        for name, fn in (('_native_dispatch_intent', dispatching), ('_write_intent', intenting),
+                         ('_write_checkpoint', recording), ('_persist', persisting),
+                         ('_native_slot_directory', slot_directory),
+                         ('_prepare', preparing), ('_native_finalize', finalizing)):
+            monkeypatch.setattr(v3.Writer, name, fn)
+        monkeypatch.setattr(rs, '_write', writing)
+        try:
+            test_native_transport_b1_multi_host_terminal(native, monkeypatch, 'normal')
+            state['writer'].close()
+            assert state['published'] == store.open_v3(state['result']['run_id'])
+            assert {'directory-staging','directory-moving','H-path-denied','intent','record','wrong-finish','wrong-result',
+                    'persist-intent','persist-record','persist-staging','persist-prepared','persist-marker','commit-intent','commit-record',
+                    'commit-staging','commit-prepared','commit-marker'} <= seen
+        finally:
+            if 'writer' in state: state['writer'].close()
+
+
+def test_native_transport_b2b_r1_mandatory_marker_validation(native, monkeypatch, tmp_path):
+    from tools import native_transport as nt, run_store as rs, run_store_v3 as v3
+    root = tmp_path/'native-final-validation'; root.mkdir(mode=0o700)
+    with rs.RunStore(root) as store:
+        state = _b2b_store_hooks(monkeypatch, store)
+        validate, write, finalize = nt._B1Session.validate, rs._write, v3.Writer._native_finalize
+        boundary = False; checks = []
+        def validating(session, result, rc):
+            if boundary:
+                checks.append(True)
+                return validate(session, result, rc+1)
+            return validate(session, result, rc)
+        def writing(fd, name, raw, device, **kw):
+            if name == 'run_manifest.json':
+                original = kw['before_publish']
+                def interrupted():
+                    nonlocal boundary
+                    boundary = True
+                    try: original()
+                    finally: boundary = False
+                kw['before_publish'] = interrupted
+            return write(fd, name, raw, device, **kw)
+        def finalizing(w, result, rc):
+            # Real finish, both durable checkpoints; inject a wrong RC into
+            # actual B1 validation only at the real marker commit boundary.
+            with monkeypatch.context() as mp:
+                mp.setattr(nt._B1Session, 'validate', validating)
+                mp.setattr(rs, '_write', writing)
+                with pytest.raises(rs.StoreError, match='NATIVE_CHECKPOINT_MISMATCH'):
+                    finalize(w, result, rc)
+            assert checks and not (root/w.run_id/'run_manifest.json').exists()
+            assert (root/w.run_id/'prepared.json').is_file()
+        monkeypatch.setattr(v3.Writer, '_native_finalize', finalizing)
+        try:
+            test_native_transport_b1_multi_host_terminal(native, monkeypatch, 'normal')
+        finally:
+            if 'writer' in state: state['writer'].close()
+        rid = state['result']['run_id']; run = root/rid
+        checkpoints = _b2b_r1_namespace(run/'checkpoints')
+        plan = rs._unseal((run/'prepared.json').read_bytes(), v3.MANIFEST_BYTES)
+        recovered = store.recover_v3(rid)
+        assert recovered == store.open_v3(rid) and recovered.manifest == plan['manifest']
+        assert _b2b_r1_namespace(run/'checkpoints') == checkpoints
