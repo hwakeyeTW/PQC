@@ -4897,3 +4897,383 @@ def test_native_transport_b1_remote_interruption(native, monkeypatch, mode):
         # digests) was compared to its independent deep copy above.
     with pytest.raises(nb.Denied):
         nb._execute_native_collectors_b1(ctx)
+
+
+def test_native_transport_b2a_dependency_actual_packaging(native, monkeypatch):
+    """Candidate's exact module and helper in actual B1 worker packaging."""
+    import ast
+    import base64
+    import io
+    import zipfile
+    from tools import scan_collectors as br
+    original_packaged = _a1_packaged
+
+    def packaged(data, transport, **kwargs):
+        producer, stage = original_packaged(data, transport, **kwargs)
+        if producer in (br.SSH, br.CERT):
+            tree = ast.parse(data.decode('utf-8'))
+            fields = {k.arg: k.value for k in tree.body[-1].body[0].value.keywords}
+            with zipfile.ZipFile(io.BytesIO(base64.b64decode(ast.literal_eval(fields['zip_data']), validate=True))) as archive:
+                assert 'ansible/module_utils/basic.py' in archive.namelist()
+        return producer, stage
+
+    # _a1_packaged runs inside a Worker. Assert the extra dependency in that
+    # process; the original lifecycle test checks actual join/record coverage.
+    monkeypatch.setitem(globals(), '_a1_packaged', packaged)
+    test_native_transport_b1_lifecycle(native, monkeypatch, 'all')
+
+
+def _b2a_observe_replay(monkeypatch, captures):
+    import copy
+    from tools import batch_execution as nb, native_transport as nt, native_replay as replay, scan_collectors as br
+    rules_raw = (ROOT / 'config/assessment_rules.yml').read_bytes()
+    execute = nb._execute_native_collectors_b1
+
+    def observed(ctx):
+        rc, result = execute(ctx)
+        assert nt._B1_ACTIVE.get() is None and nt._B1_PROJECTION.get() is None
+        before = copy.deepcopy(result)
+        def denied(*a, **kw):
+            raise AssertionError('Offline replay attempted execution or data I/O')
+        with monkeypatch.context() as m:
+            for name in ('_prepare', '_stage', '_worker', '_run', '_b1_rules', '_native_io'):
+                m.setattr(nt, name, denied)
+            m.setattr(Path, 'open', denied)
+            p = replay._replay_run(result, rc, rules_raw=rules_raw)
+            assert list(p) == result['scope']['target_ids']
+            for row in result['hosts']:
+                target = row['facts']['target_id']
+                kw = dict(run_id=result['run_id'], scope=result['scope'],
+                          started_at=result['run_facts']['started_at'], rules_raw=rules_raw, host=row)
+                q = replay._replay_host(**kw)
+                assert br.evidence._encode(p[target].document) == br.evidence._encode(q.document) == br.evidence._encode(row['evidence'])
+                assert p[target].companions == q.companions == row['companions']
+                assert p[target].outcomes == q.outcomes == {c['collector_id']: c for c in row['outcomes']}
+                assert p[target].document is not row['evidence'] and p[target].companions is not row['companions']
+                with pytest.raises(nb.Denied):
+                    br._normalize_native_prefix(row['prefix'], result['run_id'], target,
+                        result['scope']['flags'][target], result['run_facts']['started_at'],
+                        br.assessment.load_rules(rules_raw), row['facts'])
+        assert result == before
+        captures.append((rc, result))
+        return rc, result
+
+    monkeypatch.setattr(nb, '_execute_native_collectors_b1', observed)
+    return rules_raw
+
+
+@pytest.mark.parametrize('mode', ['all', 'disabled', 'unknown', 'ordinary-platform', 'ordinary-rpm',
+    'policy-ordinary-reader', 'policy-no-timeout', 'ssh-halt-timeout', 'cert-gap', 'cert-unavailable',
+    'cert-ordinary', 'cancel-platform', 'cancel-accepted', 'unknown-cleanup', 'unknown-cancel'])
+def test_native_transport_b2a_host_replay(native, monkeypatch, mode):
+    captures = []
+    _b2a_observe_replay(monkeypatch, captures)
+    test_native_transport_b1_lifecycle(native, monkeypatch, mode)
+    assert len(captures) == 1
+
+
+@pytest.mark.parametrize('mode', ['normal', 'last-host-cancel', 'run-final-cleanup'])
+def test_native_transport_b2a_run_replay(native, monkeypatch, mode):
+    captures = []
+    _b2a_observe_replay(monkeypatch, captures)
+    test_native_transport_b1_multi_host_terminal(native, monkeypatch, mode)
+    assert len(captures) == 1
+
+
+@pytest.mark.parametrize('mode', ['metadata', 'accepted-deadline', 'prior-sealed', 'final-cleanup'])
+def test_native_transport_b2a_remote_interruption(native, monkeypatch, mode):
+    captures = []
+    _b2a_observe_replay(monkeypatch, captures)
+    test_native_transport_b1_remote_interruption(native, monkeypatch, mode)
+    rc, run = captures[0]
+    assert rc == 7 and run['run_facts']['interrupted'] is True
+
+
+def test_native_transport_b2a_identical_prefix_terminal(native, monkeypatch):
+    captures = []
+    _b2a_observe_replay(monkeypatch, captures)
+    test_native_transport_b1_identical_prefix_terminal_and_missing_stop(native, monkeypatch)
+    assert [rc for rc, _ in captures] == [5, 7]
+
+
+def test_native_transport_b2a_capacity_replay(native, monkeypatch):
+    captures = []
+    _b2a_observe_replay(monkeypatch, captures)
+    test_native_transport_b1_facts_capacity_and_substitution(native, monkeypatch)
+    assert len(captures[0][1]['hosts']) == 10
+
+
+def test_native_transport_b2a_rehashed_rejections(native, monkeypatch):
+    import copy
+    from tools import native_replay as replay, native_transport as nt, scan_collectors as br
+    captures = []
+    rules_raw = _b2a_observe_replay(monkeypatch, captures)
+    test_native_transport_b1_lifecycle(native, monkeypatch, 'all')
+    rc, original = captures[0]
+    row = original['hosts'][0]
+    assert br.evidence._encode(row['evidence']) != br.evidence._canonical_bytes(row['evidence'])
+
+    def rejected(change, *, rehash=False, alternate_rc=rc, raw=rules_raw):
+        altered = copy.deepcopy(original)
+        change(altered)
+        if rehash:
+            for i, h in enumerate(altered['hosts']):
+                h['facts']['prefix_sha256'] = nt._b1_sha(h['prefix'])
+                h['facts']['evidence_sha256'] = nt._b1_hash(br.evidence._encode(h['evidence']))
+                for key in ('outcomes', 'companions', 'terminal'):
+                    h['facts'][key+'_sha256'] = nt._b1_sha(h[key])
+                altered['run_facts']['host_facts_sha256s'][i] = nt._b1_sha(h['facts'])
+        before = copy.deepcopy(altered)
+        with pytest.raises(br.BridgeError, match='^INVALID_NATIVE_RESULT$'):
+            replay._replay_run(altered, alternate_rc, rules_raw=raw)
+        assert altered == before
+
+    rejected(lambda r: r['scope']['flags'][A].update({br.SSL: False}))
+    rejected(lambda r: r['scope']['target_ids'].reverse())
+    rejected(lambda r: r['scope']['limits'].update(forks=True))
+    rejected(lambda r: r['hosts'].reverse())
+    rejected(lambda r: r['hosts'].pop())
+    rejected(lambda r: None, raw=rules_raw+b'\n')
+    rejected(lambda r: None, alternate_rc=True)
+    rejected(lambda r: r['run_facts'].update(finished_at='2000-01-01T00:00:00Z'))
+    rejected(lambda r: r['hosts'][0]['facts'].update(sealed_at='2000-01-01T00:00:00Z'), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts'].update(cleanup_unconfirmed=True), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts'].update(ssh_local_halt=True), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts']['stages'][0].update(record_index=None), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts']['stages'][0].update(reason_code='COMMAND_FAILED'), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts']['stages'][0].update(task_uuid=r['hosts'][0]['facts']['stages'][1]['task_uuid']), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts']['stages'][0].update(stage='keys'), rehash=True)
+    rejected(lambda r: r['hosts'][0]['prefix']['records'].pop(), rehash=True)
+    rejected(lambda r: r['hosts'][0]['prefix']['records'][0].update(observed_at='2000-01-01T00:00:00Z'), rehash=True)
+    rejected(lambda r: r['hosts'][0]['evidence']['run']['source'].update(source_kind='SYNTHETIC'), rehash=True)
+    rejected(lambda r: r['hosts'][0]['evidence']['collections'].reverse(), rehash=True)
+    rejected(lambda r: r['hosts'][0]['outcomes'].reverse(), rehash=True)
+    rejected(lambda r: r['hosts'][0]['companions'].clear(), rehash=True)
+    rejected(lambda r: r['hosts'][0]['terminal'].update(host_state='COMPLETE'), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts'].update(evidence_sha256=nt._b1_hash(br.evidence._canonical_bytes(row['evidence']))))
+    rejected(lambda r: r['manifest'].update(reason_code='COMPLETE'))
+    rejected(lambda r: next(s for s in r['hosts'][0]['facts']['stages'] if s['reason_code'] == 'NOT_SELECTED').update(reason_code='NOT_DISPATCHED'), rehash=True)
+    rejected(lambda r: next(s for s in r['hosts'][0]['facts']['stages'] if s['reason_code'] == 'NOT_SELECTED').update(reason_code='STOPPED'), rehash=True)
+    rejected(lambda r: r['hosts'][0]['facts'].update(extra='x'*16384), rehash=True)
+    rejected(lambda r: r['run_facts'].update(extra='x'*4096))
+    rejected(lambda r: r['run_facts']['host_facts_sha256s'].append('0'*64))
+    rejected(lambda r: r['scope']['target_ids'].extend('extra-%d.example.invalid' % i for i in range(9)))
+
+
+def _b2a_r1_reject(run, rc, rules_raw, *, host=None, label):
+    import copy
+    from tools import native_replay as replay, scan_collectors as br, native_transport as nt
+    before = copy.deepcopy(run)
+    attempts = [('run', lambda: replay._replay_run(run, rc, rules_raw=rules_raw))]
+    if host is not None:
+        attempts.append(('host', lambda: replay._replay_host(run_id=run['run_id'], scope=run['scope'],
+            started_at=run['run_facts']['started_at'], rules_raw=rules_raw, host=run['hosts'][host])))
+    missed = []
+    for api, invoke in attempts:
+        try:
+            invoke()
+        except br.BridgeError as exc:
+            assert str(exc) == 'INVALID_NATIVE_RESULT'
+        else:
+            missed.append((label, api))
+        assert run == before
+        assert nt._B1_ACTIVE.get() is None and nt._B1_PROJECTION.get() is None
+    return missed
+
+
+def _b2a_r1_reason_mutations(run, rc, rules_raw, producer, stage, reasons):
+    import copy
+    from tools import native_transport as nt
+    missed = []
+    for reason in reasons:
+        altered = copy.deepcopy(run)
+        row = altered['hosts'][0]
+        fact, = (f for f in row['facts']['stages'] if (f['producer_id'], f['stage']) == (producer, stage))
+        assert fact['receipt_sha256'] is not None and fact['reason_code'] == 'COMMAND_OK'
+        # The digest claim remains unchanged: this is a known transition
+        # contradiction, not an attempt to reconstruct a lost raw receipt.
+        fact['reason_code'] = reason
+        altered['run_facts']['host_facts_sha256s'][0] = nt._b1_sha(row['facts'])
+        missed.extend(_b2a_r1_reject(altered, rc, rules_raw, host=0, label=reason))
+    assert not missed, ('accepted impossible successor', missed)
+
+
+def test_native_transport_b2a_r1_metadata_successor(native, monkeypatch):
+    from tools import native_transport as nt, scan_collectors as br
+    captures = []
+    raw = _b2a_observe_replay(monkeypatch, captures)
+    test_native_transport_b1_lifecycle(native, monkeypatch, 'cancel-accepted')
+    rc, run = captures[0]
+    row = run['hosts'][0]
+    assert rc == 7 and not row['prefix']['records']
+    assert [s['stage'] for s in row['facts']['stages'] if s['receipt_sha256'] is not None] == list(nt.STAGES)
+    _b2a_r1_reason_mutations(run, rc, raw, br.PLATFORM, nt.STAGES[0], ('COMMAND_FAILED',))
+
+
+def _b2a_r1_ssh_capture(native, monkeypatch, mode):
+    import signal
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    source, calls, request, cfg, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    a = _a1_flags(br.SSHD, br.KEYS, br.CERT_FLAG)
+    b = _a1_flags(br.PACKAGES)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True)
+    ctx = nb._NativeCollectorA2Context(source(overrides={A: dict(common, **a), B: dict(common, **b)}), request())
+    captures = []
+    raw = _b2a_observe_replay(monkeypatch, captures)
+    def io(original, argv, in_data, *args, **kwargs):
+        producer, stage = _a1_packaged(in_data, nt, a2=True)
+        host = A if b'a-address.example.invalid' in argv else B
+        with marker.open('a') as out:
+            out.write(json.dumps([host, producer, stage])+'\n')
+        receipt = _a2_receipt(nt, producer, stage)
+        if host == A and producer == br.SSH:
+            if mode == 'failed-record' and stage == 'keys':
+                receipt.update(reason_code='INVALID_COMMAND_CONTRACT', rc=None, payload=None)
+            elif stage == 'config' and mode in ('timeout', 'execution', 'output', 'cancel-halt'):
+                reason = {'timeout': 'COMMAND_TIMEOUT', 'execution': 'COMMAND_FAILED',
+                          'output': 'COMMAND_OUTPUT_LIMIT', 'cancel-halt': 'COMMAND_TIMEOUT'}[mode]
+                receipt.update(reason_code=reason, rc=7, payload=None)
+            nt._validator(producer, a2=True)(receipt, stage)
+        return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': stage}}, receipt=receipt)).encode(), b''
+    monkeypatch.setattr(nt, '_native_io', io)
+    if mode in ('cancel', 'cancel-halt'):
+        accept = nt._B1Session.accept
+        def accepted(self, host, proof, receipt):
+            accept(self, host, proof, receipt)
+            if host == A and proof.producer_id == br.SSH and proof.stage == ('keys' if mode == 'cancel' else 'config'):
+                os.kill(os.getpid(), signal.SIGTERM)
+        monkeypatch.setattr(nt._B1Session, 'accept', accepted)
+    if mode == 'guard':
+        prepare = nt._prepare
+        def guarded(ctx, name, stage, producer=br.PLATFORM):
+            if nt._B1_ACTIVE.get() is not None and name == A and (producer, stage) == (br.SSH, 'keys'):
+                raise nb.Denied(3, 'GUARD_REJECTED')
+            return prepare(ctx, name, stage, producer)
+        monkeypatch.setattr(nt, '_prepare', guarded)
+    if mode == 'no-io':
+        install = nt._install_worker_guard
+        def guarded(ctx, prepared, stage, snapshot, slot, end, identity):
+            if stage == 'keys':
+                raise nb.Denied(3, 'GUARD_REJECTED')
+            return install(ctx, prepared, stage, snapshot, slot, end, identity)
+        monkeypatch.setattr(nt, '_install_worker_guard', guarded)
+    rc, run = nb._execute_native_collectors_b1(ctx)
+    assert captures == [(rc, run)] and calls() == [['--list']]
+    row, other = run['hosts']
+    trace = [tuple(json.loads(line)) for line in marker.read_text().splitlines()]
+    assert trace == [(r['facts']['target_id'], s['producer_id'], s['stage']) for r in run['hosts']
+                     for s in r['facts']['stages'] if s['io_state'] == 'ENTERED']
+    own = [s for s in row['facts']['stages'] if s['producer_id'] == br.SSH]
+    assert [s['stage'] for s in own] == ['config', 'keys']
+    record = next((r for r in row['prefix']['records'] if r['producer_id'] == br.SSH), None)
+    return rc, run, raw, row, other, own, record, trace
+
+
+@pytest.mark.parametrize('mode', ['cancel', 'failed-record', 'guard', 'no-io'])
+def test_native_transport_b2a_r1_ssh_successors(native, monkeypatch, mode):
+    from tools import native_transport as nt, scan_collectors as br
+    rc, run, raw, row, other, own, record, trace = _b2a_r1_ssh_capture(native, monkeypatch, mode)
+    assert own[0]['receipt_sha256'] and own[0]['reason_code'] == 'COMMAND_OK'
+    assert own[1]['reason_code'] not in nt._B1_PENDING
+    if mode == 'cancel':
+        assert rc == 7 and record is None and own[1]['receipt_sha256']
+        assert all(s['record_index'] is None for s in own) and not row['facts']['ssh_local_halt']
+    elif mode == 'failed-record':
+        assert record['snapshot'] is None and record['reason_code'] == 'INVALID_COMMAND_CONTRACT'
+        assert own[1]['receipt_sha256'] and own[1]['record_index'] is not None and own[0]['record_index'] is None
+    else:
+        assert record is None and own[1]['receipt_sha256'] is None
+        assert own[1]['start_state'] == ('NOT_STARTED' if mode == 'guard' else 'STARTED')
+        assert own[1]['io_state'] == 'NOT_ENTERED'
+    reasons = tuple(k for k, v in br._SSH_ORDINARY_FAILURES.items() if v in ('TIMEOUT', 'EXECUTION_ERROR'))
+    assert set(reasons) == {'COMMAND_TIMEOUT', 'COMMAND_START_FAILED', 'COMMAND_FAILED', 'COMMAND_IO_FAILED', 'RESIDUAL_PROCESS'}
+    _b2a_r1_reason_mutations(run, rc, raw, br.SSH, 'config', reasons)
+
+
+@pytest.mark.parametrize('mode', ['timeout', 'execution', 'output', 'cancel-halt'])
+def test_native_transport_b2a_r1_ssh_positive(native, monkeypatch, mode):
+    from tools import native_transport as nt, scan_collectors as br
+    rc, run, raw, row, other, own, record, trace = _b2a_r1_ssh_capture(native, monkeypatch, mode)
+    assert own[0]['receipt_sha256']
+    if mode == 'cancel-halt':
+        assert rc == 7 and record is None and not row['facts']['ssh_local_halt']
+        assert own[0]['record_index'] is None and own[1]['reason_code'] in nt._B1_PENDING
+        assert not other['terminal']['attempted']
+    elif mode == 'output':
+        assert own[0]['reason_code'] == 'COMMAND_OUTPUT_LIMIT' and own[1]['receipt_sha256']
+        assert record['snapshot']['slots']['config']['reason'] == 'OUTPUT_LIMIT'
+        assert not row['facts']['ssh_local_halt'] and (A, br.CERT, 'system') in trace
+        assert other['terminal']['attempted']
+    else:
+        assert row['facts']['ssh_local_halt'] and row['facts']['stop_reason'] is None
+        assert record['snapshot']['slots']['config']['reason'] == ('TIMEOUT' if mode == 'timeout' else 'EXECUTION_ERROR')
+        assert own[1]['reason_code'] in nt._B1_PENDING and not own[1]['receipt_sha256']
+        assert not any(h == A and (p == br.CERT or (p, s) == (br.SSH, 'keys')) for h, p, s in trace)
+        assert other['terminal']['attempted'] and other['terminal']['host_state'] == 'COMPLETE'
+        assert not run['run_facts']['interrupted'] and run['run_facts']['stop_reason'] is None
+
+
+def test_native_transport_b2a_r1_cleanup_stop(native, monkeypatch):
+    import copy
+    from tools import batch_execution as nb
+    captures = []
+    raw = _b2a_observe_replay(monkeypatch, captures)
+    test_native_transport_b1_multi_host_terminal(native, monkeypatch, 'normal')
+    rc, run = captures[0]
+    assert rc == 0 and len(run['hosts']) == 2 and all(not r['facts']['cleanup_unconfirmed'] for r in run['hosts'])
+    missed = []
+    for stop in ('REMOTE_CLEANUP_UNCONFIRMED', 'CONTROLLER_CLEANUP_UNCONFIRMED'):
+        altered = copy.deepcopy(run)
+        altered['run_facts'].update(stop_reason=stop, interrupted=False, cleanup_unconfirmed=False)
+        new_rc, altered['manifest'] = nb._native_b1_manifest(altered['scope'], [r['terminal'] for r in altered['hosts']], stop)
+        assert new_rc == 5 and altered['hosts'] == run['hosts']
+        assert altered['run_facts']['host_facts_sha256s'] == run['run_facts']['host_facts_sha256s']
+        missed.extend(_b2a_r1_reject(altered, new_rc, raw, label=stop))
+    assert not missed, ('accepted contradictory cleanup flag', missed)
+
+
+def test_native_transport_b2a_r1_final_cleanup_only(native, monkeypatch):
+    import copy
+    from types import SimpleNamespace
+    from tools import batch_execution as nb, native_transport as nt
+    captures, seals, changes = [], {}, []
+    _b2a_observe_replay(monkeypatch, captures)
+    seal = nt._B1Session.seal
+    def sealed(self, host, stop, cancelled):
+        terminal = seal(self, host, stop, cancelled)
+        seals[host] = copy.deepcopy(self.sealed[host])
+        return terminal
+    monkeypatch.setattr(nt._B1Session, 'seal', sealed)
+    original = nt.ctypes.CDLL(None, use_errno=True)
+    def prctl(op, *args):
+        result = original.prctl(op, *args)
+        if op == 36:
+            changes.append(op)
+            if len(changes) == 2:
+                assert result == 0  # Restore successfully before simulating failure.
+                return -1
+        return result
+    monkeypatch.setattr(nt, 'ctypes', SimpleNamespace(CDLL=lambda *a, **k: SimpleNamespace(prctl=prctl),
+        c_int=nt.ctypes.c_int, byref=nt.ctypes.byref))
+    # The existing normal test asserts RC0; observe its actual execution
+    # with the fault seam here, without modifying the old test or assertions.
+    from tools import scan_collectors as br
+    source, calls, request, cfg, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    flags = _a1_flags(br.PACKAGES)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True, **flags)
+    ctx = nb._NativeCollectorA2Context(source(overrides={A: common, B: common}), request(pqc_run_id='b1-two-hosts'))
+    def io(original, argv, in_data, *args, **kwargs):
+        producer, stage = _a1_packaged(in_data, nt, a2=True)
+        receipt = _a2_receipt(nt, producer, stage)
+        return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': stage}}, receipt=receipt)).encode(), b''
+    monkeypatch.setattr(nt, '_native_io', io)
+    rc, run = nb._execute_native_collectors_b1(ctx)
+    assert captures == [(rc, run)] and calls() == [['--list']] and len(changes) == 2
+    facts = run['run_facts']
+    assert rc == 5 and facts['stop_reason'] == 'CONTROLLER_CLEANUP_UNCONFIRMED'
+    assert facts['cleanup_unconfirmed'] is True and facts['interrupted'] is False
+    assert list(seals) == [A, B] and run['hosts'] == [seals[h][0] for h in (A, B)]
+    assert facts['host_facts_sha256s'] == [seals[h][1] for h in (A, B)]
+    assert all(r['terminal']['host_state'] == 'COMPLETE' and not r['facts']['cleanup_unconfirmed'] for r in run['hosts'])

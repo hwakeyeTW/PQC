@@ -1334,6 +1334,25 @@ def _normalize_records(envelope, run_id, target, flags, started_at, rules, *,
                 and staged_openssl == any(flags[f] for f in (PACKAGES, SSL))
                 and staged_policy == flags[POLICY_FLAG]
                 and staged_ssh == any(flags[f] for f in (SSHD, KEYS)) and staged_cert == flags[CERT_FLAG])
+    return _project_records(envelope, run_id, target, flags, started_at, rules,
+        staged_openssl=staged_openssl, staged_policy=staged_policy,
+        staged_ssh=staged_ssh, staged_cert=staged_cert, native=native)
+
+
+def _normalize_offline_native_prefix(prefix, run_id, target, flags, started_at, rules, facts):
+    """Fixed consistency-only projection, without live or writer authority."""
+    envelope = _native_prefix_envelope(prefix, run_id, target, flags)
+    return _project_records(envelope, run_id, target, flags, started_at, rules,
+        staged_openssl=any(flags[f] for f in (PACKAGES, SSL)), staged_policy=flags[POLICY_FLAG],
+        staged_ssh=any(flags[f] for f in (SSHD, KEYS)), staged_cert=flags[CERT_FLAG],
+        native=(prefix, facts))
+
+
+def _project_records(envelope, run_id, target, flags, started_at, rules, *,
+                     staged_openssl, staged_policy, staged_ssh, staged_cert, native):
+    # Shared pure core. Authority checks stay in _normalize_records and
+    # _normalize_native_prefix; only the fixed offline route bypasses them
+    # for consistency verification, never for acquisition or persistence.
     require(type(staged_openssl) is bool and type(staged_policy) is bool and type(staged_ssh) is bool
             and type(staged_cert) is bool)
     require(not staged_cert or (flags[CERT_FLAG] is True

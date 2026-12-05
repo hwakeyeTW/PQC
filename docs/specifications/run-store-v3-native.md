@@ -212,3 +212,45 @@ existing local POSIX filesystem contract, not an adversarial same-UID sandbox
 or a physical power-loss guarantee. Actual Controller/Oracle Linux, storage
 and formal release verification remain #28. C4b is a separate derived
 consumer/publication contract.
+
+## B2a private native offline replay (consistency only)
+
+The private `tools.native_replay._replay_host(*, run_id, scope, started_at,
+rules_raw, host)` returns a newly derived `scan_collectors.HostProjection`
+only after validating the complete six-field B1 sealed host row. The private
+`_replay_run(result, rc, *, rules_raw)` validates the complete B1 result,
+including all expected hosts, and returns projections in frozen target order.
+Both consume the supplied frozen rule bytes; neither reopens the rule file,
+contacts Inventory or a managed host, invokes a Worker, or admits Store writes.
+Failures return no partial projection and expose only INVALID_NATIVE_RESULT.
+The original live and synthetic normalization entry points retain their gates.
+
+Native evidence is rederived through the same fixed five-producer core,
+with the original native source tuple, strict SSH/Certificate stage grammar,
+and references. The two acquisition modules defer AnsibleModule import to
+main; their unchanged pure receipt validators can therefore load in an
+offline Python environment without Ansible. The canonical/mirror pair for each
+module remains identical. This change does not qualify new SSH operations.
+
+Replay verifies the frozen scope, rules digest, ordered prefix, stage identities,
+receipt digest/index relationships, host/run facts, derived outcomes, terminal
+and rc. It preserves empty and short prefixes, deterministic gaps, ordinary
+failures, local SSH halts, uncommitted accepted receipts, sticky cleanup and
+interruption, and previously sealed hosts. It does not invent new observations.
+The original B1 bounds remain conjunctive: 10 targets, 16 potential and 15
+actual/uncertain stages per host, 1 MiB prefix and equivalent envelope,
+32 MiB host Evidence, 16 KiB host facts, 4 KiB run facts, and 164 KiB total
+facts, together with all existing producer, reference and companion caps.
+
+B1 evidence_sha256 binds `evidence._encode`, including registry/array order.
+It is not the sorted Store canonical publication digest. Host facts digests
+are ordered by frozen target ID, not by sorted Store host ID. Replay accepts
+plain values; duplicate JSON keys must be rejected at the eventual raw parser.
+It cannot independently verify an original receipt whose raw bytes were not
+retained, or detect every fully consistent reconstruction by the same UID.
+Neither a digest nor a returned projection is authority to acquire or persist.
+
+B2b Store admission, schema, raw/canonical pairing and recovery, B3 live
+integration, B4 consumers and ENTRY remain separately authorized work. The
+synthetic Store contract above is unchanged; no new public interface or
+production support is introduced here.

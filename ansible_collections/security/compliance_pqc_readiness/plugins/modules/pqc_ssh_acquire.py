@@ -16,7 +16,6 @@ import sys
 import time
 import zipimport
 
-from ansible.module_utils.basic import AnsibleModule
 
 STAGES = ('config', 'keys')
 ROOT_DIRECTORY = '/'
@@ -766,6 +765,7 @@ def _child(stage):
 
 
 def main():
+    from ansible.module_utils.basic import AnsibleModule
     module = AnsibleModule(argument_spec={'stage': dict(type='str', required=True, choices=list(STAGES))},
                            supports_check_mode=True, no_log=True)
     try:

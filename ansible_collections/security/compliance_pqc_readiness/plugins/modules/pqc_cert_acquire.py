@@ -22,7 +22,6 @@ import zipimport
 from contextlib import contextmanager
 from datetime import datetime
 
-from ansible.module_utils.basic import AnsibleModule
 
 ROOTS = {"system-tls-certs": "/etc/pki/tls/certs",
          "system-ca-anchors": "/etc/pki/ca-trust/source/anchors",
@@ -1165,6 +1164,7 @@ def _child(stage):
 
 
 def main():
+    from ansible.module_utils.basic import AnsibleModule
     module = AnsibleModule(argument_spec={'stage': dict(type='str', required=True, choices=list(STAGES))},
                            supports_check_mode=True, no_log=True)
     try:
