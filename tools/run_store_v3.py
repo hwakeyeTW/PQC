@@ -665,6 +665,10 @@ def _verify_checkpoint(j, body, hid, rules, seal_sha, *, rules_raw=None):
 def _operation(fn):
     @wraps(fn)
     def run(self, *args, **kwargs):
+        # Native entries own failure handling; rejected inner calls must not
+        # poison an otherwise valid operation. Keep synthetic behavior.
+        if _native_pair(self._j['scope']):
+            return fn(self, *args, **kwargs)
         try:
             return fn(self, *args, **kwargs)
         except (CapacityError, evidence.V3CapacityError) as exc:
@@ -679,18 +683,39 @@ def _operation(fn):
     return m._public(run)
 
 
+class _NativeTransition:
+    """One validated mutation, installed only by its owning entry point.
+
+    A caller-created instance, phase, or callback is not authority. Freeze
+    the actual durable inputs and bind the next exact I/O request to the
+    writer, PID, operation, path and retained directory identities.
+    """
+    def __init__(self, writer, kind, checkpoints):
+        self.writer, self.kind, self.pid = writer, kind, os.getpid()
+        self.journal = m._seal(writer._j, MANIFEST_BYTES)
+        self.seals = {hid: cp.seal_sha for hid, cp in checkpoints.items()}
+        self.dirs = {(): _dir_signature(writer._fd, writer._device, mutable=True)}
+        with m._directory(writer._fd, ('checkpoints',), writer._device) as fd:
+            self.dirs[('checkpoints',)] = _dir_signature(fd, writer._device, mutable=True)
+        self.step = 'validate'
+        self.pending = self.inflight = None
+        self.started = False
+        self.hid = self.next_journal = self.checkpoint = None
+        self.check = self.final_check = None
+        self.result = self.manifest = self.artifacts = self.stage = self.plan = None
+        self.entry = self.capacity = None
+
+
 class Writer(m.RunWriter):
     def __init__(self, fd, lock, device, journal, *, recovery_guard=None):
         super().__init__(fd, lock, device, journal)
         self._cache = {}  # only validated, same-byte committed checkpoints
-        # Only the explicitly locked recovery entry supplies this guard.
         self._recovery_guard = recovery_guard
         self._recovery_checkpoints = None
         self._native_grant = None
-        self._native_phase = None
-        self._native_recovery = False
-        self._native_commit_check = None
-        self._native_final_check = None
+        self._native_transition = None
+        # Only recover() installs this under its actual exclusive lease.
+        self._native_recovery_guard = None
 
     def _require_native(self, *, finished=False):
         m.require(_native_pair(self._j['scope']) and type(self._native_grant) is _NativeGrant,
@@ -698,56 +723,120 @@ class Writer(m.RunWriter):
         self._native_grant.check(self, finished=finished)
         return self._native_grant.session
 
+    def _native_operation(self, phase):
+        # Explicitly close the previously callable phase-promotion entry.
+        raise m.StoreError('NATIVE_WRITER_AUTHORITY')
+
+    def _native_authorized(self, *kinds, step=None):
+        tx = self._native_transition
+        m.require(type(tx) is _NativeTransition and tx.writer is self and tx.pid == os.getpid()
+                  and (not kinds or tx.kind in kinds) and (step is None or tx.step == step)
+                  and self._fd is not None and not self._poisoned, 'NATIVE_WRITER_AUTHORITY')
+        if tx.kind in ('recover-prepared', 'recover-unprepared'):
+            m.require(self._native_grant is None and self._native_recovery_guard is not None,
+                      'NATIVE_WRITER_AUTHORITY')
+            self._native_recovery_guard()
+        else:
+            self._require_native(finished=tx.kind == 'finalize')
+        m.require(not m._exists(self._fd, 'run_manifest.json'), 'ALREADY_PUBLISHED')
+        m.require(m._seal(self._j, MANIFEST_BYTES) == tx.journal and
+                  m._read(self._fd, 'journal.json', self._device, MANIFEST_BYTES) == tx.journal,
+                  'FROZEN_SCOPE_MISMATCH')
+        return tx
+
     def _guard_mutation(self):
         if _native_pair(self._j['scope']):
-            if self._native_recovery:
-                m.require(self._recovery_guard is not None and self._native_phase == 'recover',
-                          'NATIVE_WRITER_AUTHORITY')
-                self._guard_recovery()
-            else:
-                m.require(self._native_phase in ('intent', 'record', 'finalize'), 'NATIVE_WRITER_AUTHORITY')
-                self._require_native(finished=self._native_phase == 'finalize')
-
-    @contextmanager
-    def _native_operation(self, phase):
-        self._require_native(finished=phase == 'finalize')
-        m.require(self._native_phase is None, 'NATIVE_WRITER_AUTHORITY')
-        self._native_phase = phase
-        try:
-            yield
-        except (bridge.BridgeError, KeyError, TypeError, IndexError, OverflowError, RecursionError):
-            self._poisoned = True
-            raise m.StoreError('INVALID_STORE_DATA') from None
-        finally:
-            self._native_phase = None
-            self._native_commit_check = None
-            self._native_final_check = None
+            self._native_authorized()
 
     def _guard_recovery(self):
         if self._recovery_guard is not None:
             self._recovery_guard()
             m.require(not m._exists(self._fd, 'run_manifest.json'), 'ALREADY_PUBLISHED')
 
+    def _native_path(self, tx, parts, parent):
+        m.require(tx is self._native_transition and type(parts) is tuple and parts in tx.dirs
+                  and type(parent) is int and parent >= 0, 'NATIVE_WRITER_AUTHORITY')
+        for i in range(len(parts)+1):
+            with m._directory(self._fd, parts[:i], self._device) as fd:
+                m.require(_dir_signature(fd, self._device, mutable=True) == tx.dirs.get(parts[:i]),
+                          'RUN_IDENTITY_CHANGED')
+        # Mismatched caller FD is not an underlying filesystem failure.
+        try:
+            identity = _dir_signature(parent, self._device, mutable=True)
+        except (OSError, m.StoreError, TypeError):
+            raise m.StoreError('NATIVE_WRITER_AUTHORITY') from None
+        m.require(identity == tx.dirs[parts], 'NATIVE_WRITER_AUTHORITY')
+
+    def _native_pins(self, tx):
+        for parts in tx.dirs:
+            with m._directory(self._fd, parts, self._device) as fd:
+                self._native_path(tx, parts, fd)
+
+    def _native_prefix(self, tx):
+        with m._directory(self._fd, ('checkpoints',), self._device) as fd:
+            self._native_path(tx, ('checkpoints',), fd)
+        checkpoints = self._checkpoints()
+        m.require({hid: cp.seal_sha for hid, cp in checkpoints.items()} == tx.seals,
+                  'CHECKPOINT_MISMATCH')
+        return checkpoints
+
     def _persist(self, parent, name, raw, *, guard=None, **kwargs):
-        self._guard_mutation()
-        if self._recovery_guard is not None or _native_pair(self._j['scope']):
+        if _native_pair(self._j['scope']):
+            tx = self._native_authorized(); req = tx.pending
+            # No caller-supplied guard or replacement mode grants authority.
+            m.require(req is not None and tx.inflight is None and guard is None and
+                      set(kwargs) <= {'replace_journal'} and type(raw) is bytes and
+                      type(kwargs.get('replace_journal', False)) is bool and
+                      (tx.step, name, raw, kwargs.get('replace_journal', False)) ==
+                      (req[0], req[2], req[3], req[4]), 'NATIVE_WRITER_AUTHORITY')
             def check():
-                self._guard_mutation()
-                if self._native_commit_check is not None: self._native_commit_check()
+                m.require(self._native_authorized() is tx and tx.pending is req and tx.inflight is req,
+                          'NATIVE_WRITER_AUTHORITY')
+                self._native_path(tx, req[1], parent)
+                if tx.kind in ('intent', 'record') or tx.step == 'capacity':
+                    self._native_prefix(tx)
+                if tx.kind in ('intent', 'record') and tx.step != 'capacity':
+                    tx.check()
+                if tx.step in ('staging', 'prepared'):
+                    with m._directory(self._fd, (tx.stage,), self._device) as fd:
+                        self._native_path(tx, (tx.stage,), fd)
+                if tx.step == 'prepared':
+                    self._native_prefix(tx); self._native_pins(tx)
+                    with m._directory(self._fd, (tx.stage,), self._device) as stage:
+                        self._replay(m._loads(tx.manifest, MANIFEST_BYTES), stage,
+                                     self._native_publication_result(tx))
+                if tx.step == 'marker':
+                    self._native_before_marker(tx)
+            tx.inflight = req
+            try:
+                check()  # Before even creating the temporary inode.
+                tx.started = True
+                m._write(parent, name, raw, self._device, before_publish=check, **kwargs)
+                tx.pending = None
+            finally:
+                tx.inflight = None
+            return
+        if self._recovery_guard is not None:
+            def check():
                 (self._guard_recovery if guard is None else guard)()
             check()
             kwargs['before_publish'] = check
         m._write(parent, name, raw, self._device, **kwargs)
 
-
     def close(self):
         if self._native_grant is not None and self._native_grant.writer is self:
             self._native_grant.revoked = True
+        self._native_transition = self._native_recovery_guard = None
         self._cache.clear()
         super().close()
 
     def _check(self, *, mutable=True):
-        self._guard_mutation()
+        # Legacy unbound RunWriter mutators call this virtual gate before
+        # direct module I/O. Deny even during a legitimate native transition.
+        m.require(not _native_pair(self._j['scope']), 'NATIVE_WRITER_AUTHORITY')
+        self._check_state(mutable=mutable)
+
+    def _check_state(self, *, mutable=True):
         m.require(self._fd is not None and not self._poisoned, 'WRITER_CLOSED_OR_FAILED')
         m._check_dir(self._fd, self._device)
         self._guard_recovery()
@@ -760,20 +849,35 @@ class Writer(m.RunWriter):
         _rules(self._fd, self._device, self._j['scope'])
 
     def _set_journal(self, j):
-        self._guard_mutation()
-        _journal(j, self.run_id)
-        self._persist(self._fd, 'journal.json', m._seal(j, MANIFEST_BYTES), replace_journal=True)
-        self._j = j
+        if _native_pair(self._j['scope']):
+            tx = self._native_authorized()
+            m.require(tx.step in ('intent', 'capacity') and tx.pending is not None and
+                      type(j) is dict, 'NATIVE_WRITER_AUTHORITY')
+            try: raw = m._seal(j, MANIFEST_BYTES)
+            except (m.StoreError, TypeError, ValueError):
+                raise m.StoreError('NATIVE_WRITER_AUTHORITY') from None
+            m.require(tx.next_journal == raw, 'NATIVE_WRITER_AUTHORITY')
+        else:
+            _journal(j, self.run_id)
+            raw = m._seal(j, MANIFEST_BYTES)
+        self._persist(self._fd, 'journal.json', raw, replace_journal=True)
+        self._j = m._unseal(raw, MANIFEST_BYTES) if _native_pair(self._j['scope']) else j
 
     def _capacity_failure(self, stage):
-        # Do not overwrite a prepared plan or a published marker. A failed
-        # journal fsync is not represented as a durable blocked stage.
-        self._guard_mutation()
-        self._poisoned = True
-        if self._fd is not None and not m._exists(self._fd, 'prepared.json') and not m._exists(self._fd, 'run_manifest.json'):
-            actual = _read_journal(self._fd, self._device, self.run_id)
-            m.require(m._same(actual, self._j), 'FROZEN_SCOPE_MISMATCH')
-            self._set_journal({**self._j, 'blocked_capacity_stage': stage})
+        native = _native_pair(self._j['scope'])
+        if native:
+            tx = self._native_authorized(step='capacity')
+            m.require(tx.capacity == stage and tx.pending is not None, 'NATIVE_WRITER_AUTHORITY')
+        else:
+            self._poisoned = True
+        # Do not overwrite a prepared plan or a published marker.
+        try:
+            if self._fd is not None and not m._exists(self._fd, 'prepared.json') and not m._exists(self._fd, 'run_manifest.json'):
+                actual = _read_journal(self._fd, self._device, self.run_id)
+                m.require(m._same(actual, self._j), 'FROZEN_SCOPE_MISMATCH')
+                self._set_journal({**self._j, 'blocked_capacity_stage': stage})
+        finally:
+            self._poisoned = True
 
     def _latest(self, checkpoints=()):
         return max([self._j['scope']['reserved_at'], *self._j['intent_times'].values(),
@@ -786,7 +890,10 @@ class Writer(m.RunWriter):
 
     @_operation
     def _write_intent(self, host_id):
-        self._guard_mutation()
+        if _native_pair(self._j['scope']):
+            tx = self._native_authorized('intent', step='intent')
+            m.require(type(host_id) is str and host_id == tx.hid and tx.pending is not None, 'NATIVE_WRITER_AUTHORITY')
+            return self._set_journal(m._unseal(tx.next_journal, MANIFEST_BYTES))
         self._check(); self._host(host_id)
         m.require(any(self._j['scope']['flags'][host_id].values()), 'NO_EXECUTABLE_COLLECTORS')
         m.require(host_id not in self._j['intents'], 'DUPLICATE_INTENT')
@@ -825,7 +932,12 @@ class Writer(m.RunWriter):
         self._write_checkpoint(hid, sealed, validated)
 
     def _write_checkpoint(self, hid, sealed, validated):
-        self._guard_mutation()
+        native = _native_pair(self._j['scope'])
+        if native:
+            tx = self._native_authorized('record', step='record')
+            m.require(type(hid) is str and hid == tx.hid and tx.pending is not None and type(sealed) is bytes
+                      and sealed == tx.pending[3] and validated is tx.checkpoint,
+                      'NATIVE_WRITER_AUTHORITY')
         s = self._j['scope']
         with m._directory(self._fd, ('checkpoints',), self._device) as d:
             name = hid + '.json'; m.require(not m._exists(d, name), 'TERMINAL_EXISTS')
@@ -838,8 +950,11 @@ class Writer(m.RunWriter):
                 try: size = m._stat_file(f, self._device).st_size
                 finally: os.close(f)
                 total = _checkpoint_budget(total, size)
-            self._persist(d, name, sealed, guard=lambda: _recheck_directory(
-                self._fd, 'checkpoints', d, self._device))
+            if native:
+                self._persist(d, name, sealed)
+            else:
+                self._persist(d, name, sealed, guard=lambda: _recheck_directory(
+                    self._fd, 'checkpoints', d, self._device))
         self._cache[hid] = validated
 
     def _checkpoints(self):
@@ -890,6 +1005,7 @@ class Writer(m.RunWriter):
         return self._prepare(result)
 
     def _native_next(self, session, target, checkpoints):
+        m.require(type(target) is str, 'NATIVE_WRITER_AUTHORITY')
         names = [h['target_id'] for h in sorted(self._j['scope']['hosts'], key=lambda h: h['target_id'])
                  if h['host_id'] in checkpoints]
         m.require(names == list(session.targets[:len(names)]) and len(names) < len(session.targets)
@@ -899,40 +1015,49 @@ class Writer(m.RunWriter):
     @m._public
     def _native_dispatch_intent(self, target_id):
         session = self._require_native()
-        with self._native_operation('intent'):
-            self._check(); checkpoints = self._checkpoints()
-            hid = self._native_next(session, target_id, checkpoints)
-            m.require(hid not in self._j['intents'], 'DUPLICATE_INTENT')
-            def check():
-                m.require(tuple(session.sealed) == session.targets[:len(checkpoints)]
-                          and _untouched(session, target_id) and session.pending is None and not session.accepted
-                          and session.plans[target_id] and not session.run_interrupted
-                          and not m._native_api()._remote_poisoned() and not m._native_api()._snapshot_poisoned()
-                          and not any(cp.native_row['facts']['cleanup_unconfirmed'] or
-                            cp.native_row['facts']['stop_reason'] in m._native_api()._FATAL for cp in checkpoints.values()),
-                          'NATIVE_INTENT_ORDER')
-            check()
-            self._native_commit_check = check
+        m.require(self._native_transition is None, 'NATIVE_WRITER_AUTHORITY')
+        self._check_state(); checkpoints = self._checkpoints()
+        hid = self._native_next(session, target_id, checkpoints)
+        m.require(hid not in self._j['intents'], 'DUPLICATE_INTENT')
+        def check():
+            m.require(tuple(session.sealed) == session.targets[:len(checkpoints)]
+                      and _untouched(session, target_id) and session.pending is None and not session.accepted
+                      and session.plans[target_id] and not session.run_interrupted
+                      and not m._native_api()._remote_poisoned() and not m._native_api()._snapshot_poisoned()
+                      and not any(cp.native_row['facts']['cleanup_unconfirmed'] or
+                        cp.native_row['facts']['stop_reason'] in m._native_api()._FATAL for cp in checkpoints.values()),
+                      'NATIVE_INTENT_ORDER')
+        check()
+        now = _clock(); _order(self._latest(checkpoints.values()), now)
+        j = {**self._j, 'intents': sorted([*self._j['intents'], hid]),
+             'intent_times': {**self._j['intent_times'], hid: now}}
+        _journal(j, self.run_id); _native_sequence(j, checkpoints)
+        tx = _NativeTransition(self, 'intent', checkpoints)
+        tx.hid, tx.check, tx.step = hid, check, 'intent'
+        tx.next_journal = m._seal(j, MANIFEST_BYTES)
+        tx.pending = (tx.step, (), 'journal.json', tx.next_journal, True)
+        self._native_transition = tx
+        try:
             self._write_intent(hid)
+        except BaseException:
+            if tx.started: self._poisoned = True
+            raise
+        finally:
+            self._native_transition = None
 
     @m._public
     def _native_record_host(self, target_id):
-        session = self._require_native()
-        with self._native_operation('record'):
-            self._check(); checkpoints = self._checkpoints()
-            hid = self._native_next(session, target_id, checkpoints)
-            m.require(tuple(session.sealed) == session.targets[:len(checkpoints)+1]
-                      and target_id in session.sealed, 'NATIVE_CHECKPOINT_ORDER')
-            self._record_native(session, target_id, hid, checkpoints)
-
-    @_operation
-    def _record_native(self, session, target, hid, checkpoints):
         from tools import native_transport as nt
-        self._guard_mutation()
-        row, digest = session.sealed[target]
+        session = self._require_native()
+        m.require(self._native_transition is None, 'NATIVE_WRITER_AUTHORITY')
+        self._check_state(); checkpoints = self._checkpoints()
+        hid = self._native_next(session, target_id, checkpoints)
+        m.require(tuple(session.sealed) == session.targets[:len(checkpoints)+1]
+                  and target_id in session.sealed, 'NATIVE_CHECKPOINT_ORDER')
+        row, digest = session.sealed[target_id]
         try:
-            m.require(nt._b1_sha(row['facts']) == digest and row['prefix']['records'] == session._records(target)
-                      and row['facts']['stages'] == session.stages[target], 'NATIVE_CHECKPOINT_MISMATCH')
+            m.require(nt._b1_sha(row['facts']) == digest and row['prefix']['records'] == session._records(target_id)
+                      and row['facts']['stages'] == session.stages[target_id], 'NATIVE_CHECKPOINT_MISMATCH')
         except m._native_api().Denied:
             raise m.StoreError('NATIVE_CHECKPOINT_MISMATCH') from None
         values = {NATIVE_PREFIX: row['prefix'], NATIVE_HOST_FACTS: row['facts'],
@@ -949,30 +1074,38 @@ class Writer(m.RunWriter):
                                 rules, m._digest(sealed), rules_raw=raw)
         m.require(m._same(cp.native_row, row, CHECKPOINT_BYTES), 'NATIVE_CHECKPOINT_MISMATCH')
         def check():
-            current, seal = session.sealed[target]
+            current, seal = session.sealed[target_id]
             m.require(current is row and seal == digest and nt._b1_sha(current['facts']) == digest
                       and m._same(current, cp.native_row, CHECKPOINT_BYTES)
-                      and current['prefix']['records'] == session._records(target)
-                      and current['facts']['stages'] == session.stages[target], 'NATIVE_CHECKPOINT_MISMATCH')
-        self._native_commit_check = check
-        _native_sequence(self._j, {**checkpoints, hid: cp})
-        self._write_checkpoint(hid, sealed, cp)
+                      and current['prefix']['records'] == session._records(target_id)
+                      and current['facts']['stages'] == session.stages[target_id], 'NATIVE_CHECKPOINT_MISMATCH')
+        check(); _native_sequence(self._j, {**checkpoints, hid: cp})
+        tx = _NativeTransition(self, 'record', checkpoints)
+        tx.hid, tx.checkpoint, tx.check, tx.step = hid, cp, check, 'record'
+        tx.pending = (tx.step, ('checkpoints',), hid+'.json', sealed, False)
+        self._native_transition = tx
+        try:
+            self._write_checkpoint(hid, sealed, cp)
+        except BaseException:
+            if tx.started: self._poisoned = True
+            raise
+        finally:
+            self._native_transition = None
+
+    def _record_native(self, *args, **kwargs):
+        # Caller-supplied session/checkpoints cannot install a transition.
+        raise m.StoreError('NATIVE_WRITER_AUTHORITY')
 
     @m._public
     def _native_finalize(self, result, rc):
         session = self._require_native(finished=True)
-        with self._native_operation('finalize'):
-            try:
-                return self._finalize_native(session, result, rc)
-            finally:
-                self._native_grant.revoked = True
-
-    @_operation
-    def _finalize_native(self, session, result, rc):
-        self._guard_mutation(); self._check(); checkpoints = self._checkpoints()
+        m.require(type(rc) is int and self._native_transition is None, 'NATIVE_WRITER_AUTHORITY')
+        self._check_state(); checkpoints = self._checkpoints()
         try:
             session.validate(result, rc)
-        except m._native_api().Denied:
+        except (m._native_api().Denied, bridge.BridgeError, evidence.EvidenceError,
+                KeyError, TypeError, IndexError, ValueError, OverflowError, RecursionError):
+            # Malformed caller results are not an authorized capacity failure.
             raise m.StoreError('NATIVE_CHECKPOINT_MISMATCH') from None
         rows = _native_sequence(self._j, checkpoints)
         m.require(len(rows) == len(session.targets) and all(m._same(cp, row, CHECKPOINT_BYTES)
@@ -981,29 +1114,73 @@ class Writer(m.RunWriter):
         run = result['run_facts']; now = _clock()
         run_raw = bridge.wire_bytes(run)
         batch_raw = m._json_bytes(result['manifest'])
-        derived = self._derive(checkpoints, recovery=False, recorded=now, finished=run['finished_at'],
-                batch_raw=batch_raw, batch_rc=rc, native_run_raw=run_raw)
         def check():
             try:
                 session.validate(result, rc)
-            except m._native_api().Denied:
+            except (m._native_api().Denied, bridge.BridgeError, evidence.EvidenceError,
+                    KeyError, TypeError, IndexError, ValueError, OverflowError, RecursionError):
                 raise m.StoreError('NATIVE_CHECKPOINT_MISMATCH') from None
             m.require(bridge.wire_bytes(result['run_facts']) == run_raw and m._json_bytes(result['manifest']) == batch_raw
                       and all(m._same(cp, row, CHECKPOINT_BYTES) and m._same(row, session.sealed[n][0], CHECKPOINT_BYTES)
                               for n, cp, row in zip(session.targets, rows, result['hosts'])), 'NATIVE_CHECKPOINT_MISMATCH')
-        self._native_final_check = check
-        return self._prepare(derived)
+        check()
+        tx = _NativeTransition(self, 'finalize', checkpoints)
+        tx.final_check = check
+        self._native_transition = tx
+        done = False
+        try:
+            derived = self._derive(checkpoints, recovery=False, recorded=now, finished=run['finished_at'],
+                    batch_raw=batch_raw, batch_rc=rc, native_run_raw=run_raw)
+            tx.result = derived
+            tx.manifest = m._json_bytes(derived.manifest, MANIFEST_BYTES)
+            tx.artifacts = MappingProxyType(dict(derived.artifacts))
+            tx.step = 'prepare'
+            published = self._prepare(derived)
+            done = True
+            return published
+        except (CapacityError, evidence.V3CapacityError) as exc:
+            # Only a real failure of this validated operation can derive a
+            # blocked journal; bare _capacity_failure calls remain closed.
+            if not m._exists(self._fd, 'prepared.json') and not m._exists(self._fd, 'run_manifest.json'):
+                tx.step, tx.capacity = 'capacity', exc.stage
+                tx.next_journal = m._seal({**self._j, 'blocked_capacity_stage': exc.stage}, MANIFEST_BYTES)
+                tx.pending = (tx.step, (), 'journal.json', tx.next_journal, True)
+                self._capacity_failure(exc.stage)
+            self._poisoned = True
+            raise CapacityError(exc.stage) from None
+        except (bridge.BridgeError, KeyError, TypeError, IndexError, OverflowError, RecursionError):
+            if tx.started: self._poisoned = True
+            raise m.StoreError('INVALID_STORE_DATA') from None
+        except BaseException:
+            if tx.started: self._poisoned = True
+            raise
+        finally:
+            if done or tx.started or self._poisoned: self._native_grant.revoked = True
+            self._native_transition = None
+
+    def _finalize_native(self, *args, **kwargs):
+        raise m.StoreError('NATIVE_WRITER_AUTHORITY')
 
     @_operation
     def _recover_unprepared(self):
-        self._guard_mutation()
-        self._check(mutable=False); m.require(not m._exists(self._fd, 'prepared.json'), 'PUBLICATION_PREPARED')
-        # Reject a foreign/unsafe root namespace before deriving or staging
-        # anything. Unprepared recovery cannot adopt existing core slots.
-        _check_index(self._fd, self._device, {}, None, final_only=False, native=_native_pair(self._j['scope']))
-        checkpoints = self._checkpoints(); now = _clock(); _order(self._latest(checkpoints.values()), now)
+        native = _native_pair(self._j['scope'])
+        if native:
+            tx = self._native_authorized('recover-unprepared', step='validate')
+            self._check_state(mutable=False)
+        else:
+            self._check(mutable=False)
+        m.require(not m._exists(self._fd, 'prepared.json'), 'PUBLICATION_PREPARED')
+        # Unprepared recovery cannot adopt existing core slots.
+        _check_index(self._fd, self._device, {}, None, final_only=False, native=native)
+        checkpoints = self._native_prefix(tx) if native else self._checkpoints()
+        now = _clock(); _order(self._latest(checkpoints.values()), now)
         result = self._derive(checkpoints, recovery=True, recorded=now, finished=None,
                               batch_raw=None, batch_rc=None)
+        if native:
+            tx.result = result
+            tx.manifest = m._json_bytes(result.manifest, MANIFEST_BYTES)
+            tx.artifacts = MappingProxyType(dict(result.artifacts))
+            tx.step = 'prepare'
         return self._prepare(result)
 
     def _derive(self, checkpoints, *, recovery, recorded, finished, batch_raw, batch_rc, native_run_raw=None):
@@ -1126,9 +1303,10 @@ class Writer(m.RunWriter):
     def _prepare(self, result):
         # The RunStore's no-replace transaction: stage complete core, then
         # durable immutable plan, then move slots, then publish last marker.
-        self._guard_mutation()
-        self._check(mutable=False)
         native = _native_pair(self._j['scope'])
+        if native:
+            return self._prepare_native(result)
+        self._check(mutable=False)
         m.require(not m._exists(self._fd, 'prepared.json') and
                   not any(m._exists(self._fd, name) for name, _ in _files(native).values()) and
                   not m._exists(self._fd, 'details'), 'UNPREPARED_CORE_ARTIFACT')
@@ -1156,6 +1334,145 @@ class Writer(m.RunWriter):
             return self._resume(verified=result)
         finally:
             os.close(fd)
+
+    def _native_publication_result(self, tx):
+        m.require(tx is self._native_transition and tx.result is not None, 'NATIVE_WRITER_AUTHORITY')
+        try:
+            actual = m._json_bytes(tx.result.manifest, MANIFEST_BYTES)
+        except (m.StoreError, TypeError, ValueError, RecursionError, OverflowError):
+            raise m.StoreError('NATIVE_WRITER_AUTHORITY') from None
+        m.require(tx.manifest == actual and tx.result.artifacts == tx.artifacts,
+                  'NATIVE_WRITER_AUTHORITY')
+        return tx.result
+
+    @contextmanager
+    def _native_slot_directory(self, parts, *, staged, create=False):
+        tx = self._native_authorized('finalize', 'recover-unprepared', 'recover-prepared')
+        m.require(tx.step in ('staging', 'moving') and tx.entry is not None and
+                  type(parts) is tuple and parts == tx.entry[:-1] and type(staged) is bool and
+                  type(create) is bool and (staged if tx.step == 'staging' else not (staged and create)),
+                  'NATIVE_WRITER_AUTHORITY')
+        components = ((tx.stage,) if staged else ()) + parts
+        fd = os.dup(self._fd)
+        try:
+            for i, name in enumerate(components):
+                prefix = components[:i+1]
+                self._native_authorized()
+                self._native_path(tx, prefix[:-1], fd)
+                try:
+                    nxt = m._open_dir(fd, name, self._device)
+                except FileNotFoundError:
+                    m.require(create and prefix not in tx.dirs and prefix != (tx.stage,),
+                              'RUN_IDENTITY_CHANGED')
+                    tx.started = True
+                    nxt = m._mkdir(fd, name, self._device)
+                try:
+                    identity = _dir_signature(nxt, self._device, mutable=True)
+                    m.require(tx.dirs.get(prefix, identity) == identity, 'RUN_IDENTITY_CHANGED')
+                    tx.dirs[prefix] = identity
+                except BaseException:
+                    os.close(nxt)
+                    raise
+                os.close(fd); fd = nxt
+            self._native_path(tx, components, fd)
+            yield fd
+        finally:
+            os.close(fd)
+
+    def _prepare_native(self, result):
+        tx = self._native_authorized('finalize', 'recover-unprepared', step='prepare')
+        m.require(tx.plan is None and tx.stage is None and result is tx.result
+                  and self._native_publication_result(tx) is result,
+                  'NATIVE_WRITER_AUTHORITY')
+        self._check_state(mutable=False); self._native_prefix(tx)
+        m.require(not m._exists(self._fd, 'prepared.json') and
+                  not any(m._exists(self._fd, name) for name, _ in _files(True).values()) and
+                  not m._exists(self._fd, 'details'), 'UNPREPARED_CORE_ARTIFACT')
+        _check_index(self._fd, self._device, {}, None, final_only=False, native=True)
+        stages = [n for n in m._entries(self._fd, m.MAX_SLOTS) if n.startswith('.stage-')]
+        m.require(len(stages) < m.MAX_STAGES, 'RECOVERY_STAGE_LIMIT')
+        manifest = m._loads(tx.manifest, MANIFEST_BYTES)
+        entries = _manifest(manifest, self._j); _entry_metadata(manifest, entries)
+        m.require(set(entries) == set(tx.artifacts) and all(len(tx.artifacts[path]) == entry['size']
+                  and m._digest(tx.artifacts[path]) == entry['sha256'] for path, entry in entries.items()),
+                  'ARTIFACT_CHANGED')
+        # Fix the entire sealed plan before the first stage mkdir. All nested
+        # writes and moves use only its closed paths and immutable bytes.
+        tx.stage = '.stage-' + secrets.token_hex(16)
+        tx.plan = m._seal(dict(prepared_version=VERSION, stage=tx.stage, manifest=manifest), MANIFEST_BYTES)
+        self._native_authorized(step='prepare'); self._native_path(tx, (), self._fd)
+        if tx.kind == 'finalize': tx.final_check()
+        tx.step = 'staging'; tx.started = True
+        fd = m._mkdir(self._fd, tx.stage, self._device)
+        try:
+            tx.dirs[(tx.stage,)] = _dir_signature(fd, self._device, mutable=True)
+            for entry in manifest['artifacts']:
+                parts, _ = _slot(entry['kind'], entry['host_id'], entry['slot'], native=True)
+                tx.entry = parts
+                tx.pending = (tx.step, (tx.stage,)+parts[:-1], parts[-1], tx.artifacts[entry['path']], False)
+                with self._native_slot_directory(parts[:-1], staged=True, create=True) as dest:
+                    self._persist(dest, parts[-1], tx.artifacts[entry['path']])
+            tx.entry = None; tx.step = 'prepared'
+            self._native_path(tx, (tx.stage,), fd)
+            tx.pending = (tx.step, (), 'prepared.json', tx.plan, False)
+            self._persist(self._fd, 'prepared.json', tx.plan)
+            tx.step = 'resume'
+            return self._resume()
+        finally:
+            os.close(fd)
+
+    def _native_before_marker(self, tx):
+        m.require(self._native_authorized(step='marker') is tx and tx.plan is not None,
+                  'NATIVE_WRITER_AUTHORITY')
+        self._check_state(mutable=False); self._native_prefix(tx)
+        m.require(m._read(self._fd, 'prepared.json', self._device, MANIFEST_BYTES) == tx.plan,
+                  'MANIFEST_MISMATCH')
+        result = self._native_publication_result(tx)
+        # Live publication has a mandatory original finished-session check;
+        # exclusive recovery uses the actual sealed plan and replay instead.
+        if tx.kind == 'finalize':
+            m.require(tx.final_check is not None, 'NATIVE_WRITER_AUTHORITY')
+            tx.final_check()
+        with m._directory(self._fd, (tx.stage,), self._device) as stage:
+            self._native_path(tx, (tx.stage,), stage)
+            self._replay(result.manifest, None, result)
+            _check_published_stage(self._fd, self._device, result.manifest, self._j, stage)
+            self._native_path(tx, (tx.stage,), stage)
+        self._native_pins(tx)
+        self._native_authorized(step='marker')
+
+    def _resume_native(self):
+        tx = self._native_authorized('finalize', 'recover-unprepared', 'recover-prepared', step='resume')
+        self._check_state(mutable=False); self._native_prefix(tx)
+        m.require(m._read(self._fd, 'prepared.json', self._device, MANIFEST_BYTES) == tx.plan,
+                  'MANIFEST_MISMATCH')
+        result = self._native_publication_result(tx)
+        manifest = m._loads(tx.manifest, MANIFEST_BYTES)
+        with m._directory(self._fd, (tx.stage,), self._device) as stage:
+            self._native_path(tx, (tx.stage,), stage)
+            self._replay(manifest, stage, result)
+            tx.step = 'moving'
+            for entry in manifest['artifacts']:
+                parts, cap = _slot(entry['kind'], entry['host_id'], entry['slot'], native=True)
+                tx.entry = parts
+                with self._native_slot_directory(parts[:-1], staged=True) as src:
+                    with self._native_slot_directory(parts[:-1], staged=False, create=True) as dest:
+                        self._native_authorized(step='moving')
+                        self._native_path(tx, (tx.stage,)+parts[:-1], src)
+                        self._native_path(tx, parts[:-1], dest)
+                        final = m._exists(dest, parts[-1])
+                        m.require(final != m._exists(src, parts[-1]), 'INCOMPLETE_PREPARED_ARTIFACT')
+                        m.require(m._read(dest if final else src, parts[-1], self._device, cap, entry['size'])
+                                  == tx.artifacts[entry['path']], 'ARTIFACT_CHANGED')
+                        tx.started = True
+                        if not final:
+                            m._rename_noreplace(src, parts[-1], dest, parts[-1])
+                        m._sync(dest); m._sync(src)
+            tx.entry = None; tx.step = 'marker'
+            tx.pending = (tx.step, (), 'run_manifest.json', tx.manifest, False)
+            self._persist(self._fd, 'run_manifest.json', tx.manifest)
+            tx.step = 'done'
+            return result
 
     def _plan(self):
         return _parse_plan(m._read(self._fd, 'prepared.json', self._device, MANIFEST_BYTES), self._j)
@@ -1190,9 +1507,12 @@ class Writer(m.RunWriter):
 
     @_operation
     def _resume(self, verified=None):
-        self._guard_mutation()
+        native = _native_pair(self._j['scope'])
+        if native:
+            m.require(verified is None, 'NATIVE_WRITER_AUTHORITY')
+            return self._resume_native()
         self._check(mutable=False)
-        p = self._plan(); manifest = p['manifest']; native = _native_pair(self._j['scope'])
+        p = self._plan(); manifest = p['manifest']
         with m._directory(self._fd, (p['stage'],), self._device) as stage:
             def guard_stage():
                 self._guard_mutation()
@@ -1223,7 +1543,6 @@ class Writer(m.RunWriter):
                     self._check(mutable=False)
                     m.require(m._same(self._plan(), p), 'MANIFEST_MISMATCH')
                     self._checkpoints()
-                    if self._native_final_check is not None: self._native_final_check()
                     self._replay(manifest, None, result)
                     _check_published_stage(self._fd, self._device, manifest, self._j, stage)
                     guard_stage()
@@ -1598,10 +1917,66 @@ def recover(store, run_id):
         try:
             j = _read_journal(fd, store._device, run_id)
             with Writer(os.dup(fd), os.dup(lock), store._device, j, recovery_guard=recheck) as writer:
-                if _native_pair(j['scope']):
-                    writer._native_recovery = True
-                    writer._native_phase = 'recover'
-                return writer._resume() if m._exists(fd, 'prepared.json') else writer._recover_unprepared()
+                prepared = m._exists(fd, 'prepared.json')
+                if not _native_pair(j['scope']):
+                    return writer._resume() if prepared else writer._recover_unprepared()
+                # A duck-typed caller context is not RunStore's exclusive lease.
+                m.require(type(store) is m.RunStore, 'NATIVE_WRITER_AUTHORITY')
+                pid = os.getpid()
+                run_identity = _dir_signature(fd, store._device, mutable=True)
+                lock_stat = m._stat_file(lock, store._device)
+                lock_identity = (lock_stat.st_dev, lock_stat.st_ino)
+                def recovery_authority():
+                    m.require(os.getpid() == pid and writer._fd is not None and writer.run_id == run_id,
+                              'NATIVE_WRITER_AUTHORITY')
+                    recheck()
+                    own_lock = m._stat_file(writer._lock, store._device)
+                    m.require(_dir_signature(writer._fd, store._device, mutable=True) == run_identity and
+                              (own_lock.st_dev, own_lock.st_ino) == lock_identity and
+                              not m._exists(writer._fd, 'run_manifest.json'), 'RUN_IDENTITY_CHANGED')
+                recovery_authority()
+                writer._check_state(mutable=False)
+                checkpoints = writer._checkpoints()
+                tx = _NativeTransition(writer, 'recover-prepared' if prepared else 'recover-unprepared', checkpoints)
+                writer._native_recovery_guard = recovery_authority
+                writer._native_transition = tx
+                try:
+                    if not prepared:
+                        return writer._recover_unprepared()
+                    # Reconstruct from the actual sealed plan and actual
+                    # artifacts/checkpoints, never a caller's verified result.
+                    tx.plan = m._read(fd, 'prepared.json', store._device, MANIFEST_BYTES)
+                    p = _parse_plan(tx.plan, j); tx.stage = p['stage']
+                    with m._directory(fd, (tx.stage,), store._device) as stage:
+                        tx.dirs[(tx.stage,)] = _dir_signature(stage, store._device, mutable=True)
+                        entries = _manifest(p['manifest'], j)
+                        for entry in entries.values():
+                            parts, _ = _slot(entry['kind'], entry['host_id'], entry['slot'], native=True)
+                            for base in ((), (tx.stage,)):
+                                for i in range(1, len(parts)):
+                                    path = base + parts[:i]
+                                    if path in tx.dirs: continue
+                                    try:
+                                        with m._directory(fd, path, store._device) as d:
+                                            tx.dirs[path] = _dir_signature(d, store._device, mutable=True)
+                                    except FileNotFoundError:
+                                        break
+                        result = writer._replay(p['manifest'], stage)
+                        writer._native_pins(tx)
+                    tx.result = result
+                    tx.manifest = m._json_bytes(result.manifest, MANIFEST_BYTES)
+                    tx.artifacts = MappingProxyType(dict(result.artifacts))
+                    tx.step = 'resume'
+                    return writer._resume()
+                except (CapacityError, evidence.V3CapacityError) as exc:
+                    if not m._exists(fd, 'prepared.json') and not m._exists(fd, 'run_manifest.json'):
+                        tx.step, tx.capacity = 'capacity', exc.stage
+                        tx.next_journal = m._seal({**writer._j, 'blocked_capacity_stage': exc.stage}, MANIFEST_BYTES)
+                        tx.pending = (tx.step, (), 'journal.json', tx.next_journal, True)
+                        writer._capacity_failure(exc.stage)
+                    raise CapacityError(exc.stage) from None
+                finally:
+                    writer._native_transition = writer._native_recovery_guard = None
         except FileNotFoundError:
             raise m.StoreError('INCOMPLETE_RUN') from None
         except (bridge.BridgeError, KeyError, TypeError, IndexError, OverflowError, RecursionError):

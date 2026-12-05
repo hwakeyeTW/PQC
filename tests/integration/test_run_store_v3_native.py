@@ -1001,3 +1001,80 @@ def test_native_store_b2b_schema_and_caps(native_store_b2b_run):
     assert not run_catalog._v3_header(published.manifest,result['run_id'],v3,v2)
     with pytest.raises(store.StoreError):run_catalog._admitted_entries(published.manifest,result['run_id'])
     with pytest.raises(store.StoreError):s._begin_native_v3(session=published)
+
+
+@pytest.mark.parametrize('mode', ['prepared', 'unprepared'])
+def test_native_store_b2b_r1_exclusive_recovery(native, monkeypatch, root, mode):
+    import os
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from tools import native_transport as nt
+    with store.RunStore(root) as s:
+        state = tb._b2b_store_hooks(monkeypatch, s, fault=mode)
+        try:
+            tb.test_native_transport_b1_multi_host_terminal(native, monkeypatch, 'normal')
+            w = state['writer']; run = root/w.run_id; rid = w.run_id
+            before = tb._b2b_r1_namespace(run)
+            with v3.Writer(os.dup(w._fd), os.dup(w._lock), w._device, w._j,
+                           recovery_guard=lambda: None) as reader:
+                for call in (lambda: reader._recover_unprepared(), lambda: reader._prepare(None),
+                             lambda: reader._resume(), lambda: reader._resume(verified=object()),
+                             lambda: reader._persist(reader._fd, 'run_manifest.json', b'{}'),
+                             lambda: reader._capacity_failure('RAW_EVIDENCE')):
+                    with pytest.raises(store.StoreError): call()
+                    assert tb._b2b_r1_namespace(run) == before
+                @contextmanager
+                def borrowed(run_id, *, shared):
+                    assert run_id == rid and shared is False
+                    yield reader._fd, reader._lock, lambda: None
+                # Merely exposing the shape of the actual lock context is
+                # not exclusive RunStore recovery authority.
+                fake = SimpleNamespace(_device=reader._device, _locked_v3_run=borrowed)
+                with pytest.raises(store.StoreError, match='NATIVE_WRITER_AUTHORITY'):
+                    v3.recover(fake, rid)
+                assert tb._b2b_r1_namespace(run) == before
+            for call in (lambda: w._recover_unprepared(), lambda: w._resume(),
+                         lambda: w._prepare(None), lambda: w._capacity_failure('RAW_EVIDENCE')):
+                with pytest.raises(store.StoreError): call()
+                assert tb._b2b_r1_namespace(run) == before
+        finally:
+            if 'writer' in state: state['writer'].close()
+        assert nt._B1_ACTIVE.get() is None
+        resume, persist = v3.Writer._resume, v3.Writer._persist
+        seen = set()
+        def reject(call):
+            original = tb._b2b_r1_namespace(run)
+            with pytest.raises(store.StoreError): call()
+            assert tb._b2b_r1_namespace(run) == original
+        def resuming(writer, verified=None):
+            tx = writer._native_transition
+            assert tx.kind == 'recover-'+mode and writer._native_grant is None
+            reject(lambda: resume(writer, verified=tx.result))
+            reject(lambda: writer._recover_unprepared())
+            reject(lambda: writer._prepare(tx.result))
+            seen.add('resume')
+            return resume(writer, verified=verified)
+        def persisting(writer, fd, name, raw, **kw):
+            tx = writer._native_transition
+            if tx.step not in seen:
+                reject(lambda: persist(writer, fd, name, raw+b'\n', **kw))
+                reject(lambda: persist(writer, fd, 'unexpected.json', raw, **kw))
+                reject(lambda: persist(writer, fd, name, raw, guard=lambda: None, **kw))
+                seen.add(tx.step)
+            return persist(writer, fd, name, raw, **kw)
+        with monkeypatch.context() as mp:
+            mp.setattr(v3.Writer, '_resume', resuming)
+            mp.setattr(v3.Writer, '_persist', persisting)
+            recovered = s.recover_v3(rid)
+        assert {'resume','marker'} <= seen
+        assert recovered == s.open_v3(rid)
+        assert tb._b2b_r1_namespace(run/'checkpoints') == {
+            key[len('checkpoints/'):]: value for key, value in before.items()
+            if key.startswith('checkpoints/')}
+        if mode == 'prepared':
+            assert recovered.manifest == store._unseal((run/'prepared.json').read_bytes(),v3.MANIFEST_BYTES)['manifest']
+            assert recovered.manifest['batch_rc'] == state['rc']
+        else:
+            assert recovered.manifest['finished_at'] is None and recovered.manifest['batch_rc'] is None
+            assert 'native-run-facts.json' not in recovered.artifacts
+        with pytest.raises(store.StoreError): s.recover_v3(rid)

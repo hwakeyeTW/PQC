@@ -5631,3 +5631,184 @@ def test_native_transport_b2b_selected_later(native, monkeypatch, tmp_path, mode
 
 def test_native_transport_b2b_public_deny(native):
     test_no_public_live_contract(native)
+
+
+def _b2b_r1_namespace(path):
+    """Include empty directories and modes, not just existing file bytes."""
+    import stat
+    return {str(p.relative_to(path)): (stat.S_IMODE(p.stat().st_mode),
+            None if p.is_dir() else p.read_bytes()) for p in path.rglob('*')}
+
+
+def test_native_transport_b2b_r1_operation_authority(native, monkeypatch, tmp_path):
+    import copy
+    from tools import run_store as rs, run_store_v3 as v3
+    root = tmp_path/'native-transition'; root.mkdir(mode=0o700)
+    seen = set()
+    with rs.RunStore(root) as store:
+        state = _b2b_store_hooks(monkeypatch, store)
+        dispatch, intent, checkpoint = (v3.Writer._native_dispatch_intent,
+                    v3.Writer._write_intent, v3.Writer._write_checkpoint)
+        persist, prepare, finalize, write = (v3.Writer._persist, v3.Writer._prepare,
+                    v3.Writer._native_finalize, rs._write)
+        directory = v3.Writer._native_slot_directory
+        def reject(w, call):
+            before = _b2b_r1_namespace(root/w.run_id)
+            with pytest.raises(rs.StoreError): call()
+            assert _b2b_r1_namespace(root/w.run_id) == before
+            assert not w._poisoned and not w._native_grant.revoked
+        def other(w, hid):
+            return next(h['host_id'] for h in w.scope['hosts'] if h['host_id'] != hid)
+        def legacy(w, hid):
+            for call in (lambda: rs.RunWriter.dispatch_intent(w, hid),
+                         lambda: rs.RunWriter.record_host(w, {}, attempted=True),
+                         lambda: rs.RunWriter.finalize(w, {}),
+                         lambda: rs.RunWriter._recover_unprepared(w),
+                         lambda: rs.RunWriter._prepare(w, None),
+                         lambda: rs.RunWriter._resume(w),
+                         lambda: w._recover_unprepared(), lambda: w._prepare(None),
+                         lambda: w._resume(), lambda: w._capacity_failure('RAW_EVIDENCE'),
+                         lambda: w._persist(w._fd, 'run_manifest.json', b'{}')):
+                reject(w, call)
+        def dispatching(w, target):
+            if target == A:
+                assert w._native_grant.session.targets == (A, B)
+                hid = next(h['host_id'] for h in w.scope['hosts'] if h['target_id'] == B)
+                def original_h_path():
+                    with w._native_operation('intent'):
+                        intent(w, hid)
+                reject(w, original_h_path)
+                reject(w, lambda: intent(w, hid))
+                reject(w, lambda: checkpoint(w, hid, b'{}', None))
+                legacy(w, hid); seen.add('H-path-denied')
+            return dispatch(w, target)
+        def intenting(w, hid):
+            if 'intent' not in seen:
+                bad = other(w, hid)
+                reject(w, lambda: intent(w, bad))
+                j = copy.deepcopy(w._j)
+                j['intents'] = [bad]; j['intent_times'] = {bad: j['scope']['reserved_at']}
+                reject(w, lambda: w._set_journal(j))
+                reject(w, lambda: checkpoint(w, bad, b'{}', None))
+                legacy(w, bad); seen.add('intent')
+            return intent(w, hid)
+        def recording(w, hid, sealed, validated):
+            if 'record' not in seen:
+                reject(w, lambda: checkpoint(w, other(w, hid), sealed, validated))
+                reject(w, lambda: checkpoint(w, hid, sealed+b'\n', validated))
+                alternate = rs._unseal(sealed, v3.CHECKPOINT_BYTES)
+                alternate['checkpoint_recorded_at'] = '2026-01-01T00:00:00Z'
+                reject(w, lambda: checkpoint(w, hid, rs._seal(alternate, v3.CHECKPOINT_BYTES), validated))
+                reject(w, lambda: checkpoint(w, hid, sealed, None))
+                reject(w, lambda: intent(w, hid)); legacy(w, hid); seen.add('record')
+            return checkpoint(w, hid, sealed, validated)
+        def persisting(w, fd, name, raw, **kw):
+            tx = w._native_transition
+            if tx is not None and 'persist-'+tx.step not in seen:
+                reject(w, lambda: persist(w, fd, name, raw+b'\n', **kw))
+                reject(w, lambda: persist(w, fd, 'unexpected.json', raw, **kw))
+                reject(w, lambda: persist(w, fd, name, raw, guard=lambda: None, **kw))
+                if fd != w._fd:
+                    reject(w, lambda: persist(w, w._fd, name, raw, **kw))
+                seen.add('persist-'+tx.step)
+            return persist(w, fd, name, raw, **kw)
+        def slot_directory(w, parts, *, staged, create=False):
+            step = 'directory-'+w._native_transition.step
+            if step not in seen:
+                def wrong_path():
+                    with directory(w, ('unexpected',), staged=staged, create=True): pass
+                reject(w, wrong_path)
+                reject(w, lambda: persist(w, w._fd, 'run_manifest.json', b'{}'))
+                seen.add(step)
+            return directory(w, parts, staged=staged, create=create)
+        def preparing(w, result):
+            if result is None or w._native_transition is None or w._native_transition.step != 'prepare':
+                return prepare(w, result)
+            reject(w, lambda: prepare(w, result._replace(artifacts=dict(result.artifacts))))
+            bad = dict(result.artifacts); bad[next(iter(bad))] = b'wrong'
+            reject(w, lambda: prepare(w, result._replace(artifacts=bad)))
+            reject(w, lambda: w._resume(verified=result))
+            reject(w, lambda: w._recover_unprepared())
+            seen.add('wrong-result')
+            return prepare(w, result)
+        def finalizing(w, result, rc):
+            altered = copy.deepcopy(result); altered['run_facts']['finished_at'] = '2020-01-01T00:00:00Z'
+            reject(w, lambda: finalize(w, altered, rc))
+            reject(w, lambda: finalize(w, result, False))
+            seen.add('wrong-finish')
+            return finalize(w, result, rc)
+        def writing(fd, name, raw, device, **kw):
+            w = state.get('writer'); tx = w._native_transition if w else None
+            if tx is not None and tx.pending is not None and 'before_publish' in kw:
+                step = 'commit-'+tx.step
+                if step not in seen:
+                    check = kw['before_publish']; replacement = kw.get('replace_journal', False)
+                    def guarded():
+                        # The actual temporary inode is already durable here.
+                        # Even an exact replay of the in-flight write must fail.
+                        reject(w, lambda: persist(w, fd, name, raw, replace_journal=replacement))
+                        reject(w, lambda: persist(w, fd, name, raw+b'\n', replace_journal=replacement))
+                        reject(w, lambda: persist(w, fd, 'unexpected.json', raw))
+                        seen.add(step); check()
+                    kw['before_publish'] = guarded
+            return write(fd, name, raw, device, **kw)
+        for name, fn in (('_native_dispatch_intent', dispatching), ('_write_intent', intenting),
+                         ('_write_checkpoint', recording), ('_persist', persisting),
+                         ('_native_slot_directory', slot_directory),
+                         ('_prepare', preparing), ('_native_finalize', finalizing)):
+            monkeypatch.setattr(v3.Writer, name, fn)
+        monkeypatch.setattr(rs, '_write', writing)
+        try:
+            test_native_transport_b1_multi_host_terminal(native, monkeypatch, 'normal')
+            state['writer'].close()
+            assert state['published'] == store.open_v3(state['result']['run_id'])
+            assert {'directory-staging','directory-moving','H-path-denied','intent','record','wrong-finish','wrong-result',
+                    'persist-intent','persist-record','persist-staging','persist-prepared','persist-marker','commit-intent','commit-record',
+                    'commit-staging','commit-prepared','commit-marker'} <= seen
+        finally:
+            if 'writer' in state: state['writer'].close()
+
+
+def test_native_transport_b2b_r1_mandatory_marker_validation(native, monkeypatch, tmp_path):
+    from tools import native_transport as nt, run_store as rs, run_store_v3 as v3
+    root = tmp_path/'native-final-validation'; root.mkdir(mode=0o700)
+    with rs.RunStore(root) as store:
+        state = _b2b_store_hooks(monkeypatch, store)
+        validate, write, finalize = nt._B1Session.validate, rs._write, v3.Writer._native_finalize
+        boundary = False; checks = []
+        def validating(session, result, rc):
+            if boundary:
+                checks.append(True)
+                return validate(session, result, rc+1)
+            return validate(session, result, rc)
+        def writing(fd, name, raw, device, **kw):
+            if name == 'run_manifest.json':
+                original = kw['before_publish']
+                def interrupted():
+                    nonlocal boundary
+                    boundary = True
+                    try: original()
+                    finally: boundary = False
+                kw['before_publish'] = interrupted
+            return write(fd, name, raw, device, **kw)
+        def finalizing(w, result, rc):
+            # Real finish, both durable checkpoints; inject a wrong RC into
+            # actual B1 validation only at the real marker commit boundary.
+            with monkeypatch.context() as mp:
+                mp.setattr(nt._B1Session, 'validate', validating)
+                mp.setattr(rs, '_write', writing)
+                with pytest.raises(rs.StoreError, match='NATIVE_CHECKPOINT_MISMATCH'):
+                    finalize(w, result, rc)
+            assert checks and not (root/w.run_id/'run_manifest.json').exists()
+            assert (root/w.run_id/'prepared.json').is_file()
+        monkeypatch.setattr(v3.Writer, '_native_finalize', finalizing)
+        try:
+            test_native_transport_b1_multi_host_terminal(native, monkeypatch, 'normal')
+        finally:
+            if 'writer' in state: state['writer'].close()
+        rid = state['result']['run_id']; run = root/rid
+        checkpoints = _b2b_r1_namespace(run/'checkpoints')
+        plan = rs._unseal((run/'prepared.json').read_bytes(), v3.MANIFEST_BYTES)
+        recovered = store.recover_v3(rid)
+        assert recovered == store.open_v3(rid) and recovered.manifest == plan['manifest']
+        assert _b2b_r1_namespace(run/'checkpoints') == checkpoints
