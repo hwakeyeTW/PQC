@@ -324,7 +324,7 @@ class _Projection:
             else:
                 from tools import run_store_v3 as v3
                 key = (row['kind'], row['host_id'], row['slot'])
-                parts, _ = v3._slot(*key)
+                parts, _ = v3._slot(*key, native=self.v3_context.native)
                 _require(self.v3_context.entries[key] is row)
             _require('/'.join(parts) == row['path'] and row['path'] in self.published.artifacts)
             record = {k: row[k] for k in ('kind', 'format_version', 'host_id', 'slot', 'required', 'sha256')}

@@ -60,3 +60,24 @@ CLI option, schema, Store namespace change, or live acquisition is added.
 C4b-2/3/4 are separate authorized slices. Engineering fixtures are synthetic;
 formal Controller/OL, full capacity/load, filesystem durability and browser
 file:// acceptance remain release QA (#28).
+
+## B4a native verified projections
+
+The same private entries now accept the exact Native V3 source pair from an
+actual Store open/recovery. Synthetic remains separately bounded (66 artifacts,
+60 detail requirements, 64 missing); Native uses 77/70/75 with the existing
+per-slot, per-host and core limits. Each sealed host, including disabled hosts,
+retains its native prefix and host facts. Prefix refs cover the host registry;
+host and run facts have empty refs and supply no observations. The context
+checks retained target order, source/slot/hash/reference/terminal bindings and
+native batch consistency without re-running producer replay. The original
+ordered host evidence digest belongs to the Store replay, not a hash of the
+sorted aggregate registry. Unprepared recovery retains durable seals, unknown
+intent and never-attempted states, with missing final run facts, assessment and
+CFF explicitly retained as missing.
+
+Crypto, certificate, coverage and summary use the original version-1 grouping,
+roles, IDs, denominators and derived budgets. Native certificate source and
+root/occurrence/hash bindings remain exact; SSH key-only is not configuration
+success. Native CBOM, integrated Portal/catalog/search and public execution are
+not enabled by this slice.
