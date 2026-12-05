@@ -1,4 +1,4 @@
-"""C3b private synthetic native worker-to-V3 Store bridge.
+"""Private synthetic C3b and native B3 worker-to-V3 Store bridges.
 
 One trusted, exclusive Controller, one original Context and one pinned Store.
 No public selector, transport, arbitrary adapter or path authority. Forked
@@ -56,6 +56,44 @@ def _close_inherited(fds):
                 raise
         else:
             raise RuntimeError('STORE_FD_CLOSE_UNCONFIRMED')
+
+
+def _store_fds(store, writer, pid):
+    m._storage_point()
+    m.require(os.getpid() == pid and type(writer) is v3.Writer
+              and writer._device == store._device,
+              'INVALID_STORE_DATA')
+    root, run, lock = store._fd, writer._fd, writer._lock
+    m.require(all(type(fd) is int and fd > 2 for fd in (root, run, lock))
+              and len({root, run, lock}) == 3, 'INVALID_STORE_DATA')
+    device = store._device
+    identities = (_identity(m._check_dir(root, device)),
+                  _identity(m._check_dir(run, device)),
+                  _identity(m._stat_file(lock, device)))
+    m.require(len(set(identities)) == 3 and
+              _identity(os.stat(writer.run_id, dir_fd=root, follow_symlinks=False)) == identities[1]
+              and _identity(os.stat('.writer.lock', dir_fd=run, follow_symlinks=False)) == identities[2],
+              'INVALID_STORE_DATA')
+    # Exclusive Controller contract: reject aliases and extra descriptors
+    # under this pinned root. The caller must not hold another Store.
+    # This is an ownership check, never a generic descriptor close list.
+    fds = tuple(zip((root, run, lock), identities))
+    root_path = os.readlink(f'/proc/self/fd/{root}')
+    prefix = root_path.rstrip('/') + '/'
+    for entry in os.listdir('/proc/self/fd'):
+        fd = int(entry)
+        if fd in (root, run, lock):
+            continue
+        try:
+            alias = _identity(os.fstat(fd))
+            location = os.readlink(f'/proc/self/fd/{fd}')
+        except OSError as exc:
+            if exc.errno in (errno.EBADF, errno.ENOENT):
+                continue
+            raise
+        m.require(alias not in identities and not location.startswith(prefix), 'INVALID_STORE_DATA')
+    m._storage_point()
+    return fds
 
 
 class _Control:
@@ -118,39 +156,8 @@ class _Control:
             self.storage_active = self.reserving = False
 
     def _fds(self):
-        m.require(os.getpid() == self.pid and type(self.writer) is v3.Writer
-                  and not self.frozen and self.writer._device == self.store._device,
-                  'INVALID_STORE_DATA')
-        root, run, lock = self.store._fd, self.writer._fd, self.writer._lock
-        m.require(all(type(fd) is int and fd > 2 for fd in (root, run, lock))
-                  and len({root, run, lock}) == 3, 'INVALID_STORE_DATA')
-        device = self.store._device
-        identities = (_identity(m._check_dir(root, device)),
-                      _identity(m._check_dir(run, device)),
-                      _identity(m._stat_file(lock, device)))
-        m.require(len(set(identities)) == 3 and
-                  _identity(os.stat(self.writer.run_id, dir_fd=root, follow_symlinks=False)) == identities[1]
-                  and _identity(os.stat('.writer.lock', dir_fd=run, follow_symlinks=False)) == identities[2],
-                  'INVALID_STORE_DATA')
-        # Exclusive Controller contract: reject aliases and extra descriptors
-        # under this pinned root. The caller must not hold another Store.
-        # This is an ownership check, never a generic descriptor close list.
-        fds = tuple(zip((root, run, lock), identities))
-        root_path = os.readlink(f'/proc/self/fd/{root}')
-        prefix = root_path.rstrip('/') + '/'
-        for entry in os.listdir('/proc/self/fd'):
-            fd = int(entry)
-            if fd in (root, run, lock):
-                continue
-            try:
-                alias = _identity(os.fstat(fd))
-                location = os.readlink(f'/proc/self/fd/{fd}')
-            except OSError as exc:
-                if exc.errno in (errno.EBADF, errno.ENOENT):
-                    continue
-                raise
-            m.require(alias not in identities and not location.startswith(prefix), 'INVALID_STORE_DATA')
-        return fds
+        m.require(not self.frozen, 'INVALID_STORE_DATA')
+        return _store_fds(self.store, self.writer, self.pid)
 
     def check_worker(self, worker, host, task):
         from ansible.executor.process.worker import WorkerProcess
@@ -319,4 +326,170 @@ def _execute_scan_workflow(ctx, store, producer_rules_raw):
             finally:
                 for sig, previous in session.handlers.items():
                     signal.signal(sig, previous)
+    return result._replace(late_interrupted=control.late_interrupted)
+
+
+class _NativeControl:
+    """Private B3 parent-owned lifecycle for the original B1 scheduler."""
+    def __init__(self, ctx, store):
+        self.ctx, self.store, self.pid = ctx, store, os.getpid()
+        self.session = self.writer = self.budget = self.owned_fds = None
+        self.current = self.failure = self.batch_rc = None
+        self.checkpointed = []
+        self.deferring_interruption = True  # Reservation must precede even disabled seals.
+        self.finalize_started = self.late_interrupted = False
+
+    def reject(self, stage, reason, exc=None):
+        code = exc.code if isinstance(exc, m.StoreError) else None
+        if type(code) is not str or not re.fullmatch(r'[A-Z][A-Z0-9_]{0,95}', code):
+            code = None
+        capacity = exc.stage if isinstance(exc, v3.CapacityError) else None
+        if reason == 'STORAGE_DEADLINE' or code == 'STORAGE_DEADLINE':
+            reason = 'STORAGE_DEADLINE'
+        if self.failure is None or stage == 'CLEANUP':
+            self.failure = _WorkflowError(stage, reason, store_code=code,
+                capacity_stage=capacity, batch_rc=self.batch_rc,
+                publication_unconfirmed=self.finalize_started)
+        raise self.failure from None
+
+    def healthy(self):
+        return self.failure is None and self.budget is not None and not self.budget.failed
+
+    def reserve(self, session, horizon):
+        try:
+            m.require(self.session is None and self.writer is None and session.ctx is self.ctx
+                      and os.getpid() == self.pid, 'NATIVE_WRITER_AUTHORITY')
+            self.session = session
+            self.budget = v3._NativeStorageBudget(self.store, session)
+            with self.budget.operation(horizon=horizon):
+                self.store._check_v3_root()
+                self.writer = self.store._begin_native_v3(session=session)
+                m.require(type(self.writer) is v3.Writer, 'INVALID_STORE_DATA')
+                self.writer._native_grant.check(self.writer)
+                self.owned_fds = _store_fds(self.store, self.writer, self.pid)
+        except Exception as exc:
+            self.reject('RESERVATION', 'RESERVATION_FAILED', exc)
+
+    def intent(self, name, end):
+        try:
+            m.require(self.healthy() and self.current is None and
+                      name == self.session.targets[len(self.checkpointed)], 'NATIVE_WRITER_AUTHORITY')
+            with self.budget.operation(horizon=end):
+                m.require(_store_fds(self.store, self.writer, self.pid) == self.owned_fds,
+                          'RUN_IDENTITY_CHANGED')
+                self.writer._native_dispatch_intent(name)
+            self.current = name
+        except Exception as exc:
+            self.reject('DISPATCH_INTENT', 'INTENT_FAILED', exc)
+
+    def record(self, name):
+        try:
+            m.require(self.healthy() and self.current in (None, name) and
+                      name == self.session.targets[len(self.checkpointed)], 'NATIVE_WRITER_AUTHORITY')
+            with self.budget.operation():
+                m.require(_store_fds(self.store, self.writer, self.pid) == self.owned_fds,
+                          'RUN_IDENTITY_CHANGED')
+                self.writer._native_record_host(name)
+            self.checkpointed.append(name)
+            self.current = None
+        except Exception as exc:
+            self.reject('CHECKPOINT', 'CHECKPOINT_FAILED', exc)
+
+    def isolation(self, name):
+        from multiprocessing import get_context
+        from ansible.utils.multiprocessing import context
+        try:
+            m.require(self.healthy() and self.current == name and m._STORAGE_LEASE.get() is None
+                      and context.get_start_method() == 'fork',
+                      'NATIVE_WRITER_AUTHORITY')
+            m.require(self.budget.remaining > 0, 'STORAGE_DEADLINE')
+            self.writer._native_grant.check(self.writer)
+            hid = next(h['host_id'] for h in self.writer._j['scope']['hosts'] if h['target_id'] == name)
+            m.require(hid in self.writer._j['intents'] and tuple(self.checkpointed) == tuple(self.session.sealed)
+                      and not self.writer._poisoned, 'NATIVE_INTENT_ORDER')
+            fds = _store_fds(self.store, self.writer, self.pid)
+            m.require(fds == self.owned_fds, 'RUN_IDENTITY_CHANGED')
+            return self.pid, fds, get_context('fork').RawValue('b', 0)
+        except Exception as exc:
+            self.reject('DISPATCH', 'STORE_FD_IDENTITY', exc)
+
+    def check_worker(self, worker, created, host, task, isolation):
+        from ansible.executor.process.worker import WorkerProcess
+        from ansible.utils.multiprocessing import context
+        if not (self.healthy() and os.getpid() == self.pid and worker is created
+                and isinstance(worker, WorkerProcess) and context.get_start_method() == 'fork'
+                and worker._start_method == 'fork' and worker.pid is None
+                and worker._host is host and worker._task is task and host.name == self.current
+                and task.no_log is True and isolation[:2] == (self.pid, self.owned_fds)
+                and isolation[2].value == 0):
+            self.reject('DISPATCH', 'WORKER_IDENTITY_UNVERIFIED')
+        try:
+            m.require(self.budget.remaining > 0, 'STORAGE_DEADLINE')
+            self.writer._native_grant.check(self.writer)
+            m.require(_store_fds(self.store, self.writer, self.pid) == self.owned_fds,
+                      'RUN_IDENTITY_CHANGED')
+        except Exception as exc:
+            self.reject('DISPATCH', 'STORE_FD_IDENTITY', exc)
+
+    def publish(self, rc, result):
+        self.batch_rc = rc  # Only the genuine original finish establishes RC.
+        try:
+            m.require(self.healthy() and tuple(self.checkpointed) == self.session.targets
+                      and self.current is None and self.session.finished and not self.finalize_started,
+                      'NATIVE_WRITER_AUTHORITY')
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
+            try:
+                if signal.sigpending() & {signal.SIGINT, signal.SIGTERM}:
+                    self.late_interrupted = True
+                if self.late_interrupted:
+                    self.reject('FINALIZE', 'PERSISTENCE_CANCELLED')
+                self.finalize_started = True
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            with self.budget.operation():
+                m.require(_store_fds(self.store, self.writer, self.pid) == self.owned_fds,
+                          'RUN_IDENTITY_CHANGED')
+                published = self.writer._native_finalize(result, rc)
+                m.require(type(published) is m.PublishedRun and
+                          published.manifest['publication_state'] == 'PUBLISHED' and
+                          published.manifest['run_id'] == self.session.run_id and
+                          published.manifest['batch_rc'] == rc and
+                          published.manifest['source'] == m.evidence._native_v3_source() and
+                          published.manifest['finished_at'] == result['run_facts']['finished_at'] and
+                          published.artifacts['native-run-facts.json'] == bridge.wire_bytes(result['run_facts']),
+                          'MANIFEST_MISMATCH')
+        except _WorkflowError:
+            raise
+        except Exception as exc:
+            self.reject('FINALIZE', 'PUBLICATION_FAILED', exc)
+        return _Result(rc, result['manifest'], published, self.late_interrupted)
+
+    def close(self):
+        if self.writer is not None:
+            try:
+                if self.failure is not None:
+                    self.writer._poisoned = True
+                self.writer.close()
+                m.require(self.writer._fd is None and self.writer._lock is None,
+                          'STORE_CLOSE_UNCONFIRMED')
+            except Exception as exc:
+                self.reject('CLEANUP', 'STORE_CLOSE_UNCONFIRMED', exc)
+
+
+def _execute_native_scan_workflow(ctx, store):
+    """Private B3 only. The caller retains its exact pinned root Store."""
+    from tools import native_transport as nt
+    batch.require(type(ctx) is batch._NativeCollectorA2Context and not ctx._batch_used
+                  and type(store) is m.RunStore, 3, 'NATIVE_CONTEXT_UNVERIFIED')
+    control = _NativeControl(ctx, store)
+    try:
+        result = nt._run(ctx, a1=True, b1=True, workflow=control)
+    except (batch.Denied, batch._Deadline):
+        if control.session is None:
+            raise
+        control.reject('TERMINAL', 'TERMINAL_UNCONFIRMED')
+    except _WorkflowError:
+        raise
+    except Exception as exc:
+        control.reject('TERMINAL', 'TERMINAL_UNCONFIRMED', exc)
     return result._replace(late_interrupted=control.late_interrupted)

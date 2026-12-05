@@ -275,7 +275,7 @@ admit native values. `_native_finalize(result, rc)` requires successful
 B1 finish while the exact session remains active in its context, before
 context reset. It revalidates the original result and all durable host
 checkpoints, consumes the grant once and publishes the marker last.
-These private APIs do not attach hooks to the product scheduler.
+B2b alone did not connect these private APIs to the product scheduler.
 
 Every native checkpoint retains the original ordered host Evidence and
 requires `native-prefix-v1` and `native-host-facts-v1` plus the exact
@@ -305,5 +305,62 @@ limits, not a promise that every maximum fits simultaneously. Native
 reader results and offline replay do not confer writer authority. The
 cooperating local UID model is unchanged; no arbitrary same-UID Python
 sandbox or lost-receipt authenticity claim is made. Catalog remains
-synthetic-only. Scheduler integration, consumers, public live entry and
-actual environment acceptance remain B3, B4, ENTRY and #28 respectively.
+synthetic-only. The private scheduler integration is specified below; B4
+consumers, ENTRY and #28 actual environment acceptance remain separate.
+
+### B3 private native scheduler and cooperative Storage deadline
+
+The private `_execute_native_scan_workflow(ctx, store)` in `scan_workflow`
+accepts only the unused original exact A2 Context and exact caller-owned,
+pinned RunStore. It uses the original B1 preflight, frozen rules, scope,
+ordered scheduler, stages, receipts, seals and finish. It reserves once
+inside that active session before any acquisition or seal, durably admits
+one intent for each next eligible target, and records each genuine seal
+before advancing to another host. Disabled or stopped targets receive no
+new intent. A healthy workflow records all genuine terminal rows, including
+unattempted rows. It finalizes once while the original finished session
+remains active and returns the verified PublishedRun only after closing its
+own writer. The caller's Store root remains open. No alternate public live
+entry, source, collector, capacity policy or replay authority is introduced.
+
+Immediately before each actual fork worker starts, the parent validates the
+retained root, run and writer-lock descriptors, named inode identities,
+exclusive ownership, absence of aliases or extra descriptors under the
+root, original task/host identity and current admitted target. The actual
+child verifies and closes the three inherited descriptors before entering
+the native task/action/I/O guard, verifies EBADF, and confirms isolation
+through the original fork context. It does not unlock or close the parent
+writer object. Missing confirmation, identity drift, uncertain start or a
+Storage failure stops new stages and hosts; the existing worker cleanup
+path still runs. The original B1-only and strict synthetic entries remain
+separate and do not obtain B3 authority.
+
+The B3 controller owns a private monotonic cumulative Storage budget of
+1,200 seconds, charged for actual elapsed reservation, intent, checkpoint
+and finalization operations. Reservation and each intent additionally use
+at most 30 seconds and the remaining original acquisition horizon. No
+budget is refreshed per host; acquisition and worker deadlines are not
+extended. The Storage lease restricts the original B2b authority and is
+mandatory for this workflow, not a grant or a caller-selectable option.
+It performs cooperative deadline checks at resource and persistence safe
+points; it does not wrap Store ownership transfer or I/O in an asynchronous
+alarm exception. A returned descriptor is owned before the next check.
+After expiry, no new business write or dispatch is admitted. Required
+cleanup and durability steps of an already initiated operation can finish;
+possible blocking filesystem calls are not claimed to be forcibly stopped
+by the deadline. Exact committed bytes are retained. No descriptor number
+is guessed or retried after an uncertain close.
+
+Before the original terminal freeze, cancellation retains B1 interruption
+priority and RC7 if the healthy Store can complete the original terminal
+rows. A cancellation after freeze but before publication admission rejects
+finalization, preserving the frozen RC and checkpoints. After admission,
+late interruption is latched without altering facts or retrying publication.
+Failure before genuine finish does not invent a batch RC. If finalization
+or close cannot be confirmed, no success is returned, even if the marker
+may already exist. Only an explicit offline open/recover may confirm the
+actual publication; no automatic recovery or renewed acquisition occurs.
+Parent signal, timer and subreaper state is restored on exit. The original
+prepared/unprepared recovery, marker-last durability, capacities, schema,
+and public live denial remain in force; actual Controller/OL qualification
+and filesystem timing/durability remain formal release QA work.

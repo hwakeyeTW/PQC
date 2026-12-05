@@ -5812,3 +5812,626 @@ def test_native_transport_b2b_r1_mandatory_marker_validation(native, monkeypatch
         recovered = store.recover_v3(rid)
         assert recovered == store.open_v3(rid) and recovered.manifest == plan['manifest']
         assert _b2b_r1_namespace(run/'checkpoints') == checkpoints
+
+
+@pytest.mark.parametrize('mode', ['reservation-lock', 'writer-handoff', 'reservation-inflight',
+                                 'intent-temp', 'intent-inflight', 'reservation-close', 'normal'])
+def test_native_transport_b3_storage_ownership(native, monkeypatch, tmp_path, mode):
+    """Exercise the native Store lease in the real B1 session before dispatch.
+
+    This is a Store-level test, not a substitute for the product B3 scheduler.
+    Only the deadline at a real I/O seam is shortened.
+    """
+    import errno
+    import fcntl
+    from tools import batch_execution as nb, native_transport as nt
+    from tools import run_store as rs, run_store_v3 as v3, scan_collectors as br
+    source, calls, request, _, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True)
+    flags = _a1_flags(br.PACKAGES)
+    ctx = nb._NativeCollectorA2Context(source(overrides={A: dict(common, **flags),
+        B: dict(common, **_a1_flags())}), request(pqc_run_id='b3-storage-ownership'))
+    root = tmp_path/'private-store'; root.mkdir(mode=0o700)
+    run = root/'b3-storage-ownership'
+    seen = {'writes': [], 'fds': [], 'phase': 'reserve'}
+    def expire():
+        lease = rs._STORAGE_LEASE.get()
+        assert type(lease) is v3._NativeStorageBudget and lease.end > time.monotonic()
+        lease.end = time.monotonic() - 1
+        seen['expired'] = True
+    def capture(fd):
+        st = os.fstat(fd)
+        seen['fds'].append((fd, st.st_dev, st.st_ino))
+    lock_file, write, new_file, replace, rename, close = (rs._lock_file, rs._write,
+        rs._new_file, os.replace, rs._rename_noreplace, os.close)
+    def locked(parent, name, device, **kw):
+        fd = lock_file(parent, name, device, **kw)
+        if name == '.reservation.lock':
+            seen['reservation_fd'] = fd
+            capture(fd)
+            if mode == 'reservation-lock': expire()
+        return fd
+    def written(parent, name, raw, device, **kw):
+        assert not seen.get('expired'), 'new Store write after expiry'
+        seen['writes'].append(name)
+        return write(parent, name, raw, device, **kw)
+    def new(parent, name, device, **kw):
+        fd = new_file(parent, name, device, **kw)
+        if mode == 'intent-temp' and seen['phase'] == 'intent' and kw.get('temporary'):
+            capture(fd[0]); seen['temp'] = name; expire()
+        return fd
+    def renamed(src_fd, src, dst_fd, dst):
+        out = rename(src_fd, src, dst_fd, dst)
+        if mode == 'reservation-inflight' and dst == v3.v2.FROZEN_FILE:
+            expire()
+        return out
+    def replaced(src, dst, **kw):
+        out = replace(src, dst, **kw)
+        if mode == 'intent-inflight' and dst == 'journal.json': expire()
+        return out
+    def closed(fd):
+        out = close(fd)
+        if fd == seen.get('reservation_fd') and seen['phase'] == 'reserve' and not seen.get('root_closed'):
+            seen['root_closed'] = True
+            if mode == 'writer-handoff': expire()
+            if mode == 'reservation-close': raise OSError(errno.EIO, 'synthetic close uncertainty')
+        return out
+    bind = v3._NativeGrant.bind
+    def bound(grant, writer):
+        out = bind(grant, writer)
+        seen['writer'] = writer
+        capture(writer._fd); capture(writer._lock)
+        return out
+    class Done(BaseException): pass
+    with rs.RunStore(root) as store:
+        root_st = os.fstat(store._fd)
+        def at_collect(ctx, rid, name, *args, session=None, **kwargs):
+            assert name == A and nt._B1_ACTIVE.get() is session
+            budget = v3._NativeStorageBudget(store, session)
+            with monkeypatch.context() as mp:
+                mp.setattr(rs, '_lock_file', locked)
+                mp.setattr(rs, '_write', written)
+                mp.setattr(rs, '_new_file', new)
+                mp.setattr(rs, '_rename_noreplace', renamed)
+                mp.setattr(os, 'replace', replaced)
+                mp.setattr(os, 'close', closed)
+                mp.setattr(v3._NativeGrant, 'bind', bound)
+                writer = None
+                try:
+                    with budget.operation(horizon=time.monotonic()+30):
+                        writer = store._begin_native_v3(session=session)
+                    assert budget.remaining < 1200 and not budget.failed
+                    seen['before'] = (run/'journal.json').read_bytes()
+                    seen['phase'] = 'intent'
+                    with pytest.raises(rs.StoreError, match='NATIVE_WRITER_AUTHORITY'):
+                        writer._native_dispatch_intent(name)  # No unbounded B3 path.
+                    with budget.operation(horizon=time.monotonic()+30):
+                        writer._native_dispatch_intent(name)
+                    assert mode == 'normal'
+                except rs.StoreError as exc:
+                    assert mode != 'normal'
+                    assert exc.code == ('STORE_CLOSE_UNCONFIRMED' if mode == 'reservation-close' else 'STORAGE_DEADLINE')
+                    assert budget.failed
+                finally:
+                    if writer is not None: writer.close()
+                assert rs._STORAGE_LEASE.get() is None and budget.end is None
+            raise Done
+        monkeypatch.setattr(nt, '_collect_a1_host', at_collect)
+        with pytest.raises(Done): nb._execute_native_collectors_b1(ctx)
+        assert nt._B1_ACTIVE.get() is None and nt._B1_PROJECTION.get() is None
+        assert os.fstat(store._fd).st_ino == root_st.st_ino
+        assert calls() == [['--list']] and not marker.exists()
+        for fd, dev, ino in seen['fds']:
+            try: st = os.fstat(fd)
+            except OSError as exc: assert exc.errno == errno.EBADF
+            else: assert (st.st_dev, st.st_ino) != (dev, ino), 'owned inode still open'
+        assert not list(root.rglob('.tmp-*'))
+        assert not (run/'run_manifest.json').exists()
+        if mode == 'reservation-lock':
+            assert not run.exists() and seen['writes'] == []
+        elif mode == 'reservation-inflight':
+            assert seen['writes'] == [v3.v2.FROZEN_FILE] and not (run/'journal.json').exists()
+        else:
+            assert seen['writer']._fd is None and seen['writer']._lock is None
+            assert seen['writer']._native_grant.revoked
+            assert (run/'journal.json').is_file()
+            fd = os.open(run/'.writer.lock', os.O_RDWR | os.O_NOFOLLOW)
+            try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally: os.close(fd)
+            if mode == 'intent-temp':
+                assert (run/'journal.json').read_bytes() == seen['before']
+            if mode in ('intent-inflight', 'normal'):
+                assert (run/'journal.json').read_bytes() != seen['before']
+                recovered = store.recover_v3('b3-storage-ownership')
+                statuses = {row['target_id']: (row['attempt_status'], row['reason_code']) for row in recovered.manifest['hosts']}
+                assert statuses == {A: ('UNKNOWN', 'OUTCOME_UNKNOWN'), B: ('NOT_ATTEMPTED', 'NOT_ATTEMPTED')}
+                assert recovered == store.open_v3('b3-storage-ownership')
+
+
+@pytest.mark.parametrize('mode', ['all', 'disabled', 'mixed', 'ordinary', 'ssh-halt',
+                                 'cancel', 'reserve-cancel', 'intent-cancel', 'checkpoint-cancel',
+                                 'unknown-cleanup', 'late', 'pre-admit', 'horizon'])
+def test_native_transport_b3_workflow(native, monkeypatch, tmp_path, mode):
+    """Call the product workflow, observing (never replacing) its real seams."""
+    import errno
+    import fcntl
+    import signal
+    import ctypes
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    from tools import run_store as rs, run_store_v3 as v3, scan_workflow as sw, evidence
+    source, calls, request, cfg, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    all_flags = _a1_flags(br.PACKAGES, br.SSL, br.POLICY_FLAG, br.SSHD, br.KEYS, br.CERT_FLAG)
+    first = _a1_flags() if mode in ('disabled', 'mixed') else all_flags
+    second = _a1_flags() if mode == 'disabled' else _a1_flags(br.PACKAGES)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True)
+    ctx = nb._NativeCollectorA2Context(source(overrides={A: dict(common, **first),
+        B: dict(common, **second)}), request(pqc_run_id='b3-product'))
+    root = tmp_path/'private-store'; root.mkdir(mode=0o700)
+    run = root/'b3-product'
+    journal = lambda: rs._unseal((run/'journal.json').read_bytes(), v3.MANIFEST_BYTES)
+    events, observed, budgets, writer_ref, child_fds, starts = [], [], [], [], [], []
+    original_cfg = cfg.read_bytes()
+    def io(original, argv, in_data, *args, **kw):
+        producer, stage = _a1_packaged(in_data, nt, a2=True)
+        target = A if b'a-address.example.invalid' in argv else B
+        with marker.open('a') as out:
+            out.write(json.dumps([target, producer, stage])+'\n')
+        if mode == 'ordinary' and target == A and producer == br.PLATFORM and stage == 'metadata':
+            receipt = _a1_receipt(nt, producer, stage, failure='ordinary')
+        else:
+            receipt = _a2_receipt(nt, producer, stage, 'ssh-halt-timeout' if mode == 'ssh-halt' and target == A else
+                                  'unknown-cleanup' if mode == 'unknown-cleanup' and target == A and producer == br.CERT else 'all')
+        return 0, json.dumps(dict(changed=False, invocation={'module_args':{'stage':stage}}, receipt=receipt)).encode(), b''
+    monkeypatch.setattr(nt, '_native_io', io)
+    original_reserve = rs.RunStore._begin_native_v3
+    def reserve(store, *, session):
+        assert nt._B1_ACTIVE.get() is session and not session.sealed and not session.uuids
+        assert type(rs._STORAGE_LEASE.get()) is v3._NativeStorageBudget
+        w = original_reserve(store, session=session)
+        writer_ref.append(w); events.append('reserve')
+        assert journal()['intents'] == []
+        if mode == 'reserve-cancel': os.kill(os.getpid(), signal.SIGTERM)
+        return w
+    monkeypatch.setattr(rs.RunStore, '_begin_native_v3', reserve)
+    original_intent = v3.Writer._native_dispatch_intent
+    def intent(w, name):
+        assert nt._B1_ACTIVE.get() is w._native_grant.session and w is writer_ref[0]
+        assert not rs._STORAGE_LEASE.get().failed
+        answer = original_intent(w, name)
+        events.append('intent:'+name)
+        if mode == 'intent-cancel': os.kill(os.getpid(), signal.SIGINT)
+        return answer
+    monkeypatch.setattr(v3.Writer, '_native_dispatch_intent', intent)
+    original_record = v3.Writer._native_record_host
+    def record(w, name):
+        assert name in w._native_grant.session.sealed
+        answer = original_record(w, name)
+        hid = next(h['host_id'] for h in journal()['scope']['hosts'] if h['target_id'] == name)
+        assert (run/'checkpoints'/(hid+'.json')).is_file()
+        events.append('record:'+name)
+        if mode == 'checkpoint-cancel' and name == A: os.kill(os.getpid(), signal.SIGTERM)
+        if mode == 'horizon' and name == A:
+            # Only the scheduler clock advances; storage budget is unchanged.
+            from types import SimpleNamespace
+            clock = nt.time
+            monkeypatch.setattr(nt, 'time', SimpleNamespace(monotonic=lambda: clock.monotonic()+100000))
+        return answer
+    monkeypatch.setattr(v3.Writer, '_native_record_host', record)
+    original_finish = nt._B1Session.finish
+    def finish(session, *args):
+        assert events[-1] == 'record:'+B and len(list((run/'checkpoints').glob('*.json'))) == 2
+        value = original_finish(session, *args)
+        observed.append(value); events.append('finish')
+        if mode == 'pre-admit': os.kill(os.getpid(), signal.SIGTERM)
+        return value
+    monkeypatch.setattr(nt._B1Session, 'finish', finish)
+    original_finalize = v3.Writer._native_finalize
+    def finalize(w, result, rc):
+        assert nt._B1_ACTIVE.get() is w._native_grant.session and w._native_grant.session.finished
+        assert observed == [(rc, result)]
+        events.append('finalize')
+        if mode == 'late': os.kill(os.getpid(), signal.SIGINT)
+        return original_finalize(w, result, rc)
+    monkeypatch.setattr(v3.Writer, '_native_finalize', finalize)
+    original_close = v3.Writer.close
+    def close(w):
+        if w in writer_ref: events.append('close')
+        return original_close(w)
+    monkeypatch.setattr(v3.Writer, 'close', close)
+    import contextlib
+    operation = v3._NativeStorageBudget.operation
+    @contextlib.contextmanager
+    def timed(budget, **kw):
+        before = budget.remaining
+        start = time.monotonic()
+        with operation(budget, **kw):
+            assert budget.end <= start + before + .02
+            if kw.get('horizon') is not None:
+                assert budget.end <= kw['horizon'] and budget.end <= start + 30.02
+            yield
+        after = budget.remaining
+        assert after < before
+        budgets.append((before, after))
+    monkeypatch.setattr(v3._NativeStorageBudget, 'operation', timed)
+    original_worker = nt._worker
+    def worker(*args, **kw):
+        isolation = kw['isolation']; w = writer_ref[0]
+        parent, fds, ack = isolation
+        assert parent == os.getpid() and ack.value == 0
+        child_fds[:] = fds
+        instance = original_worker(*args, **kw)
+        start = instance.start
+        def launched():
+            name = instance._host.name
+            assert events[0] == 'reserve' and 'intent:'+name in events
+            if name == B: assert 'record:'+A in events
+            assert len(journal()['intents']) == (2 if name == B and 'intent:'+A in events else 1)
+            assert [(fd, sw._identity(os.fstat(fd))) for fd, _ in fds] == list(fds)
+            probe = os.open('.writer.lock', os.O_RDWR | os.O_NOFOLLOW, dir_fd=w._fd)
+            try:
+                with pytest.raises(BlockingIOError): fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally: os.close(probe)
+            starts.append((name, ack)); return start()
+        instance.start = launched
+        return instance
+    monkeypatch.setattr(nt, '_worker', worker)
+    original_guard = nt._install_worker_guard
+    def guarded(*args, **kw):
+        assert nt._B1_ACTIVE.get() is None and nt._B1_PROJECTION.get() is None
+        for fd, _ in child_fds:
+            try: os.fstat(fd)
+            except OSError as exc: assert exc.errno == errno.EBADF
+            else: pytest.fail('inherited Store FD still open before native guard')
+        return original_guard(*args, **kw)
+    monkeypatch.setattr(nt, '_install_worker_guard', guarded)
+    if mode == 'cancel':
+        original_commit = nt._B1Session.commit
+        def commit(session, name, record, cancelled):
+            out = original_commit(session, name, record, cancelled)
+            if out and name == A and record['producer_id'] == br.PLATFORM:
+                os.kill(os.getpid(), signal.SIGTERM)
+            return out
+        monkeypatch.setattr(nt._B1Session, 'commit', commit)
+    handlers = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)}
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    libc = ctypes.CDLL(None, use_errno=True); old, new = ctypes.c_int(), ctypes.c_int()
+    assert libc.prctl(37, ctypes.byref(old), 0, 0, 0) == 0
+    with rs.RunStore(root) as store:
+        root_id = sw._identity(os.fstat(store._fd))
+        if mode == 'pre-admit':
+            with pytest.raises(sw._WorkflowError) as exc:
+                sw._execute_native_scan_workflow(ctx, store)
+            assert exc.value.reason == 'PERSISTENCE_CANCELLED' and exc.value.batch_rc == observed[0][0]
+            assert not exc.value.publication_unconfirmed and 'finalize' not in events
+            assert not (run/'run_manifest.json').exists()
+        else:
+            answer = sw._execute_native_scan_workflow(ctx, store)
+            assert type(answer) is sw._Result and type(answer.published) is rs.PublishedRun
+            rc, original_result = observed[0]
+            assert answer.batch_rc == rc and answer.batch_manifest == original_result['manifest']
+            assert answer.published == store.open_v3('b3-product')
+            assert answer.published.manifest['source'] == evidence._native_v3_source()
+            assert answer.late_interrupted == (mode == 'late')
+            for row in original_result['hosts']:
+                hid = row['evidence']['hosts'][0]['host_id']
+                assert answer.published.artifacts[f'details/{hid}/{v3.NATIVE_PREFIX}.json'] == br.wire_bytes(row['prefix'])
+                assert answer.published.artifacts[f'details/{hid}/{v3.NATIVE_HOST_FACTS}.json'] == br.wire_bytes(row['facts'])
+            assert answer.published.artifacts['native-run-facts.json'] == br.wire_bytes(original_result['run_facts'])
+            assert events[-3:] == ['finish','finalize','close']
+            if mode in ('cancel','reserve-cancel','intent-cancel','checkpoint-cancel'):
+                assert rc == 7 and original_result['run_facts']['interrupted']
+                assert not any(name == B for name, _ in starts)
+            if mode in ('disabled','reserve-cancel','intent-cancel'):
+                assert not starts and not marker.exists()
+            if mode == 'all':
+                assert len(original_result['hosts'][0]['prefix']['records']) == 5
+                assert {name for name, _ in starts} == {A,B}
+            if mode == 'horizon':
+                assert original_result['run_facts']['stop_reason'] == 'CONTROLLER_TIMEOUT'
+                assert 'intent:'+B not in events and all(name == A for name, _ in starts)
+                assert original_result['hosts'][1]['terminal']['attempted'] is False
+            if mode == 'ordinary':
+                assert original_result['hosts'][0]['prefix']['records'][0]['snapshot'] is None
+                assert any(name == B for name, _ in starts)
+            if mode == 'unknown-cleanup':
+                assert rc == 6 and original_result['run_facts']['cleanup_unconfirmed']
+                assert not any(name == B for name, _ in starts)
+            if mode == 'ssh-halt':
+                assert original_result['hosts'][0]['facts']['ssh_local_halt']
+                assert any(name == B for name, _ in starts)
+        assert sw._identity(os.fstat(store._fd)) == root_id
+        assert writer_ref[0]._fd is None and writer_ref[0]._lock is None
+        assert writer_ref[0]._native_grant.revoked
+        assert all(a.value == 1 for _, a in starts)
+        assert all(a[1] == b[0] for a,b in zip(budgets,budgets[1:]))
+        assert events.count('reserve') == events.count('finish') == events.count('close') == 1
+        assert events.count('record:'+A) == events.count('record:'+B) == 1
+        with pytest.raises(nb.Denied): sw._execute_native_scan_workflow(ctx, store)
+    assert rs._STORAGE_LEASE.get() is None and nt._B1_ACTIVE.get() is None and nt._B1_PROJECTION.get() is None
+    assert nt._B3_CREATED_WORKER.get() is None and signal.getitimer(signal.ITIMER_REAL) == (0.0,0.0)
+    assert handlers == {s:signal.getsignal(s) for s in handlers}
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, ()) == mask
+    assert libc.prctl(37, ctypes.byref(new), 0, 0, 0) == 0 and new.value == old.value
+    assert calls() == [['--list']] and cfg.read_bytes() == original_cfg
+
+
+@pytest.mark.parametrize('mode', ['reserve-io', 'root-alias', 'wrong-fork', 'fd-drift',
+    'intent-io', 'intent-deadline', 'child-identity', 'child-no-confirm',
+    'start-before', 'start-after', 'checkpoint-first', 'checkpoint-second',
+    'checkpoint-deadline', 'cumulative-deadline', 'marker-before', 'marker-deadline',
+    'capacity', 'close-uncertain', 'pin-drift', 'dir-dup-deadline', 'temp-ordinary-error', 'rc7-marker'])
+def test_native_transport_b3_fail_closed(native, monkeypatch, tmp_path, mode):
+    """Inject bounded faults into actual product operations and verify recovery."""
+    import ctypes
+    import errno
+    import fcntl
+    import signal
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    from tools import run_store as rs, run_store_v3 as v3, scan_workflow as sw
+    source, calls, request, cfg, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True)
+    flags = _a1_flags(br.PACKAGES)
+    ctx = nb._NativeCollectorA2Context(source(overrides={A: dict(common, **flags),
+        B: dict(common, **flags)}), request(pqc_run_id='b3-fail-closed'))
+    root = tmp_path/'private-store'; root.mkdir(mode=0o700)
+    run = root/'b3-fail-closed'
+    seen = {'starts': [], 'writers': [], 'writes': [], 'finished': [], 'records': [], 'intents': [], 'workers': []}
+    def io(original, argv, in_data, *args, **kw):
+        producer, stage = _a1_packaged(in_data, nt, a2=True)
+        target = A if b'a-address.example.invalid' in argv else B
+        with marker.open('a') as out: out.write(json.dumps([target, producer, stage])+'\n')
+        return 0, json.dumps(dict(changed=False, invocation={'module_args':{'stage':stage}},
+            receipt=_a2_receipt(nt, producer, stage, 'all'))).encode(), b''
+    monkeypatch.setattr(nt, '_native_io', io)
+    bind = v3._NativeGrant.bind
+    def bound(grant, writer):
+        out = bind(grant, writer)
+        seen['writers'].append((writer, writer._fd, writer._lock))
+        return out
+    monkeypatch.setattr(v3._NativeGrant, 'bind', bound)
+    def expire():
+        lease = rs._STORAGE_LEASE.get()
+        assert type(lease) is v3._NativeStorageBudget
+        lease.end = time.monotonic()-1
+        seen['expired'] = True
+    write, rename, replace = rs._write, rs._rename_noreplace, os.replace
+    if mode == 'dir-dup-deadline':
+        dup = os.dup
+        def duplicated(fd):
+            out = dup(fd)
+            if rs._STORAGE_LEASE.get() is not None and not seen.get('expired'):
+                seen['dup_fd'] = out; expire()
+            return out
+        monkeypatch.setattr(os, 'dup', duplicated)
+    if mode == 'temp-ordinary-error':
+        chmod = os.fchmod
+        def changed(fd, value):
+            if rs._STORAGE_LEASE.get() is not None and seen['intents'] and not seen.get('recording'):
+                seen['temp_fd'] = fd
+                raise OSError(errno.EIO, 'synthetic owned temp failure')
+            return chmod(fd, value)
+        monkeypatch.setattr(os, 'fchmod', changed)
+    def written(parent, name, raw, device, **kw):
+        assert not seen.get('expired'), 'business write after expiry'
+        seen['writes'].append(name)
+        if ((mode == 'reserve-io' and name == v3.v2.FROZEN_FILE) or
+            (mode == 'intent-io' and name == 'journal.json' and kw.get('replace_journal')) or
+            (mode == 'checkpoint-first' and seen.get('recording') == A) or
+            (mode == 'checkpoint-second' and seen.get('recording') == B) or
+            (mode in ('marker-before','rc7-marker') and name == 'run_manifest.json')):
+            raise OSError(errno.EIO, 'synthetic local persistence failure')
+        if mode == 'pin-drift' and name == 'run_manifest.json':
+            guard = kw['before_publish']
+            def drift():
+                os.rename(run/'.writer.lock', run/'.writer.lock-old')
+                guard()
+            kw['before_publish'] = drift
+        return write(parent, name, raw, device, **kw)
+    def renamed(src_fd, src, dst_fd, dst):
+        out = rename(src_fd, src, dst_fd, dst)
+        if ((mode == 'checkpoint-deadline' and seen.get('recording') == A) or
+            (mode == 'marker-deadline' and dst == 'run_manifest.json')):
+            expire()
+        return out
+    def replaced(src, dst, **kw):
+        out = replace(src, dst, **kw)
+        if mode == 'intent-deadline' and dst == 'journal.json': expire()
+        return out
+    monkeypatch.setattr(rs, '_write', written)
+    monkeypatch.setattr(rs, '_rename_noreplace', renamed)
+    monkeypatch.setattr(os, 'replace', replaced)
+    intent, record, finish = v3.Writer._native_dispatch_intent, v3.Writer._native_record_host, nt._B1Session.finish
+    def intended(w, name):
+        seen['intents'].append(name)
+        out = intent(w, name)
+        if mode == 'rc7-marker': os.kill(os.getpid(), signal.SIGTERM)
+        return out
+    def recorded(w, name):
+        seen['recording'] = name
+        try:
+            out = record(w, name)
+            seen['records'].append(name)
+            if mode == 'cumulative-deadline' and name == A:
+                lease = rs._STORAGE_LEASE.get()
+                # Leave a small remainder of the same storage budget, then
+                # consume it on the next operation; never reset per host.
+                lease.remaining = .04
+            return out
+        finally: seen['recording'] = None
+    def finished(session, *args):
+        out = finish(session, *args); seen['finished'].append(out); return out
+    monkeypatch.setattr(v3.Writer, '_native_dispatch_intent', intended)
+    monkeypatch.setattr(v3.Writer, '_native_record_host', recorded)
+    monkeypatch.setattr(nt._B1Session, 'finish', finished)
+    original_worker = nt._worker
+    def worker(*args, **kw):
+        instance = original_worker(*args, **kw); start = instance.start
+        seen['workers'].append(instance)
+        def launched():
+            seen['starts'].append(instance._host.name)
+            if mode == 'start-before': raise OSError(errno.EIO, 'synthetic start failure')
+            out = start()
+            if mode == 'start-after': raise OSError(errno.EIO, 'synthetic start uncertainty')
+            return out
+        instance.start = launched
+        if mode == 'fd-drift':
+            w = seen['writers'][0][0]
+            w._lock = w._native_grant.store._fd  # Never close the caller root on drift.
+        return instance
+    monkeypatch.setattr(nt, '_worker', worker)
+    if mode == 'wrong-fork':
+        from ansible.utils.multiprocessing import context
+        monkeypatch.setattr(context, 'get_start_method', lambda *a, **k: 'spawn')
+    if mode in ('child-identity', 'child-no-confirm'):
+        original = sw._close_inherited
+        def child_close(fds):
+            assert os.getpid() != parent_pid
+            if mode == 'child-identity':
+                fds = ((fds[0][0], (-1,-1,-1)), *fds[1:])
+            original(fds)
+            if mode == 'child-no-confirm': raise OSError(errno.EIO, 'synthetic unconfirmed isolation')
+        monkeypatch.setattr(sw, '_close_inherited', child_close)
+    if mode == 'capacity':
+        finalize = v3.Writer._native_finalize
+        def limited(w, result, rc):
+            with monkeypatch.context() as mp:
+                mp.setattr(v3, 'RAW_BYTES', 1)
+                return finalize(w, result, rc)
+        monkeypatch.setattr(v3.Writer, '_native_finalize', limited)
+    if mode == 'close-uncertain':
+        close = v3.Writer.close
+        def closing(w):
+            close(w)
+            if w is seen['writers'][0][0]: raise rs.StoreError('STORE_CLOSE_UNCONFIRMED')
+        monkeypatch.setattr(v3.Writer, 'close', closing)
+    if mode == 'cumulative-deadline':
+        operation = v3._NativeStorageBudget.operation
+        import contextlib
+        @contextlib.contextmanager
+        def timed(budget, **kw):
+            with operation(budget, **kw):
+                if seen['records'] == [A] and kw.get('horizon') is not None:
+                    assert budget.remaining < .04
+                    time.sleep(.05)
+                    budget.check()
+                yield
+        monkeypatch.setattr(v3._NativeStorageBudget, 'operation', timed)
+    parent_pid = os.getpid()
+    handlers = {s:signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)}
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    libc = ctypes.CDLL(None, use_errno=True); old, new = ctypes.c_int(), ctypes.c_int()
+    assert libc.prctl(37, ctypes.byref(old), 0, 0, 0) == 0
+    with rs.RunStore(root) as store:
+        root_id = sw._identity(os.fstat(store._fd))
+        alias = os.dup(store._fd) if mode == 'root-alias' else None
+        try:
+            with pytest.raises(sw._WorkflowError) as caught:
+                sw._execute_native_scan_workflow(ctx, store)
+        finally:
+            if alias is not None: os.close(alias)
+        failure = caught.value
+        assert failure.batch_rc == (seen['finished'][0][0] if seen['finished'] else None)
+        assert sw._identity(os.fstat(store._fd)) == root_id
+        assert len(seen['writers']) == 1
+        w, fd, lock = seen['writers'][0]
+        assert w._fd is None and w._lock is None and w._native_grant.revoked
+        for owned in (fd, lock):
+            with pytest.raises(OSError) as closed: os.fstat(owned)
+            assert closed.value.errno == errno.EBADF
+        if mode == 'pin-drift':
+            assert not (run/'.writer.lock').exists() and (run/'.writer.lock-old').is_file()
+            os.rename(run/'.writer.lock-old', run/'.writer.lock')
+        for key in ('dup_fd', 'temp_fd'):
+            if key in seen:
+                with pytest.raises(OSError) as closed: os.fstat(seen[key])
+                assert closed.value.errno == errno.EBADF
+        probe = os.open(run/'.writer.lock', os.O_RDWR | os.O_NOFOLLOW)
+        try: fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally: os.close(probe)
+        assert not list(root.rglob('.tmp-*'))
+        assert all(not instance.is_alive() for instance in seen['workers'] if instance.pid is not None)
+        if mode in ('reserve-io','root-alias','wrong-fork','fd-drift','intent-io','intent-deadline','dir-dup-deadline','temp-ordinary-error'):
+            assert not seen['starts'] and not marker.exists()
+        if mode in ('child-identity','child-no-confirm','start-before','start-after'):
+            assert seen['starts'] == [A]
+            if mode != 'start-after': assert not marker.exists()
+        if mode in ('checkpoint-first','checkpoint-deadline','cumulative-deadline'):
+            assert A in seen['starts'] and B not in seen['starts']
+        if mode == 'checkpoint-second': assert seen['records'] == [A] and B in seen['starts']
+        if mode in ('intent-deadline','checkpoint-deadline','cumulative-deadline','marker-deadline','dir-dup-deadline'):
+            assert failure.reason == 'STORAGE_DEADLINE'
+        if mode == 'rc7-marker': assert failure.batch_rc == 7 and not seen['starts'] and not marker.exists()
+        if mode == 'capacity': assert failure.capacity_stage == 'RAW_EVIDENCE'
+        if mode == 'close-uncertain': assert failure.reason == 'STORE_CLOSE_UNCONFIRMED'
+        if mode == 'fd-drift': assert failure.reason == 'STORE_CLOSE_UNCONFIRMED'
+        if mode in ('reserve-io','dir-dup-deadline'): assert not (run/'journal.json').exists()
+        marked = (run/'run_manifest.json').exists()
+        assert marked == (mode in ('marker-deadline','close-uncertain'))
+        assert failure.publication_unconfirmed == (mode in ('marker-before','marker-deadline','capacity','close-uncertain','pin-drift','rc7-marker'))
+        cp = {p.name:p.read_bytes() for p in (run/'checkpoints').glob('*.json')}
+        journal = rs._unseal((run/'journal.json').read_bytes(), v3.MANIFEST_BYTES) if (run/'journal.json').exists() else None
+        prepared = rs._unseal((run/'prepared.json').read_bytes(), v3.MANIFEST_BYTES) if (run/'prepared.json').exists() else None
+        # Restore only fault injection before explicit offline recovery.
+        monkeypatch.undo()
+        if marked:
+            result = store.open_v3('b3-fail-closed')
+            assert result.manifest['batch_rc'] == failure.batch_rc
+        elif journal is not None and mode != 'capacity':
+            result = store.recover_v3('b3-fail-closed')
+            assert result == store.open_v3('b3-fail-closed')
+            if prepared is not None: assert result.manifest == prepared['manifest']
+            else:
+                for row in result.manifest['hosts']:
+                    hid = row['host_id']
+                    if hid+'.json' not in cp:
+                        assert (row['attempt_status'],row['reason_code']) == (
+                            ('UNKNOWN','OUTCOME_UNKNOWN') if hid in journal['intents'] else ('NOT_ATTEMPTED','NOT_ATTEMPTED'))
+        assert {p.name:p.read_bytes() for p in (run/'checkpoints').glob('*.json')} == cp
+    assert nt._B1_ACTIVE.get() is None and nt._B1_PROJECTION.get() is None and nt._B3_CREATED_WORKER.get() is None
+    assert rs._STORAGE_LEASE.get() is None and signal.getitimer(signal.ITIMER_REAL) == (0.0,0.0)
+    assert handlers == {s:signal.getsignal(s) for s in handlers}
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, ()) == mask
+    assert libc.prctl(37, ctypes.byref(new), 0, 0, 0) == 0 and new.value == old.value
+
+
+@pytest.mark.parametrize('mode', ['foreign-context','foreign-store','closed-root','collision','b1-no-store'])
+def test_native_transport_b3_entry_authority(native, monkeypatch, tmp_path, mode):
+    from tools import batch_execution as nb, native_transport as nt, scan_workflow as sw
+    from tools import run_store as rs
+    source, calls, request, cfg, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True)
+    flags = _a1_flags()
+    ctx = nb._NativeCollectorA2Context(source(overrides={A: dict(common, **flags),
+        B: dict(common, **flags)}), request(pqc_run_id='b3-authority'))
+    root = tmp_path/'private-store'; root.mkdir(mode=0o700)
+    class ForeignStore(rs.RunStore): pass
+    monkeypatch.setattr(nt, '_worker', lambda *a, **k: pytest.fail('unauthorized worker'))
+    store = (ForeignStore if mode == 'foreign-store' else rs.RunStore)(root)
+    try:
+        if mode == 'closed-root': store.close()
+        if mode == 'collision': (root/'b3-authority').mkdir(mode=0o700)
+        if mode == 'b1-no-store':
+            monkeypatch.setattr(rs.RunStore, '_begin_native_v3', lambda *a, **k: pytest.fail('B1 used Store'))
+            rc, result = nb._execute_native_collectors_b1(ctx)
+            assert rc == 6 and result['manifest']['reason_code'] == 'NO_EXECUTABLE_COLLECTORS'
+            assert all(not row['terminal']['attempted'] for row in result['hosts'])
+        elif mode in ('foreign-context','foreign-store'):
+            with pytest.raises(nb.Denied):
+                sw._execute_native_scan_workflow(object() if mode == 'foreign-context' else ctx, store)
+            assert not ctx._batch_used
+        else:
+            with pytest.raises(sw._WorkflowError) as caught:
+                sw._execute_native_scan_workflow(ctx, store)
+            assert caught.value.stage == 'RESERVATION' and caught.value.batch_rc is None
+            assert not caught.value.publication_unconfirmed
+            if mode == 'collision': assert caught.value.store_code == 'RUN_ID_COLLISION'
+        assert not marker.exists() and calls() == [['--list']]
+        assert not (root/'b3-authority'/'journal.json').exists()
+        assert not (root/'b3-authority'/'run_manifest.json').exists()
+        if mode == 'b1-no-store': assert not list(root.iterdir())
+    finally: store.close()
+    assert nt._B1_ACTIVE.get() is None and nt._B1_PROJECTION.get() is None and rs._STORAGE_LEASE.get() is None
