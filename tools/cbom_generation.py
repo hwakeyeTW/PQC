@@ -227,6 +227,12 @@ class _V3BatchInputs(_BatchInputs):
         crypto = portal_indexes._project_v3_crypto_indexes(published)
         assets = portal_asset_indexes._project_v3_asset_indexes(published)
         super().__init__(published, crypto, assets)
+        # One native key context per trusted batch, never a fleet replay for
+        # each host. The existing synthetic proof path remains unchanged.
+        self._key_context = None
+        if published.manifest['run_kind'] == 'NATIVE_SCAN':
+            self.charge(1)
+            self._key_context = portal_indexes._v3_projection_context(published)
         assessed = published.artifacts.get('assessed_evidence.json')
         self.assessed_sha256 = None if assessed is None else hashlib.sha256(assessed).hexdigest()
         self.retain_projections = retain_projections
@@ -912,7 +918,10 @@ class _V3Projection(_Projection):
 
     def standalone_keys(self):
         from tools import cbom_ssh_keys as sk, scan_collectors as bridge
-        proof = sk._project_verified_v3_keys(self.pub, self.hid)
+        if self._batch._key_context is None:
+            proof = sk._project_verified_v3_keys(self.pub, self.hid)
+        else:
+            proof = sk._project_verified_v3_keys(self.pub, self.hid, _context=self._batch._key_context)
         _require(type(proof) is sk._Projection and proof.run_id == self.rid
                  and proof.host_id == self.hid and proof.recovery is self.pub.manifest['recovery']
                  and proof.host_state == self.host['host_state']

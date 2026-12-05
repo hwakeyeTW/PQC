@@ -6437,7 +6437,7 @@ def test_native_transport_b3_entry_authority(native, monkeypatch, tmp_path, mode
     assert nt._B1_ACTIVE.get() is None and nt._B1_PROJECTION.get() is None and rs._STORAGE_LEASE.get() is None
 
 
-def _b4a_actual(native, monkeypatch, tmp_path, mode):
+def _b4a_actual(native, monkeypatch, tmp_path, mode, *, receipt_hook=None, run_id='b4a-product'):
     """Actual B3 publication or unprepared recovery, never a fabricated snapshot."""
     import errno
     from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
@@ -6453,7 +6453,7 @@ def _b4a_actual(native, monkeypatch, tmp_path, mode):
     if mode == 'recovery':
         overrides[C] = dict(common, ansible_connection='ssh', **all_flags)
         extra = dict(pqc_scan_groups=['pqc_targets', 'excluded'], pqc_max_hosts=3)
-    rid = 'b4a-product'
+    rid = run_id
     ctx = nb._NativeCollectorA2Context(source(overrides=overrides), request(pqc_run_id=rid, **extra))
     root = tmp_path / 'private-store'; root.mkdir(mode=0o700)
     observed = []
@@ -6464,6 +6464,9 @@ def _b4a_actual(native, monkeypatch, tmp_path, mode):
             out.write(json.dumps([target, producer, stage])+'\n')
         receipt = _a2_receipt(nt, producer, stage,
             'unknown-cleanup' if mode == 'stopped' and target == A and producer == br.CERT else 'all')
+        if receipt_hook is not None:
+            receipt = receipt_hook(nt, target, producer, stage, receipt)
+            nt._validator(producer, a2=True)(receipt, stage)
         return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': stage}}, receipt=receipt)).encode(), b''
     finish = nt._B1Session.finish
     def capture(session, *args):
@@ -6671,4 +6674,311 @@ def test_native_transport_b4a_snapshot_rejections(native, monkeypatch, tmp_path)
 
 
 def test_native_transport_b4a_public_deny(native):
+    test_no_public_live_contract(native)
+
+
+@pytest.mark.parametrize('mode', ['all', 'mixed', 'key-only', 'disabled', 'stopped', 'recovery',
+                                  'partial', 'max-empty', 'unknown', 'ssh-cleanup'])
+def test_native_transport_b4b_actual(native, monkeypatch, tmp_path, mode):
+    from copy import deepcopy
+    import socket
+    import urllib.request
+    import test_cbom_ssh_keys as kf
+    import test_cbom_v3_generation as cf
+    from tools import (cbom_generation as g, cbom_ssh_keys as sk, cbom_validation as validator,
+                       portal_indexes as pi, native_replay as nr, run_store as rs,
+                       run_store_v3 as v3, scan_collectors as br, evidence, assessment)
+    fp = 'b' * 64
+
+    def receipts(nt, target, producer, stage, receipt):
+        if producer != br.SSH or stage != 'keys':
+            return receipt
+        if mode == 'ssh-cleanup' and target == A:
+            return _a2_receipt(nt, producer, stage, 'unknown-cleanup')
+        if mode == 'partial' and target == A:
+            receipt['payload'].update(state='PARTIAL', reason='KEY_GAP', gaps=['KEY_TYPE_UNKNOWN'], rows=[
+                kf.key(1, fp), kf.key(2, fp), kf.key(3, kf.FP2, 'ssh-rsa', 3072),
+                kf.key(4, kf.FP_UNKNOWN, 'ssh-fixture-unknown', None, 'UNKNOWN_TYPE')])
+        elif mode == 'max-empty':
+            receipt['payload']['rows'] = [kf.key(i, f'{i:064x}') for i in range(32)] if target == A else []
+        elif mode == 'unknown' and target == A:
+            receipt['payload'] = br._ssh_slot('UNKNOWN', 'SOURCE_MISSING')
+        return receipt
+
+    variant = mode if mode in ('all', 'mixed', 'key-only', 'disabled', 'stopped', 'recovery') else 'all'
+    pub, root = _b4a_actual(native, monkeypatch, tmp_path, variant, receipt_hook=receipts, run_id='b4b-native')
+    before, original = cf.disk(root), deepcopy(pub)
+    rid = pub.manifest['run_id']
+    hosts = {r['target_id']: r for r in pub.manifest['hosts']}
+    proofs = {t: sk._project_verified_v3_keys(pub, h['host_id']) for t, h in hosts.items()}
+    a, b = proofs[A], proofs[B]
+    if mode in ('all', 'partial'):
+        assert len(a.keys) == (2 if mode == 'partial' else 1) and len(b.keys) == 1
+        ka = next(k for k in a.keys if k.fingerprint_sha256 == fp)
+        assert b.keys[0].fingerprint_sha256 == fp and ka.asset_id != b.keys[0].asset_id
+        assert set(ka.evidence_ids).isdisjoint(b.keys[0].evidence_ids)
+        assert len(ka.evidence_ids) == (2 if mode == 'partial' else 1)
+        if mode == 'partial':
+            assert a.collection_state == 'PARTIAL'
+            assert {o.reason for o in a.omissions} == {'KEY_COLLECTION_PARTIAL', 'UNKNOWN_KEY_TYPE'}
+    elif mode == 'mixed':
+        assert not a.keys and a.omissions[0].reason == 'KEYS_DISABLED' and len(b.keys) == 1
+    elif mode == 'key-only':
+        assert len(a.keys) == 1 and not b.keys
+        assert not any(r['host_id'] == a.host_id and r['scope_key'] == 'ssh-config' and
+                       r['collection_state'] in ('COLLECTED', 'PARTIAL') for r in pub.document['collections'])
+    elif mode == 'disabled':
+        assert not a.keys and not b.keys and a.omissions[0].reason == b.omissions[0].reason == 'KEYS_DISABLED'
+    elif mode == 'recovery':
+        assert len(a.keys) == 1 and a.recovery and not b.keys and b.omissions[0].reason == 'OUTCOME_UNKNOWN'
+        assert not proofs[C].keys and proofs[C].omissions[0].reason == 'NOT_ATTEMPTED'
+        assert pub.assessed is None and pub.manifest['finished_at'] is None
+    elif mode == 'max-empty':
+        assert len(a.keys) == 32 and not a.omissions and not b.keys and b.omissions[0].reason == 'NO_KEYS_OBSERVED'
+    elif mode == 'unknown':
+        assert not a.keys and a.collection_state == 'UNKNOWN' and a.omissions[0].reason == 'KEY_COLLECTION_UNAVAILABLE'
+    elif mode == 'ssh-cleanup':
+        assert not a.keys and not b.keys
+        assert not any(r['host_id'] == a.host_id and r['collector_id'] == br.SSH for r in pub.document['collections'])
+        assert f'details/{a.host_id}/{v3.PRODUCER_SLOTS[br.SSH]}.json' not in pub.artifacts
+    else:  # committed SSH before the later CERT cleanup stop
+        assert not b.keys and b.attempt_status == 'NOT_ATTEMPTED'
+        if a.host_state in ('COMPLETE', 'PARTIAL'):
+            assert len(a.keys) == 1
+
+    batch = g._prepare_v3_cbom_batch(pub, retain_projections=True)
+    assert batch._key_context.published is pub and batch._key_context.native is True
+    def deny(*args, **kw):
+        pytest.fail('unexpected I/O, producer replay, assessment or repeated fleet context')
+    pairs = {}
+    with monkeypatch.context() as trap:
+        for obj, name in ((pi, '_v3_projection_context'), (rs.RunStore, 'open_v3'),
+                          (rs.RunStore, 'recover_v3'), (nr, '_replay_host'), (nr, '_replay_run'),
+                          (assessment, '_evaluate_v3_raw'), (br, '_normalize_offline_native_prefix'),
+                          (socket, 'socket'), (urllib.request, 'urlopen'), (subprocess, 'Popen')):
+            trap.setattr(obj, name, deny)
+        for target, h in hosts.items():
+            hid = h['host_id']; proof = proofs[target]
+            assert sk._project_verified_v3_keys(pub, hid, _context=batch._key_context) == proof
+            pair = pairs[hid] = g._build_v3_cbom_projection_bytes(pub, hid, batch=batch)
+            bom, p = map(json.loads, pair)
+            assert (cf.raw(bom), cf.raw(p)) == pair
+            assert validator.validate_cbom_bytes(pair[0]) == validator.ValidationResult()
+            assert batch.completed_pairs[hid] == tuple((len(raw), cf.digest(raw)) for raw in pair)
+            assert p['bom_sha256'] == cf.digest(pair[0]) and p['evidence_sha256'] == cf.digest(pub.artifacts['evidence.json'])
+            assert (p['version'], p['host_id'], p['run_id'], p['source_kind']) == (1, hid, rid, 'NATIVE_COLLECTOR')
+            assert p['coverage']['certificate_key_scope'] == cf.SCOPE
+            assert {'name': 'pqc:b1:scope', 'value': cf.SCOPE} in bom['metadata']['component']['properties']
+            assert p['coverage']['cff_sha256'] == (cf.digest(pub.artifacts['cff_projection.json'])
+                   if 'cff_projection.json' in pub.artifacts else None)
+            assert p['coverage']['recovery'] is pub.manifest['recovery']
+            rows = {r['evidence_id']: r for r in pub.document['evidence'] if r['host_id'] == hid}
+            assets = {r['asset_id']: r for r in pub.document['assets'] if r['host_id'] == hid}
+            claims = {r['claim_id']: r for r in (pub.assessed or pub.document)['claims'] if r['subject']['host_id'] == hid}
+            assert set(p['observations']) == set(rows) and set(p['claims']) == set(claims)
+            for n in p['nodes'].values():
+                assert n['host_id'] == hid and set(n['asset_ids']) <= assets.keys() and set(n['evidence_ids']) <= rows.keys()
+                assert set(n['collection_ids']) == {rows[e]['collection_id'] for e in n['evidence_ids']}
+                assert set(n['claim_ids']) <= claims.keys()
+            for e in p['relationships']:
+                assert e['from'] in p['nodes'] and e['to'] in p['nodes'] and e['evidence_id'] in rows
+            assert p['coverage']['standalone_key_coverage'] == {
+                'attempt_status': proof.attempt_status, 'collection_state': proof.collection_state,
+                'projected_asset_ids': sorted(k.asset_id for k in proof.keys),
+                'omissions': sorted([{'reason': o.reason, 'evidence_ids': list(o.evidence_ids),
+                    'collection_ids': list(o.collection_ids), 'asset_ids': list(o.asset_ids)} for o in proof.omissions], key=g._serial)}
+            for o in proof.omissions:
+                assert {'reason': 'STANDALONE_PUBLIC_KEY_' + o.reason, 'evidence_ids': list(o.evidence_ids),
+                        'asset_ids': list(o.asset_ids), 'portal_group_id': None} in p['omitted']
+            by_ref = {c['bom-ref']: c for c in bom['components']}
+            standalone = {ref: n for ref, n in p['nodes'].items() if n.get('identity_basis') == cf.BASIS}
+            assert len(standalone) == len(proof.keys)
+            for k in proof.keys:
+                ref = g._id('cbom', [rid, hid, 'standalone-public-key', k.asset_id]); n = standalone[ref]
+                assert k.asset_id == evidence.asset_id(hid, 'public_key', 'sha256-' + k.fingerprint_sha256, run_id=rid)
+                assert n['kind'] == 'PUBLIC_KEY' and n['asset_ids'] == [k.asset_id]
+                assert n['collection_ids'] == list(k.collection_ids) and n['evidence_ids'] == list(k.evidence_ids)
+                assert n['key_type'] == k.key_type and n['key_fingerprint_sha256'] == k.fingerprint_sha256
+                assert n['algorithm_state'] == 'UNKNOWN' and not n['algorithm_evidence_ids']
+                assert by_ref[ref]['cryptoProperties'] == {'assetType': 'related-crypto-material',
+                        'relatedCryptoMaterialProperties': {'type': 'public-key', 'size': k.bits}}
+                assert not any(ref in (e['from'], e['to']) for e in p['relationships'])
+                assert not any(ref == d['ref'] or ref in d['dependsOn'] for d in bom['dependencies'])
+            if mode in ('all', 'partial', 'max-empty'):
+                certs = {ref for ref, n in p['nodes'].items() if n['kind'] == 'CERTIFICATE'}
+                bound = {ref: n for ref, n in p['nodes'].items() if n.get('identity_basis') == 'CERTIFICATE_BOUND_SUBJECT_KEY'}
+                assert certs and bound and not set(bound) & set(standalone)
+                assert all(n['certificate_ref'] in certs and n['key_fingerprint_sha256'] is None for n in bound.values())
+                assert any(e['kind'] == 'CERTIFICATE_SIGNATURE_ALGORITHM' for e in p['relationships'])
+            for forbidden in (b'source_ref', b'config_evidence_ids', b'ssh-fixture-unknown', kf.FP_UNKNOWN.encode(),
+                              b'a-address.example.invalid', b'CN=fixture-ca', b'private_key'):
+                assert forbidden not in b''.join(pair)
+            if proof.collection_state is not None:
+                for r in kf.key_record(pub, hid)['observations']:
+                    assert r['row']['source_ref'].encode() not in b''.join(pair)
+    with rs.RunStore(root) as store:
+        for hid, pair in pairs.items():
+            assert g.build_cbom_v3_bytes(store, rid, hid) == pair
+    assert cf.disk(root) == before and pub == original
+
+
+def test_native_transport_b4b_snapshot_rejections(native, monkeypatch, tmp_path):
+    from copy import deepcopy
+    import hashlib
+    import test_cbom_ssh_keys as kf
+    import test_cbom_v3_generation as cf
+    from tools import (cbom_ssh_keys as sk, cbom_generation as g, portal_indexes as pi,
+                       run_store_v3 as v3, run_store_v2 as v2, scan_collectors as br, ssh_posture as ssh)
+    pub, root = _b4a_actual(native, monkeypatch, tmp_path, 'all', run_id='b4b-rejections')
+    before = cf.disk(root); hid, other = pub.manifest['expected_host_ids']
+    context = pi._v3_projection_context(pub)
+    with pytest.raises(sk._ProjectionError, match='INVALID_V3_KEY_PROOF'):
+        sk._project_verified_v3_keys(deepcopy(pub), hid, _context=context)
+    with pytest.raises(sk._ProjectionError, match='UNKNOWN_EXPECTED_HOST'):
+        sk._project_verified_v3_keys(pub, 'h-' + '0'*64)
+    batch = g._prepare_v3_cbom_batch(pub)
+    with pytest.raises(g.CBOMGenerationError, match='CBOM_SOURCE_INVALID'):
+        g._build_v3_cbom_projection_bytes(deepcopy(pub), hid, batch=batch)
+    for defect in ('source', 'kind', 'run', 'host', 'prefix', 'facts', 'prefix-hash',
+                   'prefix-ref', 'facts-ref', 'slot', 'companion', 'companion-ref',
+                   'companion-source', 'companion-time', 'key-metadata', 'key-evidence', 'raw-source'):
+        bad = deepcopy(pub); m = bad.manifest
+        path = f'details/{hid}/{kf.SLOT}.json'
+        pp = f'details/{hid}/{v3.NATIVE_PREFIX}.json'
+        fp = f'details/{hid}/{v3.NATIVE_HOST_FACTS}.json'
+        e = next(r for r in m['artifacts'] if r['path'] == path)
+        prefix = next(r for r in m['artifacts'] if r['path'] == pp)
+        facts = next(r for r in m['artifacts'] if r['path'] == fp)
+        if defect == 'source': m['source'] = deepcopy(v2.SOURCE)
+        elif defect == 'kind': m['run_kind'] = 'SYNTHETIC'
+        elif defect == 'run': m['run_id'] = 'foreign'
+        elif defect == 'host': e['host_id'] = other
+        elif defect == 'prefix': kf._set_artifact(bad, pp, bad.artifacts[f'details/{other}/{v3.NATIVE_PREFIX}.json'])
+        elif defect == 'facts': kf._set_artifact(bad, fp, bad.artifacts[f'details/{other}/{v3.NATIVE_HOST_FACTS}.json'])
+        elif defect == 'prefix-hash': prefix['sha256'] = '0'*64
+        elif defect == 'prefix-ref': prefix['collection_ids'] = []
+        elif defect == 'facts-ref': facts['asset_ids'] = prefix['asset_ids'][:1]
+        elif defect == 'slot': e['slot'] = v3.HANDOFF
+        elif defect == 'companion': kf._set_artifact(bad, path, bad.artifacts[f'details/{other}/{kf.SLOT}.json'])
+        elif defect == 'companion-ref': e['evidence_ids'] = []
+        elif defect == 'raw-source':
+            row = next(r for r in bad.document['evidence'] if r['host_id'] == hid and r['source']['producer_id'] == br.SSH)
+            row['source']['origin_ref'] = 'foreign'
+        else:
+            detail = json.loads(bad.artifacts[path]); key = next(r for r in detail['records'] if r['slot'] == 'keys')['observations'][0]
+            if defect == 'companion-source': detail['source']['origin_ref'] = 'foreign'
+            elif defect == 'companion-time': detail['observed_at'] = '2026-01-01T00:00:00Z'
+            elif defect == 'key-metadata': key['row']['bits'] = 384
+            else: key['evidence_id'] = next(r['evidence_id'] for r in bad.document['evidence'] if r['host_id'] == other)
+            detail.pop('detail_sha256'); detail['detail_sha256'] = hashlib.sha256(ssh.canonical(detail)).hexdigest()
+            kf._set_artifact(bad, path, ssh.canonical(detail))
+        unchanged = deepcopy(bad)
+        with pytest.raises(sk._ProjectionError) as err:
+            sk._project_verified_v3_keys(bad, hid)
+        assert str(err.value) in ('INVALID_V3_KEY_PROOF', 'UNVERIFIED_V3_SNAPSHOT'), defect
+        assert bad == unchanged, defect
+    assert cf.disk(root) == before
+
+
+def test_native_transport_b4b_pair_validation_and_limits(native, monkeypatch, tmp_path):
+    from copy import deepcopy
+    import builtins
+    import test_cbom_v3_generation as cf
+    from tools import cbom_generation as g, cbom_ssh_keys as sk, cbom_validation as validator
+    from tools import run_store as rs, portal_indexes as pi, portal_asset_indexes as ai
+    pub, root = _b4a_actual(native, monkeypatch, tmp_path, 'key-only', run_id='b4b-pair-limits')
+    original, before = deepcopy(pub), cf.disk(root)
+    hid = next(h['host_id'] for h in pub.manifest['hosts'] if h['target_id'] == A)
+    batch = g._prepare_v3_cbom_batch(pub)
+    pair = g._build_v3_cbom_projection_bytes(pub, hid, batch=batch)
+    assert validator.validate_cbom_bytes(pair[0]) == validator.ValidationResult()
+    size = sum(map(len, pair))
+    assert g._build_v3_cbom_projection_bytes(pub, hid, batch=batch, limit=size) == pair
+    for limit in (size-1, 0, g.MAX_BYTES+1):
+        with pytest.raises(g.CBOMGenerationError, match='^CBOM_SIZE_LIMIT$'):
+            g._build_v3_cbom_projection_bytes(pub, hid, batch=batch, limit=limit)
+    p = g._V3Projection(pub, hid, include_certificates=True, batch=batch); p.finish()
+    with monkeypatch.context() as mp:
+        mp.setattr(g, 'MAX_MEMBERSHIPS', p.cost)
+        assert g._build_v3_cbom_projection_bytes(pub, hid, batch=batch) == pair
+        mp.setattr(g, 'MAX_MEMBERSHIPS', p.cost-1)
+        with pytest.raises(g.CBOMGenerationError, match='^CBOM_MEMBERSHIP_LIMIT$'):
+            g._build_v3_cbom_projection_bytes(pub, hid, batch=batch)
+    with monkeypatch.context() as mp:
+        mp.setattr(g, '_MAX_BATCH_MEMBERSHIPS', batch.cost)
+        assert g._prepare_v3_cbom_batch(pub).cost == batch.cost
+        mp.setattr(g, '_MAX_BATCH_MEMBERSHIPS', batch.cost-1)
+        with pytest.raises(g.CBOMGenerationError, match='^CBOM_MEMBERSHIP_LIMIT$'):
+            g._prepare_v3_cbom_batch(pub)
+    for mod, code in ((pi, 'CRYPTO_INDEX_SIZE_LIMIT'), (ai, 'ASSET_INDEX_SIZE_LIMIT')):
+        with monkeypatch.context() as mp:
+            mp.setattr(mod, '_MAX_JSON', 64)
+            with pytest.raises(g.CBOMGenerationError, match='^'+code+'$'):
+                g._prepare_v3_cbom_batch(pub)
+    with monkeypatch.context() as mp:
+        empty = tmp_path/'missing-schema'; empty.mkdir(mode=0o700)
+        mp.setattr(validator, '_SCHEMA_DIR', empty)
+        with pytest.raises(g.CBOMGenerationError, match='^SCHEMA_UNAVAILABLE$'):
+            g._build_v3_cbom_projection_bytes(pub, hid, batch=batch)
+    with monkeypatch.context() as mp:
+        real_import = builtins.__import__
+        def no_schema_engine(name, *a, **kw):
+            if name == 'jsonschema' or name.startswith('jsonschema.'):
+                raise ImportError('fixture missing engine')
+            return real_import(name, *a, **kw)
+        mp.setattr(builtins, '__import__', no_schema_engine)
+        with pytest.raises(g.CBOMGenerationError, match='^SCHEMA_ENGINE_UNAVAILABLE$'):
+            g._build_v3_cbom_projection_bytes(pub, hid, batch=batch)
+    finish = g._V3Projection.finish
+    with monkeypatch.context() as mp:
+        def bad_finish(self):
+            b, p = finish(self)
+            b['dependencies'].append({'ref': hid, 'dependsOn': ['missing-fixture-bom-ref']})
+            return b, p
+        mp.setattr(g._V3Projection, 'finish', bad_finish)
+        with pytest.raises(g.CBOMGenerationError, match='^REFERENCE_DANGLING$'):
+            g._build_v3_cbom_projection_bytes(pub, hid, batch=batch)
+    proof_fn = sk._project_verified_v3_keys
+    with monkeypatch.context() as mp:
+        def bad_proof(published, host_id, *, _context=None):
+            proof = proof_fn(published, host_id, _context=_context)
+            return proof._replace(keys=(proof.keys[0]._replace(host_id='h-'+'0'*64),))
+        mp.setattr(sk, '_project_verified_v3_keys', bad_proof)
+        with pytest.raises(g.CBOMGenerationError, match='^CBOM_SOURCE_INVALID$'):
+            g._build_v3_cbom_projection_bytes(pub, hid, batch=batch)
+    assert pub == original and cf.disk(root) == before
+
+
+def test_native_transport_b4b_store_tamper_and_run_isolation(native, monkeypatch, tmp_path):
+    import test_cbom_ssh_keys as kf
+    import test_cbom_v3_generation as cf
+    from tools import cbom_generation as g, cbom_ssh_keys as sk, run_store as rs
+    a, ra = _b4a_actual(native, monkeypatch, tmp_path, 'key-only', run_id='b4b-run-a')
+    other = tmp_path/'other'; other.mkdir(mode=0o700)
+    second_fixture = globals()['native'].__wrapped__(other)
+    b, rb = _b4a_actual(second_fixture, monkeypatch, other, 'key-only', run_id='b4b-run-b')
+    ids = [next(h['host_id'] for h in p.manifest['hosts'] if h['target_id'] == A) for p in (a,b)]
+    ka, kb = (sk._project_verified_v3_keys(p, h).keys[0] for p,h in zip((a,b),ids))
+    assert ka.fingerprint_sha256 == kb.fingerprint_sha256 and ka.asset_id != kb.asset_id
+    before = cf.disk(ra), cf.disk(rb)
+    with rs.RunStore(ra) as sa, rs.RunStore(rb) as sb:
+        ba, bb = (json.loads(g.build_cbom_v3_bytes(s, p.manifest['run_id'], h)[1]) for s,p,h in zip((sa,sb),(a,b),ids))
+        refs = [{r for r,n in p['nodes'].items() if n.get('identity_basis') == cf.BASIS} for p in (ba,bb)]
+        assert refs[0] and refs[1] and refs[0].isdisjoint(refs[1])
+        with pytest.raises(g.CBOMGenerationError, match='^CBOM_SOURCE_INVALID$'):
+            g.build_cbom_v3_bytes(sb, a.manifest['run_id'], ids[0])
+        with pytest.raises(g.CBOMGenerationError, match='^CBOM_HOST_NOT_FOUND$'):
+            g.build_cbom_v3_bytes(sa, a.manifest['run_id'], 'h-'+'0'*64)
+        with pytest.raises(g.CBOMGenerationError, match='^CBOM_SOURCE_INVALID$'):
+            g.build_cbom_bytes(sa, a.manifest['run_id'], ids[0], include_certificates=True)
+    assert (cf.disk(ra), cf.disk(rb)) == before
+    path = f'details/{ids[0]}/{kf.SLOT}.json'
+    (ra/a.manifest['run_id']/path).write_bytes(a.artifacts[path]+b' ')
+    def deny(*args, **kwargs): pytest.fail('invalid Store entered projection')
+    monkeypatch.setattr(g, '_prepare_v3_cbom_batch', deny)
+    with rs.RunStore(ra) as sa, pytest.raises(g.CBOMGenerationError, match='^CBOM_SOURCE_INVALID$'):
+        g.build_cbom_v3_bytes(sa, a.manifest['run_id'], ids[0])
+
+
+def test_native_transport_b4b_public_deny(native):
     test_no_public_live_contract(native)
