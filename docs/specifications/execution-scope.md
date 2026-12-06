@@ -311,9 +311,19 @@ restoration remedy is allowed only with matching ownership readback. A
 restoration fault remains a failure even if the remedy restores state.
 After the final owned pending observation and handler handoff, subsequent
 signals belong to the caller; they do not rewrite committed output or repeat
-work. A short mask is never deliberately retained across stdout or Storage
-I/O. Persistent inability to restore it is a cleanup failure, not proof of
-normal ownership. Informational Execute help is also deferred until cleanup;
+work. A genuine raising caller (KeyboardInterrupt) is preserved through
+remaining owned cleanup and propagated, including through the private Native
+workflow boundary. It is neither an invocation cancellation nor a storage or
+stdout I/O failure. The Native-to-CLI non-raising latch still observes
+invocation cancellation. Python main(argv) propagates the original caller
+exception; the direct Execute script ends with process status 130, not a new
+Scan Result Code. No new successful result is emitted after caller termination;
+already emitted bytes are not repeated or rolled back, and the direct script
+must not retry a blocked stdout flush during interpreter shutdown. Preserve genuine batch
+facts and the original failure disposition in private exception context, with
+any distinct signal cleanup fault retained. A short mask is never deliberately
+retained across stdout or Storage I/O. Persistent inability to restore it is
+a cleanup failure, not proof of normal ownership. Informational Execute help is also deferred until cleanup;
 OS-forced termination is not a promise of a JSON result. Output failure is
 not success and must not cause a retry. The original plan-only signal
 semantics are unchanged.

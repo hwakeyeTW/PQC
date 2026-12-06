@@ -8829,3 +8829,555 @@ def test_native_transport_entry_cli_r3_help_handoff(native,monkeypatch,tmp_path,
         assert stdout.startswith('usage:') and '--execute' in stdout and '--plan-only' in stdout and not stderr
         assert _entry_cli_state()==state
     assert not f[3]() and not f[4] and not f[5] and not f[2].exists() and not list(f[1].iterdir())
+
+
+# ENTRY-CLI R4: deliver real caller-owned signals only at the reverse transfer.
+def _r4_caller(monkeypatch, *, owner='cli', point='unmask', signame='SIGINT', raising=True):
+    import contextlib
+    import signal
+    from tools import pqc_scan as cli
+    @contextlib.contextmanager
+    def caller_scope():
+        sig = getattr(signal, signame)
+        real_mask, real_signal = signal.pthread_sigmask, signal.signal
+        original = real_mask(signal.SIG_BLOCK, ())
+        assert sig not in original
+        delivered, exceptions, injected = [], [], []
+        pid = os.getpid()
+        def caller(s, frame):
+            delivered.append(s)
+            if raising:
+                try:
+                    if s == signal.SIGINT:
+                        signal.default_int_handler(s, frame)
+                    raise KeyboardInterrupt
+                except KeyboardInterrupt as exc:
+                    exceptions.append(exc)
+                    raise
+        previous = real_signal(sig, caller)
+        def mask(how, value):
+            frame = sys._getframe(1)
+            obj = frame.f_locals.get('self')
+            returning = frame.f_locals.get('returning')
+            module = cli.__name__ if owner == 'cli' else '_pqc_scope_contract'
+            if (os.getpid() == pid and not injected and returning and obj is not None
+                    and type(obj).__module__ == module and type(obj).__name__ == '_SignalOwnership'
+                    and signal.getsignal(sig) is caller):
+                current = real_mask(signal.SIG_BLOCK, ())
+                at_unmask = (point == 'unmask' and frame.f_code.co_name == '_transition'
+                             and how == signal.SIG_SETMASK and sig in current and sig not in value)
+                at_readback = (point == 'readback' and frame.f_code.co_name == '_mask'
+                               and how == signal.SIG_BLOCK and not value and sig not in current)
+                if at_unmask or at_readback:
+                    assert sig not in signal.sigpending()
+                    injected.append(sig)
+                    os.kill(os.getpid(), sig)
+                    if at_unmask:
+                        assert sig in signal.sigpending()
+            return real_mask(how, value)
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(signal, 'pthread_sigmask', mask)
+                yield caller, sig, delivered, exceptions, injected
+        finally:
+            # Test-only restoration of the caller installed for this test.
+            real_mask(signal.SIG_BLOCK, {sig})
+            if sig in signal.sigpending(): signal.sigtimedwait({sig}, 0)
+            real_signal(sig, previous)
+            real_mask(signal.SIG_SETMASK, original)
+    return caller_scope()
+
+
+def _r4_check_caller(observed, state, exc=None):
+    import signal
+    caller, sig, delivered, exceptions, injected = observed
+    assert injected == delivered == [sig] and sig not in signal.sigpending()
+    assert signal.getsignal(sig) is caller and _entry_cli_state() == state
+    assert exceptions == ([] if exc is None else [exc])
+    if exc is not None:
+        assert type(exc) is KeyboardInterrupt and exceptions[0] is exc
+
+
+def test_native_transport_entry_cli_r4_control(monkeypatch):
+    import signal
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    original = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        os.kill(os.getpid(), signal.SIGINT)
+        assert signal.SIGINT in signal.sigpending()
+        with pytest.raises(KeyboardInterrupt):
+            signal.pthread_sigmask(signal.SIG_SETMASK, original)
+        assert signal.SIGINT not in signal.sigpending()
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        signal.pthread_sigmask(signal.SIG_SETMASK, original)
+
+
+@pytest.mark.parametrize('point,signame,raising', [('unmask','SIGINT',False),
+    ('unmask','SIGINT',True), ('readback','SIGINT',True), ('unmask','SIGTERM',True)])
+def test_native_transport_entry_cli_r4_help(monkeypatch, capsys, point, signame, raising):
+    from tools import pqc_scan as cli
+    with _r4_caller(monkeypatch, point=point, signame=signame, raising=raising) as observed:
+        state = _entry_cli_state()
+        if raising:
+            with pytest.raises(KeyboardInterrupt) as caught:
+                cli.main(['--execute','--help'])
+            exc = caught.value
+            assert exc._pqc_execution_rc == 0
+            r = exc._pqc_execution_result
+            assert r.keys() == _ENTRY_RESULT_KEYS and not r['interrupted'] and r['batch_rc'] is None
+        else:
+            assert cli.main(['--execute','--help']) == 0
+            exc = None
+        _r4_check_caller(observed, state, exc)
+        stdout, stderr = capsys.readouterr()
+        assert not stderr
+        assert (not stdout) if raising else (stdout.startswith('usage:') and '--execute' in stdout)
+
+
+def test_native_transport_entry_cli_r4_output_delivery(monkeypatch, capsys):
+    import builtins
+    import signal
+    from tools import pqc_scan as cli
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    real_print = builtins.print
+    seen = []
+    def output(*args, **kwargs):
+        if args and isinstance(args[0], str) and args[0].startswith('usage:'):
+            assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            assert signal.SIGINT not in signal.pthread_sigmask(signal.SIG_BLOCK, ())
+            prefix = args[0][:17]
+            seen.append(prefix)
+            real_print(prefix, end='', flush=True)
+            os.kill(os.getpid(), signal.SIGINT)
+        return real_print(*args, **kwargs)
+    try:
+        state = _entry_cli_state()
+        with monkeypatch.context() as mp:
+            mp.setattr(builtins, 'print', output)
+            with pytest.raises(KeyboardInterrupt) as caught:
+                cli.main(['--execute','--help'])
+        stdout, stderr = capsys.readouterr()
+        assert len(seen) == 1 and stdout == seen[0] and not stderr
+        assert caught.value._pqc_execution_rc == 0 and not caught.value._pqc_execution_result['interrupted']
+        assert _entry_cli_state() == state
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+@pytest.mark.parametrize('signame',['SIGINT','SIGTERM'])
+def test_native_transport_entry_cli_r4_script_130(tmp_path, signame):
+    # Execute the actual file as __main__ in an isolated Python process. The
+    # test-only runpy bootstrap injects a real self signal at the actual last
+    # unmask; the original script (not the bootstrap) determines exit status.
+    script = ROOT/'tools/pqc_scan.py'
+    probe = r'''
+import os, runpy, signal, sys
+path, name = sys.argv[1:]
+sig = getattr(signal, name)
+real = signal.pthread_sigmask
+seen = []
+def mask(how, value):
+    f = sys._getframe(1)
+    obj = f.f_locals.get('self')
+    if (not seen and f.f_code.co_name == '_transition' and f.f_locals.get('returning')
+            and obj is not None and type(obj).__module__ == '__main__'
+            and how == signal.SIG_SETMASK and sig not in value):
+        h = signal.getsignal(sig)
+        assert h is signal.default_int_handler if sig == signal.SIGINT else h.__name__ == 'terminate'
+        assert sig in real(signal.SIG_BLOCK, ()) and sig not in signal.sigpending()
+        seen.append(sig); os.kill(os.getpid(), sig)
+        assert sig in signal.sigpending()
+    return real(how, value)
+signal.pthread_sigmask = mask
+sys.argv = [path, '--execute', '--help']
+runpy.run_path(path, run_name='__main__')
+raise AssertionError('script did not terminate')
+'''
+    result = subprocess.run([sys.executable, '-I', '-B', '-c', probe, str(script), signame],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 130 and result.stdout == result.stderr == '', (
+        result.returncode, result.stdout, result.stderr)
+    print('R4_ACTUAL_SCRIPT_PROCESS_STATUS', signame, result.returncode, flush=True)
+
+
+def _r4_finalize_witness(monkeypatch):
+    from tools import run_store_v3 as v3
+    real = v3.Writer._native_finalize
+    witnessed = []
+    def finalize(writer, result, rc):
+        published = real(writer, result, rc)
+        witnessed.append(published)
+        return published
+    monkeypatch.setattr(v3.Writer, '_native_finalize', finalize)
+    return witnessed
+
+
+def _r4_assert_published(f, witnessed, *, check_root=True):
+    from tools import run_store as rs
+    assert f[3]() == [['--list']] and len(f[5]) == 1
+    assert len(f[2].read_text().splitlines()) == 8 and len(witnessed) == 1
+    for writer, fd, lock in f[5]:
+        assert writer._fd is None and writer._lock is None and writer._native_grant.revoked
+        for owned in (fd, lock):
+            with pytest.raises(OSError) as error: os.fstat(owned)
+            assert error.value.errno == 9
+    if check_root:
+        assert len(f[4]) == 1
+        for root, fd in f[4]:
+            assert root._fd is None
+            with pytest.raises(OSError) as error: os.fstat(fd)
+            assert error.value.errno == 9
+    with rs.RunStore(f[1]) as store:
+        actual = store.open_v3('entry-cli')
+        assert actual == witnessed[0] and actual.manifest['batch_rc'] == 0
+        assert actual.manifest['run_state'] == 'COMPLETE'
+        assert json.loads(actual.artifacts['native-run-facts.json'])['interrupted'] is False
+    assert len(f[2].read_text().splitlines()) == 8 and len(witnessed) == 1
+
+
+@pytest.mark.parametrize('signame',['SIGINT','SIGTERM'])
+def test_native_transport_entry_cli_r4_published_caller(native, monkeypatch, tmp_path, capsys, signame):
+    from tools import pqc_scan as cli
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path, kind='key')
+    witnessed = _r4_finalize_witness(monkeypatch)
+    with _r4_caller(monkeypatch, signame=signame) as observed:
+        state = _entry_cli_state()
+        with pytest.raises(KeyboardInterrupt) as caught:
+            cli.main(f[0])
+        exc = caught.value
+        _r4_check_caller(observed, state, exc)
+        r = exc._pqc_execution_result
+        assert r.keys() == _ENTRY_RESULT_KEYS and exc._pqc_execution_rc == 0
+        assert (r['batch_rc'],r['run_state'],r['publication_state']) == (0,'COMPLETE','PUBLISHED')
+        assert not r['interrupted'] and not r['late_interrupted'] and not exc._pqc_signal_cleanup_failed
+        assert capsys.readouterr() == ('','')
+    _r4_assert_published(f, witnessed)
+
+
+@pytest.mark.parametrize('kind',['platform','a1','a2','b1'])
+def test_native_transport_entry_cli_r4_private_caller(native, monkeypatch, kind):
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    source,calls,request,cfg,marker,_ = native
+    _a2_reset(monkeypatch, nb)
+    a2 = kind in ('a2','b1')
+    flags = _a1_flags(br.KEYS if a2 else br.PACKAGES)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True, **flags)
+    cls, execute = {'platform':(nb._NativePlatformContext,nb._execute_native_platform),
+        'a1':(nb._NativeCollectorContext,nb._execute_native_collectors),
+        'a2':(nb._NativeCollectorA2Context,nb._execute_native_collectors_a2),
+        'b1':(nb._NativeCollectorA2Context,nb._execute_native_collectors_b1)}[kind]
+    ctx = cls(source(overrides={A:dict(common), B:dict(common)}), request())
+    def io(original,argv,in_data,*args,**kw):
+        producer,stage = _a1_packaged(in_data,nt,a2=a2)
+        target = A if b'a-address.example.invalid' in argv else B
+        with marker.open('a') as out: out.write(json.dumps([target,producer,stage])+'\n')
+        receipt = _a2_receipt(nt,producer,stage) if a2 else _a1_receipt(nt,producer,stage,
+            gap='unknown' if kind=='platform' else None)
+        return 0,json.dumps(dict(changed=False,invocation={'module_args':{'stage':stage}},receipt=receipt)).encode(),b''
+    monkeypatch.setattr(nt,'_native_io',io)
+    with _r4_caller(monkeypatch, owner='native') as observed:
+        state = _entry_cli_state()
+        with pytest.raises(KeyboardInterrupt) as caught:
+            execute(ctx)
+        exc = caught.value
+        _r4_check_caller(observed, state, exc)
+        assert not exc._pqc_signal_cleanup_failed
+        if kind == 'b1':
+            assert exc._pqc_native_result[0] == 0
+            assert not exc._pqc_native_result[1]['run_facts']['interrupted']
+    assert calls() == [['--list']] and not nb._remote_poisoned()
+    trace = [json.loads(x) for x in marker.read_text().splitlines()]
+    plan = ((br.PLATFORM,('metadata',)),) if kind=='platform' else (
+        br._native_a2_plan(flags) if a2 else br._native_a1_plan(flags))
+    assert trace == [[name,producer,stage] for name in (A,B)
+                     for producer,stages in plan for stage in stages]
+
+
+def _r4_restore_fault(monkeypatch, *, owner, cancel=False):
+    import errno
+    import signal
+    from tools import pqc_scan as cli, native_transport as nt
+    original = signal.signal
+    seen = []
+    pid = os.getpid()
+    def handler(sig, value):
+        active = signal.getsignal(sig)
+        owns = (type(getattr(active,'__self__',None)) is cli._InvocationSignals if owner=='cli'
+                else getattr(active,'__module__',None)==nt.__name__ and getattr(active,'__name__',None)=='cancel')
+        if (os.getpid()==pid and not seen and sig==signal.SIGINT and owns and value is not active
+                and sys._getframe(1).f_code.co_name=='_restore_handler'):
+            seen.append(sig)
+            if cancel:
+                assert sig in signal.pthread_sigmask(signal.SIG_BLOCK,())
+                os.kill(os.getpid(),sig)
+            raise OSError(errno.EIO,'DUMMY_PRIVATE_SENTINEL')
+        return original(sig,value)
+    monkeypatch.setattr(signal,'signal',handler)
+    return seen
+
+
+@pytest.mark.parametrize('mode',['published','checkpoint','cleanup','checkpoint-cleanup'])
+def test_native_transport_entry_cli_r4_b3_caller(native, monkeypatch, tmp_path, mode):
+    from tools import batch_execution as nb, pqc_scan as cli, run_store as rs, run_store_v3 as v3, scan_workflow as sw
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path, kind='key')
+    args,request = cli._parse_invocation(f[0])
+    ctx = nb._NativeCollectorA2Context(args.i,request)
+    witnessed = _r4_finalize_witness(monkeypatch)
+    if 'checkpoint' in mode:
+        original = v3.Writer._native_record_host
+        def record(w,name):
+            original(w,name)
+            if name==A: raise rs.StoreError('STORE_IO')
+        monkeypatch.setattr(v3.Writer,'_native_record_host',record)
+    with rs.RunStore(f[1]) as store:
+        fd = store._fd
+        with _r4_caller(monkeypatch, owner='native') as observed:
+            state = _entry_cli_state()
+            with monkeypatch.context() as mp:
+                faults = _r4_restore_fault(mp, owner='native') if 'cleanup' in mode else []
+                with pytest.raises(KeyboardInterrupt) as caught:
+                    sw._execute_native_scan_workflow(ctx,store)
+            exc = caught.value
+            _r4_check_caller(observed,state,exc)
+            d = exc._pqc_native_handoff
+            assert d.caller_exception is exc and not d.interrupted and not d.late_interrupted
+            assert len(faults) == int('cleanup' in mode)
+            assert store._fd == fd and os.fstat(fd)  # root still caller-owned
+            if 'checkpoint' in mode:
+                assert d.caller_result is None and not d.finished and not witnessed
+                error = d.caller_failure
+                assert type(error) is sw._WorkflowError
+                assert (error.stage,error.reason,error.store_code,error.capacity_stage,error.batch_rc,error.publication_unconfirmed)==(
+                    'CHECKPOINT','CHECKPOINT_FAILED','STORE_IO',None,None,False)
+                assert error.signal_cleanup_failed is ('cleanup' in mode) and not error.interrupted
+                assert not (f[1]/'entry-cli'/'run_manifest.json').exists()
+            else:
+                assert d.finished and type(d.caller_result) is sw._Result
+                assert d.caller_result.batch_rc==0 and d.caller_result.published==witnessed[0]
+                if 'cleanup' in mode:
+                    error=d.caller_failure
+                    assert (error.stage,error.reason,error.batch_rc,error.publication_unconfirmed,error.signal_cleanup_failed)==(
+                        'CLEANUP','CONTROLLER_CLEANUP_UNCONFIRMED',0,True,True)
+                else:
+                    assert d.caller_failure is None
+    if 'checkpoint' in mode:
+        assert f[3]()==[['--list']] and len(f[5])==1
+        assert not (f[1]/'entry-cli'/'run_manifest.json').exists()
+        trace=f[2].read_bytes()
+        with rs.RunStore(f[1]) as store:
+            assert store.recover_v3('entry-cli') == store.open_v3('entry-cli')
+        assert f[2].read_bytes()==trace and not witnessed
+    else:
+        _r4_assert_published(f,witnessed)
+
+
+@pytest.mark.parametrize('mode',['checkpoint','root-close','cleanup','checkpoint-cleanup','cleanup-cancel'])
+def test_native_transport_entry_cli_r4_failure_caller(native, monkeypatch, tmp_path, capsys, mode):
+    from tools import pqc_scan as cli,run_store as rs,run_store_v3 as v3
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,kind='key')
+    witnessed=_r4_finalize_witness(monkeypatch)
+    if 'checkpoint' in mode:
+        original=v3.Writer._native_record_host
+        def record(w,name):
+            original(w,name)
+            if name==A:raise rs.StoreError('STORE_IO')
+        monkeypatch.setattr(v3.Writer,'_native_record_host',record)
+        expected=('CHECKPOINT_FAILED','CHECKPOINT','STORE_IO',None,None,'NOT_PUBLISHED')
+    elif mode=='root-close':
+        original=rs.RunStore.close
+        def close(s):
+            original(s)
+            if any(s is x[0] for x in f[4]): raise rs.StoreError('STORE_CLOSE_UNCONFIRMED')
+        monkeypatch.setattr(rs.RunStore,'close',close)
+        expected=('ROOT_CLOSE_UNCONFIRMED','ROOT_CLOSE','STORE_CLOSE_UNCONFIRMED',None,0,'UNCONFIRMED')
+    else:
+        expected=('CONTROLLER_CLEANUP_UNCONFIRMED','CLEANUP',None,None,0,'PUBLISHED')
+    with _r4_caller(monkeypatch) as observed:
+        state=_entry_cli_state()
+        with monkeypatch.context() as mp:
+            faults=_r4_restore_fault(mp,owner='cli',cancel=mode=='cleanup-cancel') if 'cleanup' in mode else []
+            with pytest.raises(KeyboardInterrupt) as caught:cli.main(f[0])
+        exc=caught.value
+        _r4_check_caller(observed,state,exc)
+        assert len(faults)==int('cleanup' in mode)
+        r=exc._pqc_execution_result
+        assert r.keys()==_ENTRY_RESULT_KEYS
+        assert tuple(r[k] for k in ('reason_code','stage','store_code','capacity_stage','batch_rc','publication_state'))==expected
+        assert r['publication_unconfirmed'] is (expected[-1]=='UNCONFIRMED')
+        assert r['interrupted'] is r['late_interrupted'] is (mode=='cleanup-cancel')
+        assert exc._pqc_execution_rc==(7 if mode=='cleanup-cancel' else 8)
+        assert exc._pqc_signal_cleanup_failed is ('cleanup' in mode)
+        stdout,stderr=capsys.readouterr()
+        assert not stdout and stderr==('CONTROLLER_CLEANUP_UNCONFIRMED\n' if mode=='checkpoint-cleanup' else '')
+    assert all(s._fd is None for s,_ in f[4])
+    if 'checkpoint' in mode:
+        assert not witnessed and not (f[1]/'entry-cli'/'run_manifest.json').exists()
+        trace=f[2].read_bytes()
+        with rs.RunStore(f[1]) as store:
+            assert store.recover_v3('entry-cli')==store.open_v3('entry-cli')
+        assert f[2].read_bytes()==trace and len(f[5])==1
+    else:
+        if mode=='root-close':monkeypatch.undo()
+        _r4_assert_published(f,witnessed)
+
+
+def test_native_transport_entry_cli_r4_native_to_cli_delivery(native,monkeypatch,tmp_path,capsys):
+    import signal
+    from tools import pqc_scan as cli
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,kind='key')
+    witnessed=_r4_finalize_witness(monkeypatch)
+    original=signal.pthread_sigmask
+    seen=[];pid=os.getpid()
+    def mask(how,value):
+        frame=sys._getframe(1);obj=frame.f_locals.get('self')
+        if (os.getpid()==pid and not seen and frame.f_code.co_name=='_transition'
+                and obj is not None and type(obj).__module__=='_pqc_scope_contract'
+                and frame.f_locals.get('returning') and how==signal.SIG_SETMASK):
+            h=signal.getsignal(signal.SIGINT)
+            assert type(getattr(h,'__self__',None)) is cli._InvocationSignals
+            assert signal.SIGINT in original(signal.SIG_BLOCK,())
+            seen.append(True);os.kill(os.getpid(),signal.SIGINT)
+        return original(how,value)
+    monkeypatch.setattr(signal,'pthread_sigmask',mask)
+    code,result=_entry_cli_invoke(f,capsys,rc=7)
+    assert seen==[True] and result['batch_rc']==0 and result['publication_state']=='PUBLISHED'
+    assert result['late_interrupted'] and result['interrupted'] and result['reason_code']=='COMPLETE'
+    _r4_assert_published(f,witnessed)
+
+
+@pytest.mark.parametrize('point',['transport-return','workflow-return'])
+def test_native_transport_entry_cli_r4_outer_native_return(native,monkeypatch,tmp_path,point):
+    import signal
+    from tools import batch_execution as nb,native_transport as nt,pqc_scan as cli,run_store as rs,scan_workflow as sw
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,kind='key')
+    args,request=cli._parse_invocation(f[0]);ctx=nb._NativeCollectorA2Context(args.i,request)
+    witnessed=_r4_finalize_witness(monkeypatch)
+    fn,fragment=(nt._run,"_require(result is not None, 'INVALID_NATIVE_RESULT')") if point=='transport-return' else (
+        sw._execute_native_scan_workflow,'return result._replace(late_interrupted=')
+    with rs.RunStore(f[1]) as store:
+        with _r4_caller(monkeypatch,owner='native',point='external') as observed:
+            state=_entry_cli_state()
+            trace,seen=_entry_cli_signal_at(monkeypatch,fn,fragment,signal.SIGINT)
+            sys.settrace(lambda frame,event,arg: trace if frame.f_code is fn.__code__ else None)
+            try:
+                with pytest.raises(KeyboardInterrupt) as caught:sw._execute_native_scan_workflow(ctx,store)
+            finally:sys.settrace(None)
+            observed[4].extend(seen)
+            _r4_check_caller(observed,state,caught.value)
+            d=caught.value._pqc_native_handoff
+            assert d.caller_exception is caught.value and not d.interrupted and d.finished
+            assert d.caller_failure is None and d.caller_result.published==witnessed[0]
+            assert d.caller_result.batch_rc==0 and not d.late_interrupted
+    _r4_assert_published(f,witnessed)
+
+
+@pytest.mark.parametrize('point',['terminal','output'])
+def test_native_transport_entry_cli_r4_outer_cli_return(native,monkeypatch,tmp_path,capsys,point):
+    import builtins
+    import signal
+    from tools import pqc_scan as cli
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,kind='key')
+    witnessed=_r4_finalize_witness(monkeypatch)
+    with _r4_caller(monkeypatch,point='external') as observed:
+        state=_entry_cli_state();prefixes=[]
+        if point=='terminal':
+            trace,seen=_entry_cli_signal_at(monkeypatch,cli._terminal_disposition,'out = dict(out)',signal.SIGINT)
+            sys.settrace(lambda frame,event,arg: trace if frame.f_code is cli._terminal_disposition.__code__ else None)
+        else:
+            real_print=builtins.print;seen=[]
+            def output(*args,**kw):
+                if args and isinstance(args[0],str) and '"execution_result_version"' in args[0]:
+                    assert not seen and signal.getsignal(signal.SIGINT) is observed[0]
+                    assert signal.SIGINT not in signal.pthread_sigmask(signal.SIG_BLOCK,())
+                    prefixes.append(args[0][:25]);real_print(prefixes[0],end='',flush=True)
+                    seen.append(signal.SIGINT);os.kill(os.getpid(),signal.SIGINT)
+                return real_print(*args,**kw)
+            monkeypatch.setattr(builtins,'print',output)
+        try:
+            with pytest.raises(KeyboardInterrupt) as caught:cli.main(f[0])
+        finally:sys.settrace(None)
+        observed[4].extend(seen)
+        _r4_check_caller(observed,state,caught.value)
+        r=caught.value._pqc_execution_result
+        assert caught.value._pqc_execution_rc==0 and r['batch_rc']==0 and r['publication_state']=='PUBLISHED'
+        assert not r['interrupted'] and not r['late_interrupted']
+        assert capsys.readouterr()==(''.join(prefixes),'')
+    _r4_assert_published(f,witnessed)
+
+
+def test_native_transport_entry_cli_r4_partial_return_caller(monkeypatch,capsys):
+    import errno
+    import signal
+    from tools import pqc_scan as cli
+    with _r4_caller(monkeypatch,point='external') as observed:
+        state=_entry_cli_state();real_mask=signal.pthread_sigmask;real_signal=signal.signal
+        faults=[];restored=[]
+        def mask(how,value):
+            frame=sys._getframe(1);obj=frame.f_locals.get('self')
+            if (frame.f_code.co_name=='_transition' and obj is not None
+                    and type(obj) is cli._SignalOwnership and how==signal.SIG_BLOCK and value
+                    and frame.f_back.f_back.f_code.co_name=='handoff'):
+                faults.append(True);raise OSError(errno.EIO,'DUMMY_PRIVATE_SENTINEL')
+            return real_mask(how,value)
+        def install(sig,value):
+            previous=real_signal(sig,value)
+            if (sys._getframe(1).f_code.co_name=='_restore_handler'
+                    and sig==signal.SIGINT and value is observed[0]):
+                assert sig not in real_mask(signal.SIG_BLOCK,())
+                observed[4].append(sig);os.kill(os.getpid(),sig)
+            if (sys._getframe(1).f_code.co_name=='_restore_handler'
+                    and sig==signal.SIGTERM):restored.append(sig)
+            return previous
+        # Do not stack the mask seam from _r4_caller: this case has no final
+        # unmask injection and the fault must see the actual transition frame.
+        monkeypatch.setattr(signal,'pthread_sigmask',mask)
+        monkeypatch.setattr(signal,'signal',install)
+        with pytest.raises(KeyboardInterrupt) as caught:cli.main(['--execute','--help'])
+        _r4_check_caller(observed,state,caught.value)
+        assert faults==[True,True] and restored==[signal.SIGTERM]
+        assert caught.value._pqc_execution_rc==8 and caught.value._pqc_signal_cleanup_failed
+        r=caught.value._pqc_execution_result
+        assert r['reason_code']=='CONTROLLER_CLEANUP_UNCONFIRMED' and r['stage']=='CLEANUP'
+        assert not r['interrupted'] and r['publication_state']=='NOT_STARTED'
+        assert capsys.readouterr()==('','')
+
+
+def test_native_transport_entry_cli_r4_direct_script_output_130(tmp_path):
+    """Actual direct -I -B script process, no product-code injection."""
+    import fcntl
+    import signal
+    rfd,wfd=os.pipe()
+    p=None
+    try:
+        size=fcntl.fcntl(wfd,fcntl.F_GETPIPE_SZ)
+        filler=b'x'*size
+        assert os.write(wfd,filler)==size
+        p=subprocess.Popen([sys.executable,'-I','-B',str(ROOT/'tools/pqc_scan.py'),'--execute','--help'],
+                           cwd=tmp_path,stdout=wfd,stderr=subprocess.PIPE)
+        os.close(wfd);wfd=-1
+        deadline=time.monotonic()+10
+        while time.monotonic()<deadline and p.poll() is None:
+            # Only the private test child; full pipe proves real output has
+            # begun and the invocation has already returned ownership.
+            try:waiting=(Path('/proc')/str(p.pid)/'wchan').read_text().strip()
+            except FileNotFoundError:break
+            if waiting in ('pipe_write','anon_pipe_write'):
+                break
+            time.sleep(0.01)
+        else:waiting=''
+        assert p.poll() is None and waiting in ('pipe_write','anon_pipe_write')
+        p.send_signal(signal.SIGINT)
+        _,stderr=p.communicate(timeout=5)
+        chunks=[]
+        while True:
+            chunk=os.read(rfd,8192)
+            if not chunk:break
+            chunks.append(chunk)
+        assert p.returncode==130 and stderr==b'' and b''.join(chunks)==filler
+        print('R4_DIRECT_SCRIPT_OUTPUT_PROCESS_STATUS',p.returncode,flush=True)
+    finally:
+        if p is not None and p.poll() is None:
+            p.kill();p.wait(timeout=5)
+        os.close(rfd)
+        if wfd>=0:os.close(wfd)

@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import signal
+import sys
 import uuid
 import tempfile
 import threading
@@ -2046,7 +2047,18 @@ def _run(ctx, *, a1, b1=False, workflow=None):
                         _B1_ACTIVE.reset(session_token)
                     except Exception:
                         cleanup_failed = True
+                if workflow is not None:
+                    # Carry actual result and primary error through the
+                    # final helper and outer B3 workflow return boundary.
+                    workflow._caller_transfer = (ownership, result, cleanup_failed, sys.exception())
                 ownership.handoff()
+                if ownership.caller_exception is not None:
+                    exc = ownership.caller_exception
+                    if workflow is None:
+                        exc._pqc_signal_cleanup_failed = cleanup_failed or ownership.failed
+                        if result is not None:
+                            exc._pqc_native_result = result
+                    raise exc
                 if cleanup_failed or ownership.failed:
                     if workflow is not None:
                         workflow.signal_cleanup_failure()
