@@ -764,9 +764,9 @@ class _SignalOwnership:
     """One exclusive Controller's short, private signal ownership transfer.
 
     Only originally unblocked cancellation signals belong to this transfer.
-    In particular, a private Native caller may own blocked pending signals.
-    Readbacks qualify a single bounded restoration remedy; a fault remains a
-    fault even when the remedy succeeds. No mask spans acquisition or I/O.
+    Readbacks qualify bounded restoration; a fault remains sticky even if
+    the remedy succeeds. No mask spans acquisition or I/O. State and retry
+    budgets belong to this invocation, not to a cleanup attempt.
     """
     def __init__(self, mask, observe):
         self.original = frozenset(mask)
@@ -777,25 +777,39 @@ class _SignalOwnership:
         self.attempted = self.acquired = self.failed = False
         self.handler = None
         self.previous = {}
+        self.handler_states = {}
+        self.mask_state = None  # no confirmed modification
+        self._mask_may_own = False
+        self._restore_steps = {}
+        self._restore_done = set()
+        self._reverse_steps = {True: 0, False: 0}
+        self._reverse = False
         self.caller_exception = None
-        self.returning = False
+        self.returning = self.handoff_complete = False
 
     def _caller_interrupt(self, exc):
-        # Called only during reverse ownership transfer. The invocation's
-        # installed handlers do not raise. Require actual restored/unchanged
-        # caller handlers, and verify that a caller-owned signal is unblocked.
-        restored = {sig for sig in self.signals
-                    if callable(signal.getsignal(sig))
-                    and signal.getsignal(sig) is not self.handler
-                    and (sig not in self.previous or
-                         signal.getsignal(sig) is self.previous[sig])}
+        # The installed invocation handlers do not raise. Require a real
+        # restored/unchanged callable caller handler and an unblocked signal,
+        # including the partial reverse phase, not merely a returning flag.
+        restored = set()
+        for sig in self.signals:
+            try:
+                current = signal.getsignal(sig)
+            except (OSError, ValueError, RuntimeError):
+                self.failed = True
+                # Only a previous confirmed handoff can stand in for a
+                # failed subsequent observation; never infer a foreign one.
+                if self.handler_states.get(sig) != 'RETURNED':
+                    continue
+                current = self.previous.get(sig)
+            if (callable(current) and current is not self.handler and
+                    (sig not in self.previous or current is self.previous[sig])):
+                restored.add(sig)
         if not restored:
             return False
         try:
             current = signal.pthread_sigmask(signal.SIG_BLOCK, ())
         except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
-            # Preserve the actual raising disposition even if confirmation
-            # itself fails. The restoration fault remains sticky.
             self.failed = True
         else:
             if not restored.difference(current):
@@ -804,48 +818,86 @@ class _SignalOwnership:
             self.caller_exception = exc
         return True
 
+    def _interrupt(self, exc):
+        if not (self._reverse and self._caller_interrupt(exc)):
+            self.observe()
+
     def _mask(self, *, returning=False):
         for _ in range(2):
             try:
                 return frozenset(signal.pthread_sigmask(signal.SIG_BLOCK, ()))
             except KeyboardInterrupt as exc:
-                if not (returning and self._caller_interrupt(exc)):
-                    self.observe()
-                # Readback only; never re-acquire a returned mask.
+                self._interrupt(exc)
             except Exception:
                 break
         self.failed = True
         return None
 
+    def _mask_readback(self, current):
+        if current == self.original:
+            self._mask_may_own = False
+            if self.mask_state is not None or self.attempted:
+                self.mask_state = 'RETURNED'
+        elif current == self.blocked and self.signals and self._mask_may_own:
+            self.acquired = True
+            self.mask_state = 'OWNED'
+        else:
+            # An unknown readback may follow our own mutation. A proved
+            # foreign value, however, cannot authorize a later overwrite.
+            if current is not None:
+                self._mask_may_own = False
+            if self.attempted or current is not None:
+                self.mask_state = 'UNCONFIRMED'
+                self.failed = True
+
     def _transition(self, block, *, returning=False, remedy=False):
         if not self.signals:
             return True
+        # Never re-acquire a mask returned by the final reverse transfer.
+        if self._reverse and self.returning and block:
+            self.failed = True
+            return False
+        if self._reverse and self.returning and self.mask_state == 'RETURNED':
+            # Confirmation only. A caller that has already taken back its
+            # mask may modify it; no readback can authorize another write.
+            self._mask(returning=returning)
+            return not block
         target = self.blocked if block else self.original
         before = self._mask(returning=returning)
         if before not in (self.original, self.blocked) or (
                 not self.attempted and before != self.original):
+            self._mask_readback(before)
             self.failed = True
             return False
+        self._mask_readback(before)
         if before == target:
-            if block and self.attempted:
-                self.acquired = True
-            return True
+            return not block or self.mask_state == 'OWNED'
+        # An unmask can only undo a confirmed modification by this invocation.
+        if not block and self.mask_state != 'OWNED':
+            self.failed = True
+            return False
         self.attempted = True
-        for _ in range(2 if remedy else 1):
+        attempts = 2 if remedy else 1
+        if self._reverse:
+            attempts = max(0, attempts - self._reverse_steps[block])
+        for _ in range(attempts):
+            if self._reverse:
+                self._reverse_steps[block] += 1
+            # A fault can occur after the kernel changed the mask but before
+            # Python observes the return. Reconcile before any remedy.
+            self.mask_state = 'UNCONFIRMED'
+            if block:
+                self._mask_may_own = True
             try:
                 signal.pthread_sigmask(signal.SIG_BLOCK if block else signal.SIG_SETMASK,
                                        self.signals if block else self.original)
             except KeyboardInterrupt as exc:
-                # Defer the original exception until required readback and
-                # remaining owned cleanup have finished.
-                if not (returning and self._caller_interrupt(exc)):
-                    self.observe()
+                self._interrupt(exc)
             except Exception:
                 self.failed = True
             after = self._mask(returning=returning)
+            self._mask_readback(after)
             if after == target:
-                if block:
-                    self.acquired = True
                 return True
             self.failed = True
             if after != before:
@@ -861,14 +913,15 @@ class _SignalOwnership:
     def install(self, handler):
         self.handler = handler
         for sig in self.signals:
-            # Record the attempted installation before the syscall so a
-            # failure after the change is also covered. Restore only if the
-            # actual current handler is still this invocation's handler.
+            # Record a possibly changed resource before the syscall. A
+            # failed-before-change install will not become an owned restore.
             self.previous[sig] = signal.getsignal(sig)
+            self.handler_states[sig] = 'UNCONFIRMED'
             signal.signal(sig, handler)
             if signal.getsignal(sig) is not handler:
                 self.failed = True
                 raise RuntimeError('CONTROLLER_CLEANUP_UNCONFIRMED')
+            self.handler_states[sig] = 'OWNED'
 
     def pending(self):
         try:
@@ -878,73 +931,131 @@ class _SignalOwnership:
             return None
 
     def _restore_handler(self, sig, previous):
-        for _ in range(2):
+        if sig in self._restore_done or self.handler_states.get(sig) == 'RETURNED':
+            return
+        for _ in range(2 - self._restore_steps.get(sig, 0)):
+            self._restore_steps[sig] = self._restore_steps.get(sig, 0) + 1
             try:
                 current = signal.getsignal(sig)
                 if current is previous:
+                    self.handler_states[sig] = 'RETURNED'
+                    self._restore_done.add(sig)
                     return
                 if current is not self.handler:
                     break
+                self.handler_states[sig] = 'OWNED'
                 signal.signal(sig, previous)
                 if signal.getsignal(sig) is previous:
+                    self.handler_states[sig] = 'RETURNED'
+                    self._restore_done.add(sig)
                     return
             except KeyboardInterrupt as exc:
-                # If reverse blocking failed, a restored caller may raise
-                # before the other handler has been restored. Finish the
-                # remaining independent cleanup, but preserve that exception.
                 if not self._caller_interrupt(exc):
                     self.failed = True
             except Exception:
                 self.failed = True
+            # Restoration was interrupted or faulted. The next bounded step
+            # starts with readback, not another unconditional signal.signal.
             self.failed = True
+        # A last after-change fault may have returned the resource even
+        # though the operation raised. This is readback only, no new remedy.
+        try:
+            current = signal.getsignal(sig)
+        except (OSError, ValueError, RuntimeError):
+            self.handler_states[sig] = 'UNCONFIRMED'
+        else:
+            self.handler_states[sig] = 'RETURNED' if current is previous else 'UNCONFIRMED'
+        self._restore_done.add(sig)
         self.failed = True
 
     def handoff(self):
-        if not self.attempted and not self.previous:
+        if self.handoff_complete:
             return
-        current = self._mask()
-        if not self.acquired and not self.previous:
-            if current is None:
-                current = self._mask()
-            if current != self.blocked or not self.signals:
-                # No proved change: do not acquire an unrelated mask just
-                # to clean up a failed initial attempt.
-                return
-        # Attempt the remaining independent restorations even if the reverse
-        # mask acquisition fails. Never wait on a signal we do not own.
-        blocked = self.block(remedy=True)
-        for sig, previous in self.previous.items():
-            self._restore_handler(sig, previous)
-        if blocked and self._mask() == self.blocked:
-            pending = self.pending()
-            if pending is None:
-                pending = self.pending()  # one bounded observation remedy
-            if pending:
-                self.observe()
-                for sig in pending:
-                    for _ in range(2):
-                        try:
-                            if signal.sigtimedwait({sig}, 0) is not None:
-                                break
-                        except Exception:
-                            pass
+        if not self.attempted and not self.previous:
+            self.handoff_complete = True
+            return
+        self._reverse = True
+        reverse_ready = False
+        pending = None
+        observations = 0
+        drained, drain_steps = set(), {}
+        # Protect the whole reverse transaction, including *between* calls.
+        # A single real raising caller can interrupt an unprotected reverse
+        # (e.g. two failed block attempts). Resume only outstanding work,
+        # once, with the same per-operation budgets and original exception.
+        for continuation in range(2):
+            try:
+                if not reverse_ready:
+                    current = self._mask()
+                    if not self.acquired and not self.previous:
+                        if current is None:
+                            current = self._mask()
+                        if current != self.blocked or not self.signals:
+                            # No proved change: never acquire unrelated state
+                            # just to clean up a failed initial attempt.
+                            self._mask_readback(current)
+                            if self.mask_state == 'UNCONFIRMED':
+                                self.failed = True
+                            self.handoff_complete = True
+                            return
+                    self.block(remedy=True)
+                    reverse_ready = True
+                if not self.returning:
+                    for sig, previous in self.previous.items():
+                        if sig not in self._restore_done and self.handler_states.get(sig) != 'RETURNED':
+                            self._restore_handler(sig, previous)
+                    # Do not consume caller-owned blocked/pending signals.
+                    # Only a confirmed owned short mask permits this drain.
+                    current = self._mask()
+                    if self.mask_state != 'RETURNED':
+                        self._mask_readback(current)
+                    if self.mask_state == 'OWNED' and current == self.blocked:
+                        while pending is None and observations < 2:
+                            observations += 1
+                            pending = self.pending()
+                        if pending:
+                            self.observe()
+                            for sig in pending:
+                                if sig in drained:
+                                    continue
+                                for _ in range(2 - drain_steps.get(sig, 0)):
+                                    drain_steps[sig] = drain_steps.get(sig, 0) + 1
+                                    try:
+                                        if signal.sigtimedwait({sig}, 0) is not None:
+                                            drained.add(sig)
+                                            break
+                                    except Exception:
+                                        pass
+                                    self.failed = True
+                                    if self._mask() != self.blocked or sig not in (self.pending() or ()):
+                                        break
+                    # Pending observation is the boundary. Later delivery is
+                    # caller-owned. The continuation cannot block again.
+                    self.returning = True
+                self.unmask(returning=True)
+                # All attempted resources now have a disposition, even if a
+                # persistent OS failure prevented a safe restoration.
+                for sig, state in self.handler_states.items():
+                    if state != 'RETURNED':
+                        self.handler_states[sig] = 'UNCONFIRMED'
                         self.failed = True
-                        # Retry only if the same owned signal remains blocked
-                        # and pending; a zero timeout can never hang cleanup.
-                        if self._mask() != self.blocked or sig not in (self.pending() or ()):
-                            break
-        # The final pending observation is the ownership boundary. A later
-        # delivery belongs to the restored caller, not this invocation.
-        self.returning = True
-        try:
-            self.unmask(returning=True)
-        except KeyboardInterrupt as exc:
-            if not self._caller_interrupt(exc):
-                self.observe()
-            # Read only; a caller exception after unmask must not acquire
-            # an already returned mask again.
-            if self._mask(returning=True) != self.original:
-                self.failed = True
+                if self.mask_state not in (None, 'RETURNED'):
+                    self.mask_state = 'UNCONFIRMED'
+                    self.failed = True
+                self.handoff_complete = True
+                return
+            except KeyboardInterrupt as exc:
+                self._interrupt(exc)
+                if continuation:
+                    self.failed = True
+        # Beyond the single continuation guarantee, do not restart cleanup
+        # or claim confirmation for anything still outstanding.
+        for sig, state in self.handler_states.items():
+            if state != 'RETURNED':
+                self.handler_states[sig] = 'UNCONFIRMED'
+        if self.mask_state != 'RETURNED':
+            self.mask_state = 'UNCONFIRMED'
+        self.failed = self.handoff_complete = True
 
 
 class _InvocationSignals:
@@ -1238,7 +1349,7 @@ def _execute_main(argv):
         # ownership (or exact recorded cross-layer exception) qualifies.
         if latch.caller_exception is not exc:
             if ownership is None or not (ownership.caller_exception is exc or (
-                    ownership.returning and ownership._caller_interrupt(exc))):
+                    ownership.handoff_complete and ownership._caller_interrupt(exc))):
                 raise
         if ownership is not None:
             latch.signal_cleanup_failed |= ownership.failed

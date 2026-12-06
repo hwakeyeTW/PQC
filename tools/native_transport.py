@@ -2047,26 +2047,40 @@ def _run(ctx, *, a1, b1=False, workflow=None):
                         _B1_ACTIVE.reset(session_token)
                     except Exception:
                         cleanup_failed = True
+                active_error = sys.exception()
                 if workflow is not None:
                     # Carry actual result and primary error through the
                     # final helper and outer B3 workflow return boundary.
-                    workflow._caller_transfer = (ownership, result, cleanup_failed, sys.exception())
-                ownership.handoff()
-                if ownership.caller_exception is not None:
-                    exc = ownership.caller_exception
-                    if workflow is None:
+                    workflow._caller_transfer = (ownership, result, cleanup_failed, active_error)
+                try:
+                    ownership.handoff()
+                    if ownership.caller_exception is not None:
+                        raise ownership.caller_exception
+                    if cleanup_failed or ownership.failed:
+                        if workflow is not None:
+                            workflow.signal_cleanup_failure()
+                        _require(False, 'CONTROLLER_CLEANUP_UNCONFIRMED')
+                except KeyboardInterrupt as exc:
+                    if workflow is None and (ownership.caller_exception is exc or (
+                            ownership.handoff_complete and ownership._caller_interrupt(exc))):
                         exc._pqc_signal_cleanup_failed = cleanup_failed or ownership.failed
                         if result is not None:
                             exc._pqc_native_result = result
-                    raise exc
-                if cleanup_failed or ownership.failed:
-                    if workflow is not None:
-                        workflow.signal_cleanup_failure()
-                    _require(False, 'CONTROLLER_CLEANUP_UNCONFIRMED')
-    if session is not None:
-        _require(result is not None, 'INVALID_NATIVE_RESULT')
+                        if active_error is not None and active_error is not exc:
+                            exc._pqc_native_failure = active_error
+                    raise
+    try:
+        if session is not None:
+            _require(result is not None, 'INVALID_NATIVE_RESULT')
+            return result
+        if interrupted:
+            stop = 'INTERRUPTED'
+        state, reason, rc = batch._run_state(rows, stop)
+        result = rc, dict(run_id=run_id, run_state=state, reason_code=reason, hosts=rows)
         return result
-    if interrupted:
-        stop = 'INTERRUPTED'
-    state, reason, rc = batch._run_state(rows, stop)
-    return rc, dict(run_id=run_id, run_state=state, reason_code=reason, hosts=rows)
+    except KeyboardInterrupt as exc:
+        if workflow is None and ownership.handoff_complete and ownership._caller_interrupt(exc):
+            exc._pqc_signal_cleanup_failed = cleanup_failed or ownership.failed
+            if result is not None:
+                exc._pqc_native_result = result
+        raise

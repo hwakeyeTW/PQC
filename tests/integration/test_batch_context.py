@@ -9381,3 +9381,338 @@ def test_native_transport_entry_cli_r4_direct_script_output_130(tmp_path):
             p.kill();p.wait(timeout=5)
         os.close(rfd)
         if wfd>=0:os.close(wfd)
+
+
+# ENTRY-CLI R5: exercise the complete reverse transaction, not a syscall seam.
+def _r5_reverse_seam(monkeypatch, *, owner, point='between', persistent=False,
+                     fail_block=True, caller=None, before_signal=None):
+    import contextlib
+    import errno
+    import inspect
+    import signal
+    from tools import pqc_scan as cli, batch_execution as nb
+    cls = cli._SignalOwnership if owner == 'cli' else nb._scope._SignalOwnership
+    real_mask, real_signal = signal.pthread_sigmask, signal.signal
+    lines, first = inspect.getsourcelines(cls.handoff)
+    fragment = 'self.returning = True' if point == 'after' else (
+        'pending = self.pending()' if point == 'pending' else 'self._restore_handler(sig, previous)')
+    target, = [first+i for i,line in enumerate(lines) if fragment in line]
+    faults, restored, injected, objects, restore_faults = [], [], [], [], []
+    pid = os.getpid()
+    def mask(how, value):
+        frame = sys._getframe(1)
+        obj = frame.f_locals.get('self')
+        if (os.getpid() == pid and fail_block and type(obj) is cls
+                and frame.f_code is cls._transition.__code__ and how == signal.SIG_BLOCK and value
+                and frame.f_back.f_back.f_code is cls.handoff.__code__):
+            faults.append(True)
+            raise OSError(errno.EIO, 'DUMMY_PRIVATE_SENTINEL')
+        return real_mask(how, value)
+    def handler(sig, value):
+        frame = sys._getframe(1)
+        obj = frame.f_locals.get('self')
+        if os.getpid()==pid and frame.f_code is cls._restore_handler.__code__ and type(obj) is cls:
+            assert signal.getsignal(sig) is obj.handler
+            if persistent and sig == signal.SIGTERM:
+                restore_faults.append(sig)
+                raise OSError(errno.EIO, 'DUMMY_PRIVATE_SENTINEL')
+            restored.append(sig)
+        return real_signal(sig, value)
+    def trace(frame, event, arg):
+        if (event == 'line' and frame.f_code is cls.handoff.__code__
+                and frame.f_lineno == target and not injected):
+            sig = frame.f_locals.get('sig')
+            if point=='between' and sig!=signal.SIGTERM or point=='before' and sig!=signal.SIGINT:
+                return trace
+            obj = frame.f_locals['self'];objects.append(obj)
+            if point in ('between','after','pending'):
+                if caller is not None: assert signal.getsignal(signal.SIGINT) is caller
+                else: assert signal.getsignal(signal.SIGINT) is obj.previous[signal.SIGINT]
+                assert signal.getsignal(signal.SIGINT) is not obj.handler
+            else:
+                assert signal.getsignal(signal.SIGINT) is obj.handler
+            if point=='between':
+                assert signal.getsignal(signal.SIGTERM) is obj.handler
+            elif point in ('after','pending'):
+                assert signal.getsignal(signal.SIGTERM) is obj.previous[signal.SIGTERM]
+            assert (signal.SIGINT in real_mask(signal.SIG_BLOCK,())) is (point=='pending')
+            if before_signal is not None: before_signal()
+            injected.append(signal.SIGINT)
+            os.kill(os.getpid(),signal.SIGINT)
+        return trace
+    @contextlib.contextmanager
+    def run():
+        with monkeypatch.context() as mp:
+            mp.setattr(signal,'pthread_sigmask',mask)
+            mp.setattr(signal,'signal',handler)
+            sys.settrace(lambda frame,event,arg: trace if frame.f_code is cls.handoff.__code__ else None)
+            try:yield
+            finally:sys.settrace(None)
+    return run(), faults, restored, injected, objects, restore_faults
+
+
+def _r5_check_reverse(seam, *, persistent=False, fault=True):
+    import signal
+    _, faults, restored, injected, objects, restore_faults = seam
+    assert len(faults)==(2 if fault else 0) and injected==[signal.SIGINT] and len(objects)==1
+    obj=objects[0]
+    assert restored==([signal.SIGINT] if persistent else [signal.SIGINT,signal.SIGTERM])
+    assert restore_faults==([signal.SIGTERM]*2 if persistent else [])
+    assert obj.handoff_complete and obj.failed is (fault or persistent)
+    assert obj.handler_states=={signal.SIGINT:'RETURNED',signal.SIGTERM:'UNCONFIRMED' if persistent else 'RETURNED'}
+    assert obj.mask_state=='RETURNED'
+    assert obj._reverse_steps[True]==(2 if fault else 1)
+    assert obj._reverse_steps[False]==(0 if fault else 1)
+    print('R5_REVERSE_DISPOSITION',obj.handler_states,obj.mask_state,
+          obj._reverse_steps, obj._restore_steps, 'failure=',obj.failed,flush=True)
+
+
+@pytest.mark.parametrize('point,persistent',[('between',False),('after',False),('between',True)])
+def test_native_transport_entry_cli_r5_partial_reverse_cli(monkeypatch,capsys,point,persistent):
+    import signal
+    from tools import pqc_scan as cli
+    real_signal=signal.signal;real_mask=signal.pthread_sigmask
+    with _r4_caller(monkeypatch,point='external') as observed:
+        state=_entry_cli_state(); original_term=signal.getsignal(signal.SIGTERM)
+        seam=_r5_reverse_seam(monkeypatch,owner='cli',point=point,persistent=persistent,caller=observed[0])
+        try:
+            with seam[0], pytest.raises(KeyboardInterrupt) as caught:
+                cli.main(['--execute','--help'])
+            exc=caught.value; observed[4].extend(seam[3]);r=exc._pqc_execution_result
+            assert observed[2]==observed[4]==[signal.SIGINT] and observed[3][0] is exc
+            assert signal.getsignal(signal.SIGINT) is observed[0] and not signal.sigpending()
+            after=_entry_cli_state()
+            assert after[:2]==state[:2] and after[3:]==state[3:]
+            assert after[2][0]==state[2][0] and after[2][2]==state[2][2]
+            if persistent:
+                assert signal.getsignal(signal.SIGTERM) is seam[4][0].handler
+            else:
+                assert signal.getsignal(signal.SIGTERM) is original_term and after==state
+            assert exc._pqc_execution_rc==8 and exc._pqc_signal_cleanup_failed
+            assert r.keys()==_ENTRY_RESULT_KEYS and (r['stage'],r['reason_code'],r['publication_state'],r['batch_rc'])==(
+                'CLEANUP','CONTROLLER_CLEANUP_UNCONFIRMED','NOT_STARTED',None)
+            assert not r['interrupted'] and not r['late_interrupted'] and not r['publication_unconfirmed']
+            assert capsys.readouterr()==('','')
+            _r5_check_reverse(seam,persistent=persistent)
+            print('R5_ACTUAL_CLI_CALLER_IDENTITY',point,'term_restored=',not persistent,flush=True)
+        finally:
+            if persistent:
+                # Test-only containment AFTER the real product state oracle.
+                real_mask(signal.SIG_BLOCK,{signal.SIGTERM})
+                real_signal(signal.SIGTERM,original_term)
+                real_mask(signal.SIG_SETMASK,state[1])
+
+
+@pytest.mark.parametrize('point,fail_block',[('before',True),('pending',False)])
+def test_native_transport_entry_cli_r5_owned_boundary(monkeypatch,capsys,point,fail_block):
+    import signal
+    from tools import pqc_scan as cli
+    with _r4_caller(monkeypatch,point='external') as observed:
+        state=_entry_cli_state()
+        seam=_r5_reverse_seam(monkeypatch,owner='cli',point=point,fail_block=fail_block,caller=observed[0])
+        with seam[0]:rc=cli.main(['--execute','--help'])
+        assert rc==7 and not observed[2] and not observed[3] and _entry_cli_state()==state
+        assert not signal.sigpending()
+        out,err=capsys.readouterr();r=json.loads(out)
+        assert not err and r.keys()==_ENTRY_RESULT_KEYS and r['interrupted'] and r['batch_rc'] is None
+        assert r['publication_state']=='NOT_STARTED' and not r['late_interrupted']
+        assert r['reason_code']==('CONTROLLER_CLEANUP_UNCONFIRMED' if fail_block else 'INTERRUPTED')
+        _r5_check_reverse(seam,fault=fail_block)
+
+
+def test_native_transport_entry_cli_r5_partial_reverse_private(native,monkeypatch,tmp_path):
+    from tools import batch_execution as nb,pqc_scan as cli
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,kind='key')
+    args,request=cli._parse_invocation(f[0]);ctx=nb._NativeCollectorA2Context(args.i,request)
+    with _r4_caller(monkeypatch,owner='native',point='external') as observed:
+        state=_entry_cli_state();seam=_r5_reverse_seam(monkeypatch,owner='native',caller=observed[0])
+        with seam[0],pytest.raises(KeyboardInterrupt) as caught:nb._execute_native_collectors_b1(ctx)
+        exc=caught.value;observed[4].extend(seam[3]);_r4_check_caller(observed,state,exc)
+        _r5_check_reverse(seam)
+        assert exc._pqc_signal_cleanup_failed and exc._pqc_native_result[0]==0
+        assert not exc._pqc_native_result[1]['run_facts']['interrupted']
+    assert f[3]()==[['--list']] and len(f[2].read_text().splitlines())==8 and not f[4] and not f[5]
+    assert not list(f[1].iterdir())
+
+
+@pytest.mark.parametrize('mode',['published','checkpoint'])
+def test_native_transport_entry_cli_r5_partial_reverse_b3(native,monkeypatch,tmp_path,mode):
+    from tools import batch_execution as nb,pqc_scan as cli,run_store as rs,run_store_v3 as v3,scan_workflow as sw
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,kind='key')
+    args,request=cli._parse_invocation(f[0]);ctx=nb._NativeCollectorA2Context(args.i,request)
+    witnessed=_r4_finalize_witness(monkeypatch); before=[]
+    if mode=='checkpoint':
+        real=v3.Writer._native_record_host
+        def record(w,name):
+            real(w,name)
+            if name==A:raise rs.StoreError('STORE_IO')
+        monkeypatch.setattr(v3.Writer,'_native_record_host',record)
+    with rs.RunStore(f[1]) as store:
+        fd=store._fd
+        with _r4_caller(monkeypatch,owner='native',point='external') as observed:
+            state=_entry_cli_state()
+            def snapshot():
+                before.append(_b4c_disk(f[1]/'entry-cli'))
+            seam=_r5_reverse_seam(monkeypatch,owner='native',caller=observed[0],before_signal=snapshot)
+            with seam[0],pytest.raises(KeyboardInterrupt) as caught:sw._execute_native_scan_workflow(ctx,store)
+            exc=caught.value;observed[4].extend(seam[3]);_r4_check_caller(observed,state,exc);_r5_check_reverse(seam)
+            d=exc._pqc_native_handoff;error=d.caller_failure
+            assert d.caller_exception is exc and not d.interrupted and not d.late_interrupted
+            assert type(error) is sw._WorkflowError and error.signal_cleanup_failed and not error.interrupted
+            assert store._fd==fd and os.fstat(fd) and len(f[5])==1
+            for writer,wfd,lock in f[5]:
+                assert writer._fd is None and writer._lock is None and writer._native_grant.revoked
+                for owned in (wfd,lock):
+                    with pytest.raises(OSError) as closed:os.fstat(owned)
+                    assert closed.value.errno==9
+            if mode=='published':
+                assert d.finished and d.caller_result.batch_rc==0 and d.caller_result.published==witnessed[0]
+                assert (error.stage,error.reason,error.store_code,error.capacity_stage,error.batch_rc,error.publication_unconfirmed)==(
+                    'CLEANUP','CONTROLLER_CLEANUP_UNCONFIRMED',None,None,0,True)
+            else:
+                assert d.caller_result is None and not d.finished and not witnessed
+                assert (error.stage,error.reason,error.store_code,error.capacity_stage,error.batch_rc,error.publication_unconfirmed)==(
+                    'CHECKPOINT','CHECKPOINT_FAILED','STORE_IO',None,None,False)
+            assert before==[_b4c_disk(f[1]/'entry-cli')]
+    if mode=='published':_r4_assert_published(f,witnessed)
+    else:
+        assert f[3]()==[['--list']] and len(f[2].read_text().splitlines())==4
+        assert not (f[1]/'entry-cli'/'run_manifest.json').exists()
+    assert before==[_b4c_disk(f[1]/'entry-cli')]
+
+
+def test_native_transport_entry_cli_r5_native_to_cli_partial(native,monkeypatch,tmp_path,capsys):
+    from tools import pqc_scan as cli,run_store as rs
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,kind='key');witnessed=_r4_finalize_witness(monkeypatch)
+    seam=_r5_reverse_seam(monkeypatch,owner='native')
+    with seam[0]:
+        code,result=_entry_cli_invoke(f,capsys,rc=7)
+    _r5_check_reverse(seam)
+    assert result['batch_rc']==0 and result['publication_state']=='UNCONFIRMED' and result['run_state']=='COMPLETE'
+    assert result['late_interrupted'] and result['interrupted'] and result['reason_code']=='CONTROLLER_CLEANUP_UNCONFIRMED'
+    assert result['stage']=='CLEANUP'
+    _r4_assert_published(f,witnessed)
+
+
+def test_native_transport_entry_cli_r5_partial_reverse_script(tmp_path):
+    script=ROOT/'tools/pqc_scan.py';witness=tmp_path/'before-exit.json'
+    probe=r"""
+import os, runpy, signal, sys, errno, json
+from pathlib import Path
+path, witness = sys.argv[1:]
+real_mask, real_exit = signal.pthread_sigmask, os._exit
+initial = real_mask(signal.SIG_BLOCK,())
+term=[]; faults=[]; seen=[]; objects=[]
+line, = [i for i,s in enumerate(Path(path).read_text().splitlines(),1) if 'self._restore_handler(sig, previous)' in s]
+def mask(how,value):
+    f=sys._getframe(1);obj=f.f_locals.get('self')
+    if (obj is not None and type(obj).__module__=='__main__' and f.f_code.co_name=='_transition'
+            and how==signal.SIG_BLOCK and value and f.f_back.f_back.f_code.co_name=='handoff'):
+        faults.append(True);term[:]=[obj.previous[signal.SIGTERM]]
+        raise OSError(errno.EIO,'DUMMY_PRIVATE_SENTINEL')
+    return real_mask(how,value)
+def trace(f,event,arg):
+    if event=='line' and f.f_code.co_name=='handoff' and f.f_lineno==line and f.f_locals.get('sig')==signal.SIGTERM and not seen:
+        obj=f.f_locals['self'];objects.append(obj)
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler and signal.getsignal(signal.SIGTERM) is obj.handler
+        assert signal.SIGINT not in real_mask(signal.SIG_BLOCK,())
+        seen.append(True);os.kill(os.getpid(),signal.SIGINT)
+    return trace
+def terminate(rc):
+    assert rc==130 and faults==[True,True] and seen==[True] and len(objects)==1
+    obj=objects[0];exc=obj.caller_exception
+    assert obj.handoff_complete and obj.failed and obj.mask_state=='RETURNED'
+    assert 'tools.native_transport' not in sys.modules
+    assert all(state=='RETURNED' for state in obj.handler_states.values())
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler and signal.getsignal(signal.SIGTERM) is term[0]
+    assert real_mask(signal.SIG_BLOCK,())==initial and not signal.sigpending()
+    assert exc._pqc_execution_rc==8 and exc._pqc_signal_cleanup_failed and not exc._pqc_execution_result['interrupted']
+    Path(witness).write_text(json.dumps(dict(rc=rc,cleanup=True,private_rc=exc._pqc_execution_rc)))
+    real_exit(rc)
+signal.pthread_sigmask=mask;os._exit=terminate
+sys.settrace(lambda f,e,a:trace if f.f_code.co_name=='handoff' and f.f_code.co_filename==path else None)
+sys.argv=[path,'--execute','--help'];runpy.run_path(path,run_name='__main__')
+raise AssertionError('script did not terminate')
+"""
+    proc=subprocess.run([sys.executable,'-I','-B','-c',probe,str(script),str(witness)],
+                        cwd=tmp_path,capture_output=True,text=True,timeout=15)
+    assert (proc.returncode,proc.stdout,proc.stderr)==(130,'','CONTROLLER_CLEANUP_UNCONFIRMED\n')
+    assert json.loads(witness.read_text())==dict(rc=130,cleanup=True,private_rc=8)
+    print('R5_ACTUAL_PARTIAL_REVERSE_SCRIPT',proc.returncode,flush=True)
+
+
+
+def test_native_transport_entry_cli_r5_private_return(native,monkeypatch,tmp_path):
+    import signal
+    from tools import batch_execution as nb,native_transport as nt,pqc_scan as cli
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,kind='key')
+    args,request=cli._parse_invocation(f[0]);ctx=nb._NativeCollectorA2Context(args.i,request)
+    with _r4_caller(monkeypatch,owner='native',point='external') as observed:
+        state=_entry_cli_state()
+        trace,seen=_entry_cli_signal_at(monkeypatch,nt._run,"_require(result is not None, 'INVALID_NATIVE_RESULT')",signal.SIGINT)
+        sys.settrace(lambda frame,event,arg:trace if frame.f_code is nt._run.__code__ else None)
+        try:
+            with pytest.raises(KeyboardInterrupt) as caught:nb._execute_native_collectors_b1(ctx)
+        finally:sys.settrace(None)
+        observed[4].extend(seen);_r4_check_caller(observed,state,caught.value)
+        assert caught.value._pqc_native_result[0]==0 and not caught.value._pqc_signal_cleanup_failed
+        assert not caught.value._pqc_native_result[1]['run_facts']['interrupted']
+    assert f[3]()==[['--list']] and len(f[2].read_text().splitlines())==8
+    assert not f[4] and not f[5] and not list(f[1].iterdir())
+
+
+@pytest.mark.parametrize('resource',['handler','mask'])
+def test_native_transport_entry_cli_r5_foreign_readback(monkeypatch,capsys,resource):
+    import errno
+    import signal
+    from tools import pqc_scan as cli
+    real_mask,real_signal=signal.pthread_sigmask,signal.signal
+    state=_entry_cli_state();oldmask=state[1];oldint,oldterm=state[2][:2]
+    assert signal.SIGUSR1 not in oldmask
+    objects=[];faults=[];operations=[]
+    def foreign(*_):raise AssertionError('unexpected delivery')
+    def mask(how,value):
+        f=sys._getframe(1);obj=f.f_locals.get('self')
+        if type(obj) is cli._SignalOwnership and f.f_code is cli._SignalOwnership._transition.__code__:
+            if resource=='mask' and how==signal.SIG_BLOCK and value and f.f_back.f_back.f_code is cli._SignalOwnership.handoff.__code__:
+                assert not faults;objects.append(obj);faults.append(True)
+                # Simulate an after-change fault with a foreign mask bit.
+                real_mask(how,set(value)|{signal.SIGUSR1})
+                raise OSError(errno.EIO,'DUMMY_PRIVATE_SENTINEL')
+            if faults and (how!=signal.SIG_BLOCK or value):operations.append(('mask',how))
+        return real_mask(how,value)
+    def handler(sig,value):
+        f=sys._getframe(1);obj=f.f_locals.get('self')
+        if type(obj) is cli._SignalOwnership and f.f_code is cli._SignalOwnership._restore_handler.__code__:
+            if resource=='handler' and sig==signal.SIGINT:
+                assert not faults;objects.append(obj);faults.append(True)
+                # A real changed foreign handler cannot authorize a retry.
+                real_signal(sig,foreign)
+                raise OSError(errno.EIO,'DUMMY_PRIVATE_SENTINEL')
+            if faults:operations.append(('handler',sig))
+        return real_signal(sig,value)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(signal,'pthread_sigmask',mask);mp.setattr(signal,'signal',handler)
+            assert cli.main(['--execute','--help'])==8
+        out,err=capsys.readouterr();r=json.loads(out)
+        assert not err and r.keys()==_ENTRY_RESULT_KEYS and r['reason_code']=='CONTROLLER_CLEANUP_UNCONFIRMED'
+        assert r['stage']=='CLEANUP' and r['publication_state']=='NOT_STARTED' and not r['interrupted']
+        assert faults==[True] and len(objects)==1 and objects[0].handoff_complete and objects[0].failed
+        assert signal.getsignal(signal.SIGTERM) is oldterm and not signal.sigpending()
+        if resource=='handler':
+            assert signal.getsignal(signal.SIGINT) is foreign and real_mask(signal.SIG_BLOCK,())==oldmask
+            assert objects[0].handler_states=={signal.SIGINT:'UNCONFIRMED',signal.SIGTERM:'RETURNED'}
+            assert operations==[('handler',signal.SIGTERM),('mask',signal.SIG_SETMASK)]
+        else:
+            assert signal.getsignal(signal.SIGINT) is oldint
+            assert real_mask(signal.SIG_BLOCK,())==oldmask|{signal.SIGINT,signal.SIGTERM,signal.SIGUSR1}
+            assert objects[0].mask_state=='UNCONFIRMED' and objects[0]._reverse_steps=={True:1,False:0}
+            assert operations==[('handler',signal.SIGINT),('handler',signal.SIGTERM)]
+        print('R5_FOREIGN_STATE_PRESERVED',resource,flush=True)
+    finally:
+        # Test-only containment after product state/operations were observed.
+        real_mask(signal.SIG_BLOCK,{signal.SIGINT,signal.SIGTERM})
+        real_signal(signal.SIGINT,oldint);real_signal(signal.SIGTERM,oldterm)
+        real_mask(signal.SIG_SETMASK,oldmask)
+    assert _entry_cli_state()==state

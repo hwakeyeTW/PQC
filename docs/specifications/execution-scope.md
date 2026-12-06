@@ -313,7 +313,14 @@ After the final owned pending observation and handler handoff, subsequent
 signals belong to the caller; they do not rewrite committed output or repeat
 work. A genuine raising caller (KeyboardInterrupt) is preserved through
 remaining owned cleanup and propagated, including through the private Native
-workflow boundary. It is neither an invocation cancellation nor a storage or
+workflow boundary. Reverse handoff is one bounded transaction, including
+intervals between independent handler restorations. Each attempted handler
+and changed mask has a private readback-based ownership disposition; a
+returned resource is not acquired or restored again by this transaction.
+One remaining-cleanup continuation preserves the first actual caller exception
+and the existing per-operation remedy budgets. Persistent uncertainty is a
+sticky cleanup failure, not successful restoration. No caller-owned pending
+signal is consumed or re-sent. It is neither an invocation cancellation nor a storage or
 stdout I/O failure. The Native-to-CLI non-raising latch still observes
 invocation cancellation. Python main(argv) propagates the original caller
 exception; the direct Execute script ends with process status 130, not a new

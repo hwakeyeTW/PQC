@@ -389,7 +389,7 @@ class _NativeControl:
             return False
         ownership, result, failed, active_error = self._caller_transfer
         if ownership.caller_exception is not exc and not (
-                ownership.returning and ownership._caller_interrupt(exc)):
+                ownership.handoff_complete and ownership._caller_interrupt(exc)):
             return False
         self.cancellation.caller_exception = exc
         self.cancellation.caller_result = result
