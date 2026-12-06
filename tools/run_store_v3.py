@@ -1597,10 +1597,13 @@ class Writer(m.RunWriter):
 
     def _replay(self, manifest, stage, verified=None, *, published_read=False, checkpoint_seals=None):
         native = _native_pair(self._j['scope'])
+        # Only the verified published reader has this exception; a staged
+        # replay must retain the strict mutation/recovery namespace.
+        m.require(not published_read or stage is None, 'INVALID_STAGE')
         entries = _manifest(manifest, self._j)
         if native: _entry_metadata(manifest, entries)
         _check_index(self._fd, self._device, entries, stage, final_only=stage is None,
-                     published_ids=manifest['expected_host_ids'] if published_read and not native else None, native=native)
+                     published_ids=manifest['expected_host_ids'] if published_read else None, native=native)
         def read(entry):
             parts, cap = _slot(entry['kind'], entry['host_id'], entry['slot'], native=native)
             final = m._has_at(self._fd, parts, self._device)
@@ -1782,7 +1785,7 @@ def _check_published_stage(fd, device, manifest, journal, stage, *, published_re
                            admission=None, derived_signatures=None):
     native = _native_pair(journal['scope'])
     _check_index(fd, device, _manifest(manifest, journal, check_sizes=admission is None), stage, final_only=True,
-                 published_ids=manifest['expected_host_ids'] if published_read and not native else None, admission=admission,
+                 published_ids=manifest['expected_host_ids'] if published_read else None, admission=admission,
                  derived_signatures=derived_signatures, native=native)
     # Current stage cannot retain any indexed core file after publication.
     # Empty generated directories may remain.
@@ -1889,8 +1892,7 @@ def _core_stats(fd, lock, device, manifest, journal, plan, *, admission=None, de
     never inspect unindexed stage contents or trust receipt paths.
     """
     native = _native_pair(journal['scope'])
-    # Catalog admission stays synthetic-only; explicit open/recover handle native.
-    m.require(admission is None or not native, 'BATCH_CONTRACT')
+    # Both exact source pairs use the same bounded, pre-replay admission.
     entries = _manifest(manifest, journal, check_sizes=admission is None)
     _entry_metadata(manifest, entries)
     if admission is not None and (sum(row['size'] for row in entries.values()) > CORE_BYTES or

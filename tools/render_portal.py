@@ -82,7 +82,8 @@ class _V3RenderContext:
     proof supplied by a caller. No source-file I/O or full rehash here.
     """
     def __init__(self, published, state):
-        from tools import portal_generation_c as assembler, cbom_generation, run_store_v2 as v2, run_store_v3 as v3
+        from tools import portal_generation_c as assembler, cbom_generation, portal_indexes
+        from tools import run_store_v2 as v2, run_store_v3 as v3
         require = run_store.require
         error = 'PORTAL_PAYLOAD_INVALID'
         require(type(state) is assembler._V3Assembly and state.published is published
@@ -93,9 +94,21 @@ class _V3RenderContext:
         self.summary = state.summary
         m, doc, saved, artifacts = published
         ids = m['expected_host_ids']
+        pair = (m['run_kind'], m['source'])
+        require(pair in (('SYNTHETIC', v2.SOURCE),
+                         ('NATIVE_SCAN', evidence._native_v3_source())), error)
+        self.native = pair[0] == 'NATIVE_SCAN'
+        native_context = state.batch._key_context
+        if self.native:
+            require(type(native_context) is portal_indexes._V3ProjectionContext
+                    and native_context.published is published and native_context.native is True
+                    and native_context.scope['run_id'] == m['run_id']
+                    and native_context.scope['requirements'] == m['requirements'], error)
+        else:
+            require(native_context is None, error)
         require(m['manifest_version'] == v3.VERSION and m['batch_contract'] == v3.CONTRACT
-                and m['capacity_profile'] == v3.CAPACITY_PROFILE and m['run_kind'] == 'SYNTHETIC'
-                and m['source'] == v2.SOURCE and m['evidence_schema_version'] == doc['schema_version'] == '1.1.0'
+                and m['capacity_profile'] == v3.CAPACITY_PROFILE
+                and m['evidence_schema_version'] == doc['schema_version'] == '1.1.0'
                 and m['publication_state'] == 'PUBLISHED' and type(m['recovery']) is bool
                 and m['recovery'] is (saved is None) and type(ids) is list and 1 <= len(ids) <= 10
                 and ids == sorted(set(ids)) == doc['run']['expected_host_ids']
@@ -103,23 +116,29 @@ class _V3RenderContext:
                 and all(re.fullmatch(r'h-[0-9a-f]{64}', hid) for hid in ids), error)
         self.check(published, self.crypto, self.assets, self.summary)
         core = {'evidence', 'assessed', 'rules', 'batch', 'cff', v2.RULES_KIND}
+        if self.native:
+            core.add(v3.NATIVE_RUN_FACTS)
         required = {(kind, None, None) for kind in core}
         for row in m['requirements']['details']:
             require(type(row) is dict and set(row) == {'host_id', 'slot'}
                     and row['host_id'] in ids, error)
             key = ('detail', row['host_id'], row['slot'])
-            v3._slot(*key)
+            v3._slot(*key, native=self.native)
             require(key not in required, error)
             required.add(key)
-        require(len(required) <= 66 and type(m['artifacts']) is list and type(artifacts) is dict
-                and 0 < len(m['artifacts']) == len(artifacts) <= 66, error)
+        detail_cap, artifact_cap, missing_cap = (70, 77, 75) if self.native else (60, 66, 64)
+        require(len(required) - len(core) <= detail_cap and len(required) <= artifact_cap
+                and type(m['artifacts']) is list and type(artifacts) is dict
+                and 0 < len(m['artifacts']) == len(artifacts) <= artifact_cap
+                and type(m['missing_artifacts']) is list and len(m['missing_artifacts']) <= missing_cap, error)
         self.entries = {}
         total = 0
         for row in m['artifacts']:
             run_store._keys(row, run_store.ENTRY_KEYS)
             key = (row['kind'], row['host_id'], row['slot'])
-            require(key in required and key not in self.entries, error)
-            parts, cap = v3._slot(*key)
+            require(key in required and key not in self.entries
+                    and (not self.native or native_context.entries.get(key) is row), error)
+            parts, cap = v3._slot(*key, native=self.native)
             path = '/'.join(parts)
             raw = artifacts[path]
             version = ('1.1.0' if key[0] in ('evidence', 'assessed') else
@@ -136,17 +155,22 @@ class _V3RenderContext:
                     refs = row[field]
                     require(type(refs) is list and refs == sorted(set(refs))
                             and all(ref in local[registry] for ref in refs), error)
+                    if self.native and key[2] == v3.NATIVE_PREFIX:
+                        require(refs == sorted(local[registry]), error)
+                    elif self.native and key[2] == v3.NATIVE_HOST_FACTS:
+                        require(not refs, error)
             else:
                 require(all(row[k] == [] for k in ('collection_ids', 'asset_ids', 'evidence_ids')), error)
             self.entries[key] = row
-        require(set(artifacts) == {row['path'] for row in self.entries.values()}, error)
+        require(set(artifacts) == {row['path'] for row in self.entries.values()}
+                and (not self.native or self.entries.keys() == native_context.entries.keys()), error)
         present_core = {key[0] for key in self.entries if key[0] != 'detail'}
         require(present_core == ({'evidence', v2.RULES_KIND} if m['recovery'] else core), error)
         missing = []
         for key in required - self.entries.keys():
             kind, hid, _ = key
             require(kind != 'detail' or state.batch.hosts[hid]['host_state'] != 'COMPLETE', error)
-            missing.append(dict(path='/'.join(v3._slot(*key)[0]), reason_code=(
+            missing.append(dict(path='/'.join(v3._slot(*key, native=self.native)[0]), reason_code=(
                 'REQUIRED_DETAIL_MISSING' if kind == 'detail' else
                 'BATCH_MANIFEST_UNAVAILABLE' if kind == 'batch' else 'REQUIRED_ARTIFACT_MISSING')))
         require(m['missing_artifacts'] == sorted(missing, key=lambda row: row['path'])
@@ -158,7 +182,11 @@ class _V3RenderContext:
                     and self.entries[('cff', None, None)]['sha256'] == state.batch.cff_sha256, error)
 
     def check(self, published, crypto, assets, summary):
-        run_store.require(self.published is self.state.published is self.state.batch.published is published
+        from tools import run_store_v2 as v2
+        pair = (published.manifest['run_kind'], published.manifest['source'])
+        run_store.require(pair == (('NATIVE_SCAN', evidence._native_v3_source()) if self.native
+                                  else ('SYNTHETIC', v2.SOURCE))
+                          and self.published is self.state.published is self.state.batch.published is published
                           and self.crypto is self.state.batch.crypto_projection is crypto
                           and self.assets is self.state.batch.asset_projection is assets
                           and self.summary is self.state.summary is summary,
@@ -169,7 +197,7 @@ class _V3RenderContext:
         key = (row['kind'], row['host_id'], row['slot'])
         run_store.require(published is self.published and self.entries.get(key) is row,
                           'PORTAL_PAYLOAD_INVALID')
-        parts, cap = v3._slot(*key)
+        parts, cap = v3._slot(*key, native=self.native)
         path = '/'.join(parts)
         raw = published.artifacts[path]
         run_store.require(path == row['path'] and type(raw) is bytes and 0 < len(raw) == row['size'] <= cap,
@@ -196,6 +224,8 @@ def _artifact_parts(published, item, *, portal_v5, producer_v2, v3_context=None)
 
 
 def _artifact_label(kind, producer_v2, *, v3_context=None):
+    if v3_context is not None and v3_context.native and kind == 'native-run-facts':
+        return 'Native run facts'
     return 'Producer rules' if (producer_v2 or v3_context is not None) and kind == 'producer-rules' else _LABELS[kind]
 
 

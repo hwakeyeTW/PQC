@@ -478,3 +478,43 @@ incomplete runs remain unlinked, removed runs follow ordinary enumeration,
 and successful explicit rebuilding may retire obsolete rows without deleting
 immutable snapshots. `check_catalog` remains a snapshot-consistency check.
 No new durable admission metadata, schema, wire field or live scan is added.
+
+### B4c - Native published V7 consumer integration
+
+The existing offline V7 consumer contract also accepts an actual Native V3
+PublishedRun (`NATIVE_SCAN`, exact native source pair). The same bound Store
+read, assembly and trusted projection context are retained. Native inventory
+uses its closed slot grammar (77 artifacts, 70 detail requirements, 75 missing
+entries); the seventh normal core slot is `native-run-facts.json`, labelled
+**Native run facts**. Native prefix and host facts are fixed host-local slots;
+only present, validated files receive links. Prefix references are the exact
+host registry, host/run facts have empty references. Recovery missing slots
+are not invented or replaced. Synthetic inventory and limits are unchanged.
+Native certificate occurrences use the Native detail slot grammar; Search
+retains its existing seven categories, 20,000-row limit, escaping and offline
+relative links. No new raw evidence, observation or readiness claim is added.
+
+Native and Synthetic published reads share the existing bounded, pre-replay
+Catalog/Checker admission: each logical metadata/core/checkpoint/frozen-rules
+slot and fixed derived bundle is charged once, including existing marker-input
+accounting. A safely proven capacity overflow rejects the entire Catalog build
+before replay. Published-read-only acceptance of the existing closed V7
+namespace applies after sealed plan/marker validation, including both index
+checks and replay; strict unpublished Writer and recovery paths do not receive
+this exception. Core/derived binding, signatures, transfer, fixed capacities,
+immutable no-replace publication, exact no-op and matching partial retry remain
+unchanged. Safe partial/invalid derived content is not authority to link a
+Portal; unsafe/foreign/unbounded shape and invalid core are not admitted.
+
+Catalog's existing Option A history protection also covers unlinked published
+Native rows: independently protect every exact prior Run ID/manifest digest
+from both surviving stable slots. Only the same exact canonical typed 1.0.0
+manifest or existing valid sealed plan proves a historical record is old.
+Missing, invalid, busy, removed, ambiguous or foreign-digest records cannot
+authorize default downgrade. Explicit V3 rebuild validates current reality;
+linked V7 always requires opt-in. Proven old Native, Legacy, Synthetic and
+linked V1-V6 records retain their existing behavior. Checker retains exact
+render/receipt/closed graph verification; the fixed empty-table `td colspan="3"`
+of existing certificate/service templates is accepted at those fixed V5-V7
+page locations only. No public scan entry, new wire field or archive scan is
+introduced by this offline consumer contract.

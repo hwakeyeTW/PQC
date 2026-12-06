@@ -624,8 +624,9 @@ def _v3_header(header, rid, v3, v2):
     return (type(header) is dict and header.get('run_id') == rid and
             header.get('manifest_version') == v3.VERSION and header.get('publication_state') == 'PUBLISHED' and
             header.get('batch_contract') == v3.CONTRACT and header.get('capacity_profile') == v3.CAPACITY_PROFILE and
-            header.get('run_kind') == 'SYNTHETIC' and header.get('evidence_schema_version') == '1.1.0' and
-            header.get('source') == v2.SOURCE)
+            header.get('evidence_schema_version') == '1.1.0' and
+            (header.get('run_kind'), header.get('source')) in (
+                ('SYNTHETIC', v2.SOURCE), ('NATIVE_SCAN', evidence._native_v3_source())))
 
 
 def _metadata_admit(fd, name, device, limit, budget, charged, signature):
@@ -702,7 +703,7 @@ def _v3_opt_in_hint(store, fd, rid, budget, prior_hashes, charged, *, lock=None)
         if digest not in prior_hashes:
             return
         scope, _, _ = rs._manifest_header(manifest, rid)
-        rs.require(scope['run_kind'] == 'SYNTHETIC', 'MANIFEST_IDENTITY')
+        rs.require(scope['run_kind'] in ('SYNTHETIC', 'NATIVE_SCAN'), 'MANIFEST_IDENTITY')
         old_hashes.add(digest)
 
     try:
@@ -1137,7 +1138,7 @@ def build_catalog(report_root, *, recover=False, with_v3=False):
             if not with_v3:
                 # Both proven snapshot generations matter in pair recovery.
                 # Pre-V7 rows have no version field: retain exact manifest
-                # digests only for the ambiguous synthetic unlinked rows.
+                # digests for the ambiguous synthetic and native unlinked rows.
                 seen = set()
                 for name, slot in slots.items():
                     if slot is None or slot[0] in seen:
@@ -1152,7 +1153,7 @@ def build_catalog(report_root, *, recover=False, with_v3=False):
                     for row in old['rows']:
                         rs.require(row['portal_generation'] != portal._V7_GENERATION,
                                    'CATALOG_V3_OPT_IN_REQUIRED')
-                        if (row['publication_status'] == 'PUBLISHED' and row['run_kind'] == 'SYNTHETIC' and
+                        if (row['publication_status'] == 'PUBLISHED' and row['run_kind'] in ('SYNTHETIC', 'NATIVE_SCAN') and
                                 row['portal_generation'] is None):
                             prior_hashes.setdefault(row['run_id'], set()).add(row['manifest_sha256'])
             value = _encoded(_scan(store, with_v3=with_v3, prior_hashes=prior_hashes))

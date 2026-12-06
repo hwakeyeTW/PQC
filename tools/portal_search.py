@@ -134,8 +134,10 @@ class _Search:
             _require(type(v3_context) is render_portal._V3RenderContext)
             v3_context.check(published, crypto, assets, summary)
             _require(m['manifest_version'] == v3.VERSION and m['batch_contract'] == v3.CONTRACT
-                     and m['capacity_profile'] == v3.CAPACITY_PROFILE and m['source'] == v2.SOURCE
-                     and m['run_kind'] == 'SYNTHETIC' and m['evidence_schema_version'] == '1.1.0')
+                     and m['capacity_profile'] == v3.CAPACITY_PROFILE
+                     and (m['run_kind'], m['source']) == (('NATIVE_SCAN', evidence._native_v3_source())
+                         if v3_context.native else ('SYNTHETIC', v2.SOURCE))
+                     and m['evidence_schema_version'] == '1.1.0')
             host_cap = 10
         _require(m['publication_state'] == 'PUBLISHED'
                  and rid == doc['run']['run_id'] == crypto['run_id'] == assets['run_id'] == summary['run']['run_id']
@@ -424,7 +426,8 @@ class _Search:
                 else:
                     from tools import run_store_v3 as v3
                     parts, _ = self.v3_context.parts(self.published, entry)
-                    _require(parts == v3._slot('detail', hid, 'certificate-assets-v1')[0])
+                    _require(parts == v3._slot('detail', hid, 'certificate-assets-v1',
+                                              native=self.v3_context.native)[0])
                 _require(o['reason_code'] == ('METADATA_GAP' if cert['gaps'] else 'OK')
                          and _id(o['target_id'], 'src-') == o['target_id']
                          and any(cert_assets.digest(dict(record=record, block=block, format=fmt))
