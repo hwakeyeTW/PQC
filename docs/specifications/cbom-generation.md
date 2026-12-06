@@ -337,3 +337,50 @@ The private batch entry is available for later coherent assembly, not an
 all-host public writer. C4b-3/4 will separately connect remaining batch and
 Portal budgets, publication, catalog and links. C4b-2 does not activate
 those features or real transport, finish #26/#57, or accept release QA.
+
+## I2-LIVE-CONTRACT-B4b: verified native V3 CBOM
+
+The explicit offline V3 entry and the SK-A descriptor/omission contract now
+also accept the exact `NATIVE_SCAN` / native V3 Evidence source pair. The
+synthetic SK-A path, B1/B2 and legacy entry contracts remain unchanged.
+This is not a public live entry, acquisition authority, or an authorization
+to publish. Native projection consumes only the actual trusted Store open
+or explicit recovery snapshot, never an external or caller-built snapshot.
+
+* Reuse the B4a verified projection context, including the closed native
+  artifact inventory, native prefix and host facts, original terminal,
+  frozen producer rules, digest and host-local registry. The CBOM batch
+  retains one native key context on its own snapshot for all hosts. The
+  native key proof checks the selected host's sealed stage/record pairing,
+  cleanup state, original SSH source, observation time, exact typed snapshot
+  and paired SSH companion under the frozen rules. Native prefix envelope
+  grammar does not assert a successful connection. No synthetic handoff,
+  generic asset, or uncommitted stage payload qualifies as proof.
+* Keep the original closed SK-A projection and omission semantics. A usable
+  committed observation can survive explicit recovery or a later collector
+  stop; unknown outcome, unattempted, disabled, unusable, partial, empty
+  and unavailable evidence keep their original distinctions. Missing proof
+  is an omission; inconsistent retained proof is a fixed rejection. Up to
+  32 key observations per original key slot are retained, deduplicated by
+  host/run-scoped asset identity. Certificate subject keys remain distinct.
+* The existing canonical CBOM/provenance version and scope, actual
+  host-local memberships, saved assessment/CFF checks and completed-pair
+  byte binding are unchanged. Native recovery does not invent a finish
+  time, assessment, claims, findings or CFF. Neither a KNOWN standalone
+  key nor key-only acquisition establishes SSHD configuration, algorithm
+  support, negotiation, KEX, or business use; algorithm references require
+  the existing exact typed same-asset proof.
+* Keep the original native and synthetic Store caps, 32 MiB derived limits,
+  combined 32 MiB CBOM/provenance limit, membership/depth limits and fixed
+  errors. The common official pinned CycloneDX 1.6 schema and reference
+  validator must both PASS before returning the complete pair. No new
+  I/O beyond existing Store and pinned local schema reads, no producer
+  replay per host, reassessment, automatic recovery, or artifact writes.
+  Missing validation material or inconsistent references fail closed.
+
+The B4b integration exercises actual B3 synthetic-I/O publication/open and
+explicit recovery, native typed key proof and paired CBOM generation,
+negative snapshot and Store tampering, exact/over-limit rejection, missing
+validator/schema and dangling references, alongside original synthetic
+and legacy compatibility. B4a projections, B4c/Portal, Catalog, Search,
+public live ENTRY and formal deployment/release QA are not changed here.
