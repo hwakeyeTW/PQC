@@ -760,6 +760,157 @@ def _closed(value, choices, fallback=None):
     return value if type(value) is str and value in choices else fallback
 
 
+class _SignalOwnership:
+    """One exclusive Controller's short, private signal ownership transfer.
+
+    Only originally unblocked cancellation signals belong to this transfer.
+    In particular, a private Native caller may own blocked pending signals.
+    Readbacks qualify a single bounded restoration remedy; a fault remains a
+    fault even when the remedy succeeds. No mask spans acquisition or I/O.
+    """
+    def __init__(self, mask, observe):
+        self.original = frozenset(mask)
+        self.signals = tuple(sig for sig in (signal.SIGINT, signal.SIGTERM)
+                             if sig not in self.original)
+        self.blocked = self.original.union(self.signals)
+        self.observe = observe
+        self.attempted = self.acquired = self.failed = False
+        self.handler = None
+        self.previous = {}
+
+    def _mask(self, *, returning=False):
+        for _ in range(2):
+            try:
+                return frozenset(signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+            except KeyboardInterrupt:
+                if not returning:
+                    self.observe()
+                # A readback interrupted by a caller signal may be tried
+                # once without changing that caller's mask.
+            except Exception:
+                break
+        self.failed = True
+        return None
+
+    def _transition(self, block, *, returning=False, remedy=False):
+        if not self.signals:
+            return True
+        target = self.blocked if block else self.original
+        before = self._mask(returning=returning)
+        if before not in (self.original, self.blocked) or (
+                not self.attempted and before != self.original):
+            self.failed = True
+            return False
+        if before == target:
+            if block and self.attempted:
+                self.acquired = True
+            return True
+        self.attempted = True
+        for _ in range(2 if remedy else 1):
+            try:
+                signal.pthread_sigmask(signal.SIG_BLOCK if block else signal.SIG_SETMASK,
+                                       self.signals if block else self.original)
+            except KeyboardInterrupt:
+                # A raising caller at the completed reverse transfer owns
+                # that signal. Do not relabel it as our pending cancellation.
+                if not returning:
+                    self.observe()
+            except Exception:
+                self.failed = True
+            after = self._mask(returning=returning)
+            if after == target:
+                if block:
+                    self.acquired = True
+                return True
+            self.failed = True
+            if after != before:
+                break  # never restore over foreign/unknown ownership
+        return False
+
+    def block(self, *, remedy=False):
+        return self._transition(True, remedy=remedy)
+
+    def unmask(self, *, returning=False):
+        return self._transition(False, returning=returning, remedy=True)
+
+    def install(self, handler):
+        self.handler = handler
+        for sig in self.signals:
+            # Record the attempted installation before the syscall so a
+            # failure after the change is also covered. Restore only if the
+            # actual current handler is still this invocation's handler.
+            self.previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, handler)
+            if signal.getsignal(sig) is not handler:
+                self.failed = True
+                raise RuntimeError('CONTROLLER_CLEANUP_UNCONFIRMED')
+
+    def pending(self):
+        try:
+            return signal.sigpending().intersection(self.signals)
+        except Exception:
+            self.failed = True
+            return None
+
+    def _restore_handler(self, sig, previous):
+        for _ in range(2):
+            try:
+                current = signal.getsignal(sig)
+                if current is previous:
+                    return
+                if current is not self.handler:
+                    break
+                signal.signal(sig, previous)
+                if signal.getsignal(sig) is previous:
+                    return
+            except KeyboardInterrupt:
+                # In an unprotected failed transfer, the caller may already
+                # have its handler. The ownership readback decides recovery.
+                self.failed = True
+            except Exception:
+                self.failed = True
+            self.failed = True
+        self.failed = True
+
+    def handoff(self):
+        if not self.attempted and not self.previous:
+            return
+        current = self._mask()
+        if not self.acquired and not self.previous:
+            if current is None:
+                current = self._mask()
+            if current != self.blocked or not self.signals:
+                # No proved change: do not acquire an unrelated mask just
+                # to clean up a failed initial attempt.
+                return
+        # Attempt the remaining independent restorations even if the reverse
+        # mask acquisition fails. Never wait on a signal we do not own.
+        blocked = self.block(remedy=True)
+        for sig, previous in self.previous.items():
+            self._restore_handler(sig, previous)
+        if blocked and self._mask() == self.blocked:
+            pending = self.pending()
+            if pending is None:
+                pending = self.pending()  # one bounded observation remedy
+            if pending:
+                self.observe()
+                for sig in pending:
+                    for _ in range(2):
+                        try:
+                            if signal.sigtimedwait({sig}, 0) is not None:
+                                break
+                        except Exception:
+                            pass
+                        self.failed = True
+                        # Retry only if the same owned signal remains blocked
+                        # and pending; a zero timeout can never hang cleanup.
+                        if self._mask() != self.blocked or sig not in (self.pending() or ()):
+                            break
+        # The final pending observation is the ownership boundary. A later
+        # delivery belongs to the restored caller, not this invocation.
+        self.unmask(returning=True)
+
+
 class _InvocationSignals:
     """Caller-owned, non-raising latch through preflight and root close.
 
@@ -769,6 +920,8 @@ class _InvocationSignals:
     def __init__(self):
         self.observed = self.committed = False
         self.native = None
+        self.signal_cleanup_failed = False
+        self.help_text = None
 
     def observe(self, *_):
         if not self.committed:
@@ -794,6 +947,7 @@ def _execute_request(argv, out, latch):
     """One trusted invocation. Only the original B3 owns durable transitions."""
     import uuid
     from contextlib import redirect_stdout, redirect_stderr
+    from io import StringIO
     store, verified, entered = None, False, False
     denied, deadlines, workflow_errors, store_errors = (Denied,), (), (), ()
     code = 8
@@ -801,7 +955,16 @@ def _execute_request(argv, out, latch):
     env = {}
     added_root = None
     try:
-        args, request = _parse_invocation(argv)
+        # Argparse help is informational, not an execution result. Defer
+        # its output too, so a necessary handoff fault cannot exit as success.
+        with redirect_stdout(StringIO()) as information:
+            try:
+                args, request = _parse_invocation(argv)
+            except SystemExit as exc:
+                if exc.code != 0:
+                    raise
+                latch.help_text = information.getvalue()
+                return 0
         latch.check()
         request['run_id'] = request['run_id'] or 'native-' + uuid.uuid4().hex
         out['run_id'] = request['run_id']
@@ -857,6 +1020,7 @@ def _execute_request(argv, out, latch):
         code = 3
         out.update(stage='PREFLIGHT', reason_code='CONTROLLER_TIMEOUT')
     except workflow_errors as exc:
+        latch.signal_cleanup_failed = exc.signal_cleanup_failed
         out.update(stage=_closed(exc.stage, _WORKFLOW_STAGES, 'TERMINAL'),
             reason_code=_closed(exc.reason, _WORKFLOW_REASONS, 'TERMINAL_UNCONFIRMED'),
             store_code=_closed(exc.store_code, _STORE_CODES),
@@ -880,9 +1044,6 @@ def _execute_request(argv, out, latch):
         if entered:
             out['publication_state'] = 'UNCONFIRMED'
     except SystemExit as exc:
-        # argparse help retains the original informational exit.
-        if out['run_id'] is None and exc.code == 0:
-            raise
         code = 3 if phase == 'PREFLIGHT' and not entered else 8
         out.update(stage=phase, reason_code='NATIVE_CONTEXT_ERROR' if code == 3 else 'TERMINAL_UNCONFIRMED')
         if entered:
@@ -933,83 +1094,82 @@ def _execute_main(argv):
             or signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0)):
         print('NATIVE_CONTEXT_UNVERIFIED', file=sys.stderr)
         return 3
-    signals = (signal.SIGINT, signal.SIGTERM)
     latch = _InvocationSignals()
-    handlers = {}
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
-    restore_failed = False
+    ownership = None
     code = 3
     try:
-        if mask.intersection(signals):
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    except KeyboardInterrupt:
+        latch.observe()
+        out['reason_code'] = 'INTERRUPTED'
+    except Exception:
+        latch.signal_cleanup_failed = True
+    else:
+        if mask.intersection((signal.SIGINT, signal.SIGTERM)):
+            # No ownership was acquired: leave the caller's handlers, mask
+            # and pending signals entirely alone.
             print('NATIVE_CONTEXT_UNVERIFIED', file=sys.stderr)
             return 3
+        ownership = _SignalOwnership(mask, latch.observe)
+        out['reason_code'] = 'NATIVE_CONTEXT_UNVERIFIED'
         try:
-            signal.pthread_sigmask(signal.SIG_BLOCK, signals)
-            handler = latch.observe
-            for sig in signals:
-                previous = signal.getsignal(sig)
-                try:
-                    signal.signal(sig, handler)
-                finally:
-                    if signal.getsignal(sig) is handler:
-                        handlers[sig] = previous
-        except KeyboardInterrupt:
-            latch.observe()
-            out['reason_code'] = 'INTERRUPTED'
-        except Exception:
-            # Partial caller setup is not execution authority. Keep the
-            # short mask until cleanup/commit; no Context or Store opened.
-            out['reason_code'] = 'NATIVE_CONTEXT_UNVERIFIED'
+            ready = False
+            try:
+                if ownership.block() and not ownership.failed:
+                    ownership.install(latch.observe)
+                    pending = ownership.pending()
+                    if pending:
+                        latch.observe()
+                    ready = (not ownership.failed and ownership.unmask()
+                             and not ownership.failed)
+            except KeyboardInterrupt:
+                latch.observe()
+                out['reason_code'] = 'INTERRUPTED'
+            except Exception:
+                # A partial install without a cleanup fault remains the original
+                # fixed preflight denial. No Context/Store is opened on setup failure.
+                out['reason_code'] = 'NATIVE_CONTEXT_UNVERIFIED'
+            if ready:
+                code = _execute_request(argv, out, latch)
+        finally:
+            ownership.handoff()
+            latch.signal_cleanup_failed |= ownership.failed
+    # All necessary ownership cleanup and the invocation-owned Root Close
+    # precede the terminal disposition. Preserve any original workflow/store
+    # failure tuple; the extra fixed diagnostic is only for coexisting faults.
+    supplemental = False
+    interrupted_rc = code == 7
+    if latch.signal_cleanup_failed:
+        if code in (7, 8) and out['stage'] is not None and out['reason_code'] not in (
+                'INTERRUPTED', 'CONTROLLER_CLEANUP_UNCONFIRMED'):
+            supplemental = True
         else:
-            if signal.sigpending().intersection(signals):
-                latch.observe()
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-            code = _execute_request(argv, out, latch)
-        # Terminal result commit: all owned Store resources have had their
-        # one cleanup attempt. A later signal cannot mutate this result.
-        signal.pthread_sigmask(signal.SIG_BLOCK, signals)
-        try:
-            if signal.sigpending().intersection(signals):
-                latch.observe()
-            out['late_interrupted'] = bool(latch.native and latch.native.late_interrupted)
-            out['interrupted'] = bool(latch.observed or latch.native and latch.native.interrupted
-                or code == 7 or out['batch_rc'] == 7)
-            if out['interrupted']:
-                code = 7
-            out['publication_unconfirmed'] = out['publication_state'] == 'UNCONFIRMED'
-            latch.committed = True
-            # Consume a pending signal before unmasking even if setup did
-            # not acquire the corresponding handler.
-            for sig in signals:
-                if sig in signal.sigpending() and sig not in mask:
-                    signal.sigwait({sig})
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-        try:
-            if code in (2, 3, 4):
-                print(out['reason_code'], file=sys.stderr)
-            else:
-                print(json.dumps(out, sort_keys=True), flush=True)
-        except (OSError, ValueError, KeyboardInterrupt):
-            code = 7 if code == 7 else 8
-    finally:
-        # Retain the non-raising handler through output. The short final
-        # transfer restores only the handlers acquired by this invocation.
-        signal.pthread_sigmask(signal.SIG_BLOCK, signals)
-        try:
-            for sig, previous in handlers.items():
-                try:
-                    signal.signal(sig, previous)
-                except Exception:
-                    restore_failed = True
-            for sig in signals:
-                if sig in signal.sigpending() and sig not in mask:
-                    signal.sigwait({sig})
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-    # Never rewrite already committed stdout or repeat work after an output
-    # or final caller-handoff failure.
-    return 8 if restore_failed and code != 7 else code
+            out.update(stage='CLEANUP', reason_code='CONTROLLER_CLEANUP_UNCONFIRMED',
+                       store_code=None, capacity_stage=None)
+        code = 8
+    out['late_interrupted'] = bool(latch.native and latch.native.late_interrupted)
+    out['interrupted'] = bool(latch.observed or latch.native and latch.native.interrupted
+        or interrupted_rc or out['batch_rc'] == 7)
+    if out['interrupted']:
+        code = 7
+        if latch.help_text is not None and not latch.signal_cleanup_failed:
+            out['reason_code'] = 'INTERRUPTED'
+    out['publication_unconfirmed'] = out['publication_state'] == 'UNCONFIRMED'
+    latch.committed = True
+    # No further required cleanup after stdout. Caller-owned delivery after
+    # handoff may terminate the process; it cannot restart or rewrite a run.
+    try:
+        if code == 0 and latch.help_text is not None:
+            print(latch.help_text, end='', flush=True)
+        elif code in (2, 3, 4):
+            print(out['reason_code'], file=sys.stderr)
+        else:
+            if supplemental:
+                print('CONTROLLER_CLEANUP_UNCONFIRMED', file=sys.stderr)
+            print(json.dumps(out, sort_keys=True), flush=True)
+    except (OSError, ValueError, KeyboardInterrupt):
+        code = 7 if code == 7 else 8
+    return code
 
 
 def main(argv=None):

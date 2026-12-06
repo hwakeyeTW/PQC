@@ -1834,11 +1834,9 @@ def _run(ctx, *, a1, b1=False, workflow=None):
     rows, stop, interrupted = [], None, False
     used_task_ids = set()
     libc, old = ctypes.CDLL(None, use_errno=True), ctypes.c_int()
-    handlers = {}
     completed = False
     session_token = None
     subreaper_changed = False
-    signals = (signal.SIGINT, signal.SIGTERM)
 
     def cancel(*_):
         nonlocal interrupted
@@ -1853,26 +1851,33 @@ def _run(ctx, *, a1, b1=False, workflow=None):
     # Short protected transfer only: no Store I/O, worker or acquisition
     # under this mask. The caller's non-raising invocation latch covers
     # preflight and receives ownership back after native cleanup.
-    mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    try:
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    except Exception:
+        if workflow is not None:
+            workflow.signal_cleanup_failure()
+        _require(False, 'CONTROLLER_CLEANUP_UNCONFIRMED')
+    _require(not b1 or not mask.intersection((signal.SIGINT, signal.SIGTERM)),
+             'INVALID_NATIVE_RESULT')
+    ownership = batch._scope._SignalOwnership(mask, cancel)
+    signals = ownership.signals
     setup_masked = True
     try:
-        signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+        _require(ownership.block() and not ownership.failed, 'CONTROLLER_CLEANUP_UNCONFIRMED')
         _require(libc.prctl(37, ctypes.byref(old), 0, 0, 0) == 0)
-        for sig in signals:
-            previous = signal.getsignal(sig)
-            try:
-                signal.signal(sig, cancel)
-            finally:
-                if signal.getsignal(sig) is cancel:
-                    handlers[sig] = previous
+        ownership.install(cancel)
         _require(libc.prctl(36, 1, 0, 0, 0) == 0)
         subreaper_changed = True
         session_token = _B1_ACTIVE.set(session) if session is not None else None
-        if (signal.sigpending().intersection(signals) or
-                workflow is not None and workflow.cancellation.interrupted):
-            cancel()
+        try:
+            if (signal.sigpending().intersection(signals) or
+                    workflow is not None and workflow.cancellation.interrupted):
+                cancel()
+        except Exception:
+            ownership.failed = True
+            raise
+        _require(ownership.unmask() and not ownership.failed, 'CONTROLLER_CLEANUP_UNCONFIRMED')
         setup_masked = False
-        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         if workflow is not None:
             # Linearize admission with cancellation. A signal after this
             # point may stop dispatch but cannot undo the admitted reserve.
@@ -2005,17 +2010,24 @@ def _run(ctx, *, a1, b1=False, workflow=None):
         # keep the setup mask across storage operations or worker execution.
         cleanup_failed = False
         try:
-            if setup_masked:
-                # Finish/close are not admitted on a partial setup. Keep
-                # pending signals blocked until the short reverse transfer.
-                if signal.sigpending().intersection(signals):
+            if setup_masked and ownership.acquired:
+                # Partial setup has no Store admission. Observe only this
+                # invocation's signals; the short reverse handoff drains them.
+                if ownership.pending():
                     cancel()
-            if subreaper_changed and libc.prctl(36, old.value, 0, 0, 0) != 0:
-                batch._latch_remote_cleanup()
-                stop = 'CONTROLLER_CLEANUP_UNCONFIRMED'
-                cleanup_failed = True
+            if subreaper_changed:
+                try:
+                    restored = libc.prctl(36, old.value, 0, 0, 0) == 0
+                except Exception:
+                    restored = False
+                if not restored:
+                    batch._latch_remote_cleanup()
+                    stop = 'CONTROLLER_CLEANUP_UNCONFIRMED'
+                    # The original private no-Store result reports this
+                    # through its fatal stop (and cancellation priority).
+                    cleanup_failed = workflow is not None
             if cleanup_failed and workflow is not None:
-                workflow.reject('CLEANUP', stop)
+                workflow.signal_cleanup_failure()
             if session is not None and len(session.sealed) == len(session.targets) and (
                     workflow is None or (completed and workflow.healthy())):
                 result = session.finish(stop, lambda: interrupted,
@@ -2027,38 +2039,17 @@ def _run(ctx, *, a1, b1=False, workflow=None):
                 if workflow is not None:
                     workflow.close()
             finally:
-                # Short reverse handoff: try all restorations, even if one
-                # fails. Pending cancellation belongs to this invocation.
-                signal.pthread_sigmask(signal.SIG_BLOCK, signals)
-                try:
-                    if session_token is not None:
-                        try:
-                            _B1_ACTIVE.reset(session_token)
-                        except Exception:
-                            cleanup_failed = True
-                    for sig, previous in handlers.items():
-                        try:
-                            signal.signal(sig, previous)
-                        except Exception:
-                            cleanup_failed = True
-                    # Drain only actual pending, blocked signals, not a
-                    # caller label. The restored CLI handler only latches.
-                    for sig in signals:
-                        if sig in signal.sigpending():
-                            signal.sigwait({sig})
-                            cancel()
-                finally:
+                # All owned Store I/O is finished. Independently attempt the
+                # token and signal restorations even after an earlier fault.
+                if session_token is not None:
                     try:
-                        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-                    except KeyboardInterrupt:
-                        # An original raising caller may observe a signal at
-                        # the final unmask. Preserve the frozen disposition.
-                        cancel()
+                        _B1_ACTIVE.reset(session_token)
                     except Exception:
                         cleanup_failed = True
-                if cleanup_failed:
+                ownership.handoff()
+                if cleanup_failed or ownership.failed:
                     if workflow is not None:
-                        workflow.reject('CLEANUP', 'CONTROLLER_CLEANUP_UNCONFIRMED')
+                        workflow.signal_cleanup_failure()
                     _require(False, 'CONTROLLER_CLEANUP_UNCONFIRMED')
     if session is not None:
         _require(result is not None, 'INVALID_NATIVE_RESULT')

@@ -36,6 +36,7 @@ class _WorkflowError(Exception):
         self.batch_rc = batch_rc
         self.publication_unconfirmed = publication_unconfirmed
         self.interrupted = self.late_interrupted = False
+        self.signal_cleanup_failed = False
         self.run_state = None
 
 
@@ -354,6 +355,7 @@ class _NativeControl:
         self.checkpointed = []
         self.deferring_interruption = True  # Reservation must precede even disabled seals.
         self.finalize_started = self.late_interrupted = False
+        self.signal_cleanup_failed = False
         self.run_state = None
 
     def observe_cancel(self, session):
@@ -374,6 +376,17 @@ class _NativeControl:
             self.failure.batch_rc = self.batch_rc
             self.failure.run_state = self.run_state
             self.failure.publication_unconfirmed = self.finalize_started
+            self.failure.signal_cleanup_failed = self.signal_cleanup_failed
+
+    def signal_cleanup_failure(self):
+        # Signal handoff must never erase an earlier real Storage/Workflow
+        # failure. The public caller adds a fixed secondary diagnostic only
+        # when there is a distinct primary failure. Writer/Root priority is
+        # otherwise unchanged.
+        self.signal_cleanup_failed = True
+        if self.failure is None:
+            self.reject('CLEANUP', 'CONTROLLER_CLEANUP_UNCONFIRMED')
+        raise self.failure from None
 
     def reject(self, stage, reason, exc=None):
         code = exc.code if isinstance(exc, m.StoreError) else None

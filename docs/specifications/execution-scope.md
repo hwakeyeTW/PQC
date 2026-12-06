@@ -297,10 +297,41 @@ retain the original single publication and frozen facts, recording late
 cancellation. Storage/cleanup failure still retains its reason, stage and
 certainty even when RC7 takes priority over RC8. Restore owned descriptors,
 Writer, ContextVar, Subreaper, handlers and signal mask before handing the
-result back to the CLI; the caller closes its root before the Terminal
-Result Commit. A subsequent signal does not rewrite committed stdout or
-repeat work. Output failure is not success and must not trigger a retry.
-The original plan-only signal semantics are unchanged.
+result back to the CLI. Private Platform/A1/A2 callers retain their original
+blocked cancellation signals and their pending state; only originally
+unblocked SIGINT/SIGTERM are acquired by the Native invocation. The B1/B3
+and public Execute blocked-mask refusal is unchanged. A refusal before
+acquisition does not alter or drain the caller's signals.
+
+The invocation closes its Root, completes the short signal handoff, and
+integrates cleanup and cancellation before the Terminal Result Commit and
+single stdout result. Pending observations/drains apply only to actually
+owned blocked signals; a drain is nonblocking and bounded. A single safe
+restoration remedy is allowed only with matching ownership readback. A
+restoration fault remains a failure even if the remedy restores state.
+After the final owned pending observation and handler handoff, subsequent
+signals belong to the caller; they do not rewrite committed output or repeat
+work. A short mask is never deliberately retained across stdout or Storage
+I/O. Persistent inability to restore it is a cleanup failure, not proof of
+normal ownership. Informational Execute help is also deferred until cleanup;
+OS-forced termination is not a promise of a JSON result. Output failure is
+not success and must not cause a retry. The original plan-only signal
+semantics are unchanged.
+
+A necessary signal cleanup failure is RC8 (RC7 if cancellation was already
+observed), with stage CLEANUP and reason CONTROLLER_CLEANUP_UNCONFIRMED.
+A preflight refusal plus cleanup failure uses the closed Execute result,
+NOT_STARTED, and no fabricated batch RC/state. If an actual Storage or
+Workflow failure already exists, keep its original reason, stage, store
+code and capacity stage and emit the one fixed secondary stderr line
+CONTROLLER_CLEANUP_UNCONFIRMED. Do not overwrite that tuple or change the
+original Writer/Root close priority. PUBLISHED can coexist with RC7 or RC8
+when actual verified publication and both Store closes were confirmed and
+only the CLI signal handoff failed. A failed Native handoff without a
+verified returned publication is UNCONFIRMED after Finalize admission;
+NOT_PUBLISHED still means this invocation did not admit Finalize. Preserve
+the genuine frozen Batch RC and facts in either case. Persistent restoration
+failure is explicitly unconfirmed, never successful cleanup or a new scan.
 
 ### Offline reporting and recovery
 

@@ -8155,7 +8155,20 @@ def test_native_transport_entry_cli_signal_durable(native, monkeypatch, tmp_path
         with rs.RunStore(root) as store: assert store.open_v3('entry-cli').manifest['batch_rc']==0
         return
     expected=0 if point=='after-commit' else 8 if point in ('checkpoint-fail','marker-fail','marker-after','capacity','writer-close','root-close') else 7
-    code, result = _entry_cli_invoke(f,capsys,rc=expected)
+    # Ownership has already returned to the caller before stdout. An
+    # explicit non-raising caller lets us observe the post-commit delivery
+    # without the OS default SIGTERM termination; retain the RC/result oracle.
+    caller_signals = []
+    previous = None
+    if point == 'after-commit':
+        previous = signal.signal(signal.SIGTERM, lambda sig, _: caller_signals.append(sig))
+    try:
+        code, result = _entry_cli_invoke(f,capsys,rc=expected)
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+    if point == 'after-commit':
+        assert caller_signals == [signal.SIGTERM] and not result['interrupted']
     batch_rc = (7 if point in ('reserve-cancel','intent-cancel','pre-freeze') else None
                 if point in ('intent-fail-cancel','checkpoint-fail') else 0)
     assert result['batch_rc']==batch_rc
@@ -8359,3 +8372,460 @@ def test_native_transport_entry_cli_signal_caller_setup(native,monkeypatch,tmp_p
     if code==7:
         assert result['publication_state']=='NOT_STARTED' and result['batch_rc'] is None and not result['late_interrupted']
     else:assert result=='NATIVE_CONTEXT_UNVERIFIED'
+
+
+# ENTRY-CLI R3: actual signal ownership and truthful terminal fault seams.
+def _r3_cli_result(f, capsys, rc, *, primary='CONTROLLER_CLEANUP_UNCONFIRMED',
+                   stage='CLEANUP', pub='NOT_STARTED', batch_rc=None, secondary=False,
+                   state=None, argv=None):
+    from tools import pqc_scan as cli
+    if state is None:
+        state = _entry_cli_state()
+    actual = cli.main(f[0] if argv is None else argv)
+    stdout, stderr = capsys.readouterr()
+    assert actual == rc, (actual, stdout, stderr)
+    assert _entry_cli_state() == state
+    assert len(stdout.splitlines()) == 1 and stderr == (
+        'CONTROLLER_CLEANUP_UNCONFIRMED\n' if secondary else '')
+    assert not any(v in stdout+stderr for v in (A, B, str(f[1]), 'DUMMY_PRIVATE_SENTINEL',
+                                               'Traceback', 'fixture-authority'))
+    r = json.loads(stdout)
+    assert r.keys() == _ENTRY_RESULT_KEYS and r['execution_result_version'] == 1
+    assert (r['reason_code'], r['stage'], r['publication_state'], r['batch_rc']) == (
+        primary, stage, pub, batch_rc)
+    assert r['publication_unconfirmed'] is (pub == 'UNCONFIRMED')
+    assert r['interrupted'] is (rc == 7)
+    if batch_rc is None:
+        assert r['run_state'] is None
+    else:
+        assert r['run_state'] in (None, 'COMPLETE', 'PARTIAL', 'ERROR')
+    for store, fd in f[4]:
+        assert store._fd is None
+        with pytest.raises(OSError) as exc: os.fstat(fd)
+        assert exc.value.errno == 9
+    for writer, fd, lock in f[5]:
+        assert writer._fd is None and writer._lock is None and writer._native_grant.revoked
+        for owned in (fd, lock):
+            with pytest.raises(OSError) as exc: os.fstat(owned)
+            assert exc.value.errno == 9
+    return r
+
+
+def _r3_signal_fault(monkeypatch, f, *, owner, point, cancel=False, persistent=False):
+    """Inject only an actual operation fault, never a result or scheduler."""
+    import builtins
+    import errno
+    import signal
+    from tools import pqc_scan as cli, native_transport as nt
+    real_signal, real_mask = signal.signal, signal.pthread_sigmask
+    real_pending, real_wait = signal.sigpending, signal.sigtimedwait
+    real_print = builtins.print
+    seen, terminal = [], []
+    pid = os.getpid()
+    caller = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    initial_mask = real_mask(signal.SIG_BLOCK, ())
+    def is_owner(handler):
+        if owner == 'cli':
+            return type(getattr(handler, '__self__', None)) is cli._InvocationSignals
+        return getattr(handler, '__module__', None) == nt.__name__ and getattr(handler, '__name__', None) == 'cancel'
+    def fail():
+        assert not terminal, 'required cleanup was attempted after terminal output'
+        seen.append(point)
+        if cancel and len(seen) == 1:
+            # Actual self signal; protected phases must observe it without
+            # letting an installed/restored foreign handler acquire it.
+            os.kill(os.getpid(), signal.SIGINT)
+        raise OSError(errno.EIO, 'DUMMY_PRIVATE_SENTINEL')
+    def inject(): return persistent or not seen
+    def handler(sig, value):
+        if (point in ('handler','handler-after') and os.getpid() == pid
+                and any(sys._getframe(n).f_code.co_name == '_restore_handler' for n in (1, 2, 3))
+                and sig == signal.SIGINT and is_owner(signal.getsignal(sig)) and not is_owner(value) and inject()):
+            if point == 'handler-after':
+                real_signal(sig, value)
+            fail()
+        return real_signal(sig, value)
+    def mask(how, value):
+        frame = sys._getframe(1)
+        obj = frame.f_locals.get('self')
+        if os.getpid() == pid and frame.f_code.co_name == '_transition' and hasattr(obj, 'original'):
+            returning = frame.f_locals['returning']
+            handoff = any(t.f_code.co_name == 'handoff' and t.f_locals.get('self') is obj
+                          for t in (frame.f_back, frame.f_back.f_back))
+            owned = is_owner(obj.handler) or (obj.handler is None and (
+                owner == 'cli' and type(obj).__module__ == cli.__name__ or
+                owner == 'native' and type(obj).__module__ == '_pqc_scope_contract'))
+            if owned and inject() and ((point in ('mask','mask-after') and returning and how == signal.SIG_SETMASK)
+                    or (point == 'reverse-block' and handoff and how == signal.SIG_BLOCK and value)
+                    or (point == 'acquire' and not handoff and obj.handler is None and how == signal.SIG_BLOCK and value)
+                    or (point == 'release' and not returning and how == signal.SIG_SETMASK)):
+                if point == 'mask-after':
+                    real_mask(how, value)
+                fail()
+        return real_mask(how, value)
+    def pending():
+        frame = sys._getframe(1)
+        obj = frame.f_locals.get('self')
+        if (point == 'pending' and frame.f_code.co_name == 'pending' and obj is not None
+                and is_owner(obj.handler) and frame.f_back.f_code.co_name == 'handoff' and inject()):
+            fail()
+        return real_pending()
+    def wait(sigs, timeout):
+        frame = sys._getframe(1)
+        obj = frame.f_locals.get('self')
+        if point == 'drain' and frame.f_code.co_name == 'handoff' and obj is not None and is_owner(obj.handler) and inject():
+            assert timeout == 0 and real_pending().intersection(sigs)
+            fail()
+        return real_wait(sigs, timeout)
+    def printed(*args, **kwargs):
+        if args and isinstance(args[0], str) and '"execution_result_version"' in args[0]:
+            terminal.append(True)
+            if not persistent:
+                assert real_mask(signal.SIG_BLOCK, ()) == initial_mask
+                assert all(signal.getsignal(sig) is previous for sig, previous in caller.items())
+            assert all(store._fd is None for store, _ in f[4])
+            assert all(writer._fd is None and writer._lock is None for writer, _, _ in f[5])
+        return real_print(*args, **kwargs)
+    monkeypatch.setattr(signal, 'signal', handler)
+    monkeypatch.setattr(signal, 'pthread_sigmask', mask)
+    monkeypatch.setattr(signal, 'sigpending', pending)
+    monkeypatch.setattr(signal, 'sigtimedwait', wait)
+    monkeypatch.setattr(builtins, 'print', printed)
+    return seen, terminal, (real_signal, real_mask, caller, initial_mask)
+
+
+@pytest.mark.parametrize('point,cancel,rc', [('handler',False,8), ('handler',True,7),
+    ('mask',True,7), ('mask',False,8), ('acquire',False,8), ('release',False,8),
+    ('reverse-block',False,8), ('pending',True,7), ('drain',True,7),
+    ('handler-after',False,8), ('mask-after',False,8)])
+def test_native_transport_entry_cli_r3_preflight_handoff(native, monkeypatch, tmp_path, capsys, point, cancel, rc):
+    import signal
+    from tools import pqc_scan as cli
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path)
+    # As in the three reviewer probes, the actual CLI stops before native
+    # Context construction. The fixture loads the native modules for state
+    # and FD observations, but the private directory is never opened.
+    argv = f[0][:-2]
+    state = _entry_cli_state()
+    seen, terminal, real = _r3_signal_fault(monkeypatch, f, owner='cli', point=point,
+        cancel=cancel and point == 'pending')
+    # For the reviewer cancel-handler and cancel-mask, actually interrupt
+    # during caller installation (not via a manufactured cancellation bit).
+    if cancel and point != 'pending':
+        install = signal.signal
+        delivered = []
+        def setup(sig, value):
+            previous = install(sig, value)
+            if sig == signal.SIGINT and type(getattr(value, '__self__', None)) is cli._InvocationSignals and not delivered:
+                delivered.append(sig)
+                os.kill(os.getpid(), sig)
+            return previous
+        monkeypatch.setattr(signal, 'signal', setup)
+        if point == 'drain':
+            # The install signal has already been delivered by unmask. Send
+            # a second real pending signal during final Handler Restore.
+            def setup_or_restore(sig, value):
+                previous = setup(sig, value)
+                if sig == signal.SIGINT and type(getattr(previous, '__self__', None)) is cli._InvocationSignals:
+                    os.kill(os.getpid(), sig)
+                return previous
+            monkeypatch.setattr(signal, 'signal', setup_or_restore)
+    r = _r3_cli_result(f, capsys, rc, argv=argv, state=state)
+    assert seen == [point] and terminal == [True]
+    assert r['run_id'] is None and not r['late_interrupted']
+    assert r['store_code'] is r['capacity_stage'] is None
+    assert not f[3]() and not f[4] and not f[5] and not f[2].exists() and not list(f[1].iterdir())
+
+
+@pytest.mark.parametrize('point,cancel', [('handler',False), ('mask',True)])
+def test_native_transport_entry_cli_r3_persistent_handoff(native, monkeypatch, tmp_path, capsys, point, cancel):
+    import signal
+    from tools import pqc_scan as cli
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path)
+    state = _entry_cli_state()
+    seen, terminal, real = _r3_signal_fault(monkeypatch, f, owner='cli', point=point,
+                                           persistent=True)
+    if cancel:
+        install = signal.signal
+        delivered = []
+        def setup(sig, value):
+            previous = install(sig, value)
+            if sig == signal.SIGINT and type(getattr(value, '__self__', None)) is cli._InvocationSignals and not delivered:
+                delivered.append(sig)
+                os.kill(os.getpid(), sig)
+            return previous
+        monkeypatch.setattr(signal, 'signal', setup)
+    real_signal, real_mask, caller, original_mask = real
+    try:
+        rc = cli.main(f[0][:-2]); stdout, stderr = capsys.readouterr()
+        r = json.loads(stdout)
+        assert rc == (7 if cancel else 8) and not stderr and len(stdout.splitlines()) == 1
+        assert r.keys() == _ENTRY_RESULT_KEYS and r['reason_code'] == 'CONTROLLER_CLEANUP_UNCONFIRMED'
+        assert r['stage'] == 'CLEANUP' and r['publication_state'] == 'NOT_STARTED'
+        assert r['interrupted'] is cancel and r['batch_rc'] is r['run_state'] is None
+        assert len(seen) == 2 and terminal == [True] and _entry_cli_state() != state
+        assert not f[4] and not f[5] and not f[2].exists() and not list(f[1].iterdir())
+        if point == 'handler':
+            assert signal.getsignal(signal.SIGINT) is not caller[signal.SIGINT]
+            assert signal.getsignal(signal.SIGTERM) is caller[signal.SIGTERM]
+            assert real_mask(signal.SIG_BLOCK, ()) == original_mask
+        else:
+            assert all(signal.getsignal(sig) is prev for sig,prev in caller.items())
+            assert real_mask(signal.SIG_BLOCK, ()) != original_mask
+        print('R3_PERSISTENT_PRODUCT_CLEANUP_UNCONFIRMED', point, rc, flush=True)
+    finally:
+        # Test containment, after recording the product's actual state.
+        # Never count this as successful product restoration.
+        monkeypatch.undo()
+        real_mask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
+        for sig, prev in caller.items():
+            if sig not in original_mask and sig in signal.sigpending(): signal.sigtimedwait({sig}, 0)
+            real_signal(sig, prev)
+        real_mask(signal.SIG_SETMASK, original_mask)
+    assert _entry_cli_state() == state
+    print('R3_TEST_ONLY_CONTAINMENT_RESTORED', point, flush=True)
+
+
+@pytest.mark.parametrize('owner,point,cancel', [('cli','handler',False), ('cli','mask',False),
+    ('cli','handler',True), ('cli','mask',True), ('native','handler',False), ('native','mask',False),
+    ('native','reverse-block',False), ('native','handler',True)])
+def test_native_transport_entry_cli_r3_published_handoff(native, monkeypatch, tmp_path, capsys, owner, point, cancel):
+    from tools import run_store as rs
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path, kind='key')
+    seen, terminal, _ = _r3_signal_fault(monkeypatch, f, owner=owner, point=point,
+                                         cancel=cancel and point != 'mask')
+    if cancel and point == 'mask':
+        # Observe cancellation before the final pending drain, not after
+        # returning ownership to the caller at the final unmask.
+        import signal
+        from tools import pqc_scan as cli
+        install = signal.signal
+        delivered = []
+        def restore(sig, value):
+            previous = install(sig, value)
+            if (sys._getframe(1).f_code.co_name == '_restore_handler' and sig == signal.SIGINT
+                    and type(getattr(previous, '__self__', None)) is cli._InvocationSignals and not delivered):
+                delivered.append(sig); os.kill(os.getpid(), sig)
+            return previous
+        monkeypatch.setattr(signal, 'signal', restore)
+    r = _r3_cli_result(f, capsys, 7 if cancel else 8, pub='PUBLISHED' if owner=='cli' else 'UNCONFIRMED', batch_rc=0)
+    assert seen == [point] and terminal == [True] and r['run_state'] == 'COMPLETE'
+    assert r['late_interrupted'] is cancel and r['store_code'] is r['capacity_stage'] is None
+    assert f[3]() == [['--list']] and len(f[5]) == 1
+    trace = [json.loads(line) for line in f[2].read_text().splitlines()]
+    assert len(trace) == 8 and {row[0] for row in trace} == {A,B}
+    marker = f[1]/'entry-cli'/'run_manifest.json'; before = marker.read_bytes()
+    monkeypatch.undo()
+    with rs.RunStore(f[1]) as store:
+        published = store.open_v3('entry-cli')
+        assert published.manifest['batch_rc'] == 0 and published.manifest['run_state'] == 'COMPLETE'
+        assert json.loads(published.artifacts['native-run-facts.json'])['interrupted'] is False
+    assert marker.read_bytes() == before and len(f[2].read_text().splitlines()) == 8
+
+
+@pytest.mark.parametrize('mode,cancel', [('checkpoint',False), ('capacity',True), ('writer-close',True), ('root-close',False)])
+def test_native_transport_entry_cli_r3_primary_failure(native, monkeypatch, tmp_path, capsys, mode, cancel):
+    from tools import run_store as rs, run_store_v3 as v3
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path)
+    if mode == 'checkpoint':
+        original = v3.Writer._native_record_host
+        def record(w, name):
+            original(w, name)
+            if name == A: raise rs.StoreError('STORE_IO')
+        monkeypatch.setattr(v3.Writer, '_native_record_host', record)
+        expected = ('CHECKPOINT_FAILED', 'CHECKPOINT', 'STORE_IO', None, None, 'NOT_PUBLISHED')
+    elif mode == 'capacity':
+        original = v3.Writer._native_finalize
+        def finalize(w, result, rc):
+            with monkeypatch.context() as mp:
+                mp.setattr(v3, 'RAW_BYTES', 1)
+                return original(w, result, rc)
+        monkeypatch.setattr(v3.Writer, '_native_finalize', finalize)
+        expected = ('PUBLICATION_FAILED','FINALIZE','V3_CAPACITY_LIMIT','RAW_EVIDENCE',0,'UNCONFIRMED')
+    elif mode == 'writer-close':
+        original = v3.Writer.close
+        def close(w):
+            original(w)
+            if any(w is x[0] for x in f[5]): raise rs.StoreError('STORE_CLOSE_UNCONFIRMED')
+        monkeypatch.setattr(v3.Writer,'close',close)
+        expected = ('STORE_CLOSE_UNCONFIRMED','CLEANUP','STORE_CLOSE_UNCONFIRMED',None,0,'UNCONFIRMED')
+    else:
+        original = rs.RunStore.close
+        def close(s):
+            original(s)
+            if any(s is x[0] for x in f[4]): raise rs.StoreError('STORE_CLOSE_UNCONFIRMED')
+        monkeypatch.setattr(rs.RunStore,'close',close)
+        expected = ('ROOT_CLOSE_UNCONFIRMED','ROOT_CLOSE','STORE_CLOSE_UNCONFIRMED',None,0,'UNCONFIRMED')
+    seen, terminal, _ = _r3_signal_fault(monkeypatch, f, owner='cli' if mode=='root-close' else 'native',
+                                         point='handler', cancel=cancel)
+    reason, stage, store_code, cap, batch_rc, pub = expected
+    r = _r3_cli_result(f,capsys,7 if cancel else 8,primary=reason,stage=stage,pub=pub,batch_rc=batch_rc,secondary=True)
+    assert r['store_code']==store_code and r['capacity_stage']==cap and r['late_interrupted'] is cancel
+    assert seen==['handler'] and terminal==[True] and f[3]()==[['--list']] and len(f[5])==1
+    marker=f[1]/'entry-cli'/'run_manifest.json'
+    if mode in ('checkpoint','capacity'):
+        assert not marker.exists()
+    else:
+        before=marker.read_bytes()
+    trace=f[2].read_bytes()
+    monkeypatch.undo()
+    with rs.RunStore(f[1]) as store:
+        if mode in ('checkpoint','capacity'):
+            assert store.recover_v3('entry-cli') == store.open_v3('entry-cli')
+        else:
+            assert store.open_v3('entry-cli').manifest['batch_rc']==0 and marker.read_bytes()==before
+    assert f[2].read_bytes()==trace
+
+
+@pytest.mark.parametrize('point', ['acquire','release'])
+def test_native_transport_entry_cli_r3_native_setup_mask(native, monkeypatch, tmp_path, capsys, point):
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path)
+    seen,terminal,_=_r3_signal_fault(monkeypatch,f,owner='native',point=point)
+    r=_r3_cli_result(f,capsys,8,pub='NOT_PUBLISHED')
+    assert seen==[point] and terminal==[True] and not r['late_interrupted']
+    assert f[3]()==[['--list']] and not f[5] and not f[2].exists() and not list(f[1].iterdir())
+
+
+@pytest.mark.parametrize('kind', ['platform','a1','a2'])
+@pytest.mark.parametrize('signame', ['SIGINT','SIGTERM'])
+def test_native_transport_entry_cli_r3_caller_pending(native, monkeypatch, kind, signame):
+    import signal
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    source,calls,request,cfg,marker,_=native
+    _a2_reset(monkeypatch,nb)
+    flags=_a1_flags(br.KEYS if kind=='a2' else br.PACKAGES)
+    common=dict(ansible_python_interpreter='/usr/bin/python3',ansible_pipelining=True,**flags)
+    cls,execute={'platform':(nb._NativePlatformContext,nb._execute_native_platform),
+        'a1':(nb._NativeCollectorContext,nb._execute_native_collectors),
+        'a2':(nb._NativeCollectorA2Context,nb._execute_native_collectors_a2)}[kind]
+    ctx=cls(source(overrides={A:dict(common),B:dict(common)}),request())
+    def io(original,argv,in_data,*args,**kw):
+        producer,stage=_a1_packaged(in_data,nt,a2=kind=='a2')
+        target=A if b'a-address.example.invalid' in argv else B
+        with marker.open('a') as out:out.write(json.dumps([target,producer,stage])+'\n')
+        receipt=_a2_receipt(nt,producer,stage) if kind=='a2' else _a1_receipt(nt,producer,stage,
+            gap='unknown' if kind=='platform' else None)
+        return 0,json.dumps(dict(changed=False,invocation={'module_args':{'stage':stage}},receipt=receipt)).encode(),b''
+    monkeypatch.setattr(nt,'_native_io',io)
+    sig=getattr(signal,signame); seen=[]
+    previous=signal.signal(sig,lambda s,_:seen.append(s))
+    mask=signal.pthread_sigmask(signal.SIG_BLOCK,{sig})
+    try:
+        os.kill(os.getpid(),sig)
+        assert sig in signal.sigpending() and not seen
+        before=_entry_cli_state()
+        rc,result=execute(ctx)
+        assert rc==0 and result['run_state']=='COMPLETE' and result['reason_code']!='INTERRUPTED'
+        assert _entry_cli_state()==before and sig in signal.sigpending() and not seen
+        assert calls()==[['--list']] and not nb._remote_poisoned()
+        trace=[json.loads(x) for x in marker.read_text().splitlines()]
+        assert {r[0] for r in trace}=={A,B} and all(r['attempted'] for r in result['hosts'])
+        plan = ((br.PLATFORM, ('metadata',)),) if kind == 'platform' else (
+            br._native_a1_plan(flags) if kind == 'a1' else br._native_a2_plan(flags))
+        assert trace == [[name, producer, stage] for name in (A,B)
+                         for producer, stages in plan for stage in stages]
+        signal.pthread_sigmask(signal.SIG_SETMASK,mask)
+        assert seen==[sig] and sig not in signal.sigpending()
+        print('R3_ACTUAL_CALLER_PENDING_PRESERVED',kind,signame,rc,len(trace),flush=True)
+    finally:
+        # Test-only restoration of the original caller setup.
+        signal.pthread_sigmask(signal.SIG_SETMASK,mask)
+        signal.signal(sig,previous)
+
+
+@pytest.mark.parametrize('kind',['cli','b1','b3','partial-a2'])
+@pytest.mark.parametrize('signame',['SIGINT','SIGTERM'])
+def test_native_transport_entry_cli_r3_blocked_guard(native,monkeypatch,tmp_path,capsys,kind,signame):
+    import signal
+    from tools import batch_execution as nb,native_transport as nt,scan_workflow as sw,run_store as rs,pqc_scan as cli
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path)
+    args,request=cli._parse_invocation(f[0]);ctx=None
+    if kind!='cli':ctx=nb._NativeCollectorA2Context(args.i,request)
+    sig=getattr(signal,signame);other=signal.SIGTERM if sig==signal.SIGINT else signal.SIGINT
+    seen=[];previous=signal.signal(sig,lambda s,_:seen.append(s))
+    mask=signal.pthread_sigmask(signal.SIG_BLOCK,{sig})
+    real_signal,real_mask,real_wait=signal.signal,signal.pthread_sigmask,signal.sigtimedwait
+    try:
+        os.kill(os.getpid(),sig)
+        assert sig in signal.sigpending() and not seen
+        state=_entry_cli_state();operations=[]
+        def install(s,h):
+            operations.append(('handler',s))
+            assert s!=sig
+            result=real_signal(s,h)
+            if kind=='partial-a2' and s==other and getattr(h,'__name__','')=='cancel':
+                raise RuntimeError('DUMMY_PRIVATE_SENTINEL')  # after actual modification
+            return result
+        def block(how,value):
+            if value or how!=signal.SIG_BLOCK:operations.append(('mask',how))
+            return real_mask(how,value)
+        def wait(sigs,timeout):
+            operations.append(('drain',tuple(sigs)))
+            assert sig not in sigs
+            return real_wait(sigs,timeout)
+        with monkeypatch.context() as mp:
+            mp.setattr(signal,'signal',install);mp.setattr(signal,'pthread_sigmask',block)
+            mp.setattr(signal,'sigtimedwait',wait)
+            if kind=='cli':
+                assert cli.main(f[0])==3
+                out,err=capsys.readouterr();assert not out and err=='NATIVE_CONTEXT_UNVERIFIED\n'
+            elif kind=='b1':
+                with pytest.raises(nb.Denied):nb._execute_native_collectors_b1(ctx)
+            elif kind=='b3':
+                with rs.RunStore(f[1]) as store:
+                    with pytest.raises(nb.Denied):sw._execute_native_scan_workflow(ctx,store)
+            else:
+                with pytest.raises(RuntimeError,match='DUMMY_PRIVATE_SENTINEL'):nb._execute_native_collectors_a2(ctx)
+            assert _entry_cli_state()==state and sig in signal.sigpending() and not seen
+        if kind!='partial-a2':assert operations==[] and (ctx is None or not ctx._batch_used)
+        else:assert ('handler',other) in operations
+        assert not f[5] and not f[2].exists() and not list(f[1].iterdir())
+        real_mask(signal.SIG_SETMASK,mask)
+        assert seen==[sig] and sig not in signal.sigpending()
+    finally:
+        real_mask(signal.SIG_SETMASK,mask)
+        real_signal(sig,previous)
+
+
+def test_native_transport_entry_cli_r3_terminal_delivery(native,monkeypatch,tmp_path,capsys):
+    """Observe a real cancellation at CLI handoff, without a cleanup fault."""
+    import signal
+    from tools import pqc_scan as cli,run_store as rs
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path)
+    state=_entry_cli_state();install=signal.signal;seen=[]
+    def restore(sig,value):
+        previous=install(sig,value)
+        if (sys._getframe(1).f_code.co_name=='_restore_handler' and sig==signal.SIGINT
+                and type(getattr(previous,'__self__',None)) is cli._InvocationSignals and not seen):
+            assert f[4] and f[5] and all(s._fd is None for s,_ in f[4])
+            assert all(w._fd is None and w._lock is None for w,_,_ in f[5])
+            assert sig in signal.pthread_sigmask(signal.SIG_BLOCK,())
+            seen.append(sig);os.kill(os.getpid(),sig)
+        return previous
+    monkeypatch.setattr(signal,'signal',restore)
+    r=_r3_cli_result(f,capsys,7,primary='COMPLETE',stage=None,pub='PUBLISHED',batch_rc=0,state=state)
+    assert seen==[signal.SIGINT] and r['late_interrupted'] and r['run_state']=='COMPLETE'
+    assert r['store_code'] is r['capacity_stage'] is None
+    assert f[3]()==[['--list']] and len(f[5])==1 and len(f[2].read_text().splitlines())==8
+    monkeypatch.undo()
+    with rs.RunStore(f[1]) as s:
+        p=s.open_v3('entry-cli');assert p.manifest['batch_rc']==0
+        assert json.loads(p.artifacts['native-run-facts.json'])['interrupted'] is False
+
+
+@pytest.mark.parametrize('fault',[False,True])
+def test_native_transport_entry_cli_r3_help_handoff(native,monkeypatch,tmp_path,capsys,fault):
+    """Informational help is also emitted only after owned cleanup."""
+    from tools import pqc_scan as cli
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path)
+    if fault:
+        seen,terminal,_=_r3_signal_fault(monkeypatch,f,owner='cli',point='handler')
+        r=_r3_cli_result(f,capsys,8,argv=['--execute','--help'])
+        assert seen==['handler'] and terminal==[True] and r['run_id'] is None
+    else:
+        state=_entry_cli_state()
+        assert cli.main(['--execute','--help'])==0
+        stdout,stderr=capsys.readouterr()
+        assert stdout.startswith('usage:') and '--execute' in stdout and '--plan-only' in stdout and not stderr
+        assert _entry_cli_state()==state
+    assert not f[3]() and not f[4] and not f[5] and not f[2].exists() and not list(f[1].iterdir())
