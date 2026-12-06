@@ -803,13 +803,17 @@ def _b1_digest(value):
 
 def _require_native_projection(prefix, run_id, target, flags, started_at, rules, facts):
     session = _B1_ACTIVE.get()
-    _require(session is not None and session.owner_pid == os.getpid() and not session.finished,
+    _require(type(session) is _B1Session and session.owner_pid == os.getpid() and not session.finished,
              'INVALID_NATIVE_RESULT')
+    session.check_frozen()
     active = _B1_PROJECTION.get()
     _require(active is not None and active[0] is prefix and active[1] is facts
              and active[2] is flags and active[3] is rules and active[4] == started_at
-             and facts['run_id'] == run_id and facts['target_id'] == target,
+             and facts['run_id'] == run_id and facts['target_id'] == target
+             and run_id == session.run_id and target in session.targets
+             and flags == session.scope['flags'][target] and facts['scope_sha256'] == session.scope_sha,
              'INVALID_NATIVE_RESULT')
+    return session.scope
 
 
 def _b1_rules():
@@ -871,13 +875,18 @@ def _b1_validate_stages(stages, plan, records, uuids):
 
 class _B1Session:
     """One scheduler's actual stage facts and committed prefix, never a grant."""
-    def __init__(self, ctx, run_id, flags, plans, started_at):
+    def __init__(self, ctx, run_id, flags, plans, started_at, *, workflow=None):
         _require(_is_a2(ctx) and ctx._batch_used and tuple(flags) == ctx._targets,
                  'INVALID_NATIVE_RESULT')
         self.ctx, self.run_id, self.started_at = ctx, run_id, started_at
         self.owner_pid = os.getpid()
         self.targets = tuple(ctx._targets)
         self.scope = batch._native_b1_scope(ctx, flags)
+        self.workflow = workflow
+        if 'inventory_authority_id' in self.scope:
+            from tools.scan_workflow import _NativeControl
+            _require(type(workflow) is _NativeControl and workflow.ctx is ctx and workflow.session is None,
+                     'INVALID_NATIVE_RESULT')
         self.scope_sha = _b1_sha(self.scope)
         self.rules_raw, self.rules = _b1_rules()
         self.rules_sha = _b1_hash(self.rules_raw)
@@ -907,7 +916,9 @@ class _B1Session:
                  'INVALID_NATIVE_RESULT')
 
     def check_frozen(self):
-        _require(self.scope_sha == _b1_sha(self.scope) and self.rules_value_sha == _b1_sha(self.rules)
+        _require(self.scope_sha == _b1_sha(self.scope) and
+                 self.scope.get('inventory_authority_id') == self.ctx._identity_authority() and
+                 self.rules_value_sha == _b1_sha(self.rules)
                  and self.rules_sha == _b1_hash(self.rules_raw)
                  and self.rules_version == self.rules['rule_version'], 'INVALID_NATIVE_RESULT')
 
@@ -1280,7 +1291,8 @@ class _B1Session:
                      and doc['run']['source'] == dict(source_kind='NATIVE_COLLECTOR', producer_id='pqc-producer-bridge',
                          producer_version='1.0.0', origin_ref='i2-native-a2', input_sha256=None)
                      and doc['hosts'] == [bridge.host_record(self.run_id, name, row['terminal']['host_state'],
-                                                            row['terminal']['reason_code'])], 'INVALID_NATIVE_RESULT')
+                         row['terminal']['reason_code'], inventory_authority_id=self.scope.get('inventory_authority_id'))],
+                     'INVALID_NATIVE_RESULT')
             refs = [cid for outcome in row['outcomes'] for cid in outcome['collection_ids']]
             _require(len(refs) == len(set(refs)) == len(doc['collections'])
                      and set(refs) == {c['collection_id'] for c in doc['collections']}, 'INVALID_NATIVE_RESULT')
@@ -1757,6 +1769,11 @@ def _run(ctx, *, a1, b1=False, workflow=None):
              and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0))
     _require(not b1 or (a2 and a1 and not signal.pthread_sigmask(signal.SIG_BLOCK, set()) &
                         {signal.SIGINT, signal.SIGTERM}), 'INVALID_NATIVE_RESULT')
+    # The optional trusted namespace is not execution authority. Reject all
+    # non-B3 callers before preflight, reservation or managed dispatch.
+    if a2:
+        authority = ctx._identity_authority()
+        _require(authority is None or (b1 and workflow is not None), 'INVALID_NATIVE_RESULT')
     ctx._batch_used = True
     session = None
     result = None
@@ -1797,7 +1814,7 @@ def _run(ctx, *, a1, b1=False, workflow=None):
                             _require(_prepare(ctx, name, stage, producer)[-1] == baseline,
                                      'CONNECTION_CONTEXT_DRIFT')
             if b1:
-                session = _B1Session(ctx, run_id, flags, plans, run_started_at)
+                session = _B1Session(ctx, run_id, flags, plans, run_started_at, workflow=workflow)
         else:
             identity = (_code_identity(),)
             expected = {name: _prepare(ctx, name, STAGES[0])[-1] for name in ctx._targets}

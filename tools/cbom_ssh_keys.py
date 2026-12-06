@@ -122,7 +122,7 @@ def _read(published, entries, kind, host=None, slot=None):
     return entry, value
 
 
-def _fragment(published, hid, *, native=False):
+def _fragment(published, hid, *, native=False, scope=None):
     """Index one host once; never pass the entire V3 document to a V1 cap."""
     m, doc = published.manifest, published.document
     run = doc['run']
@@ -138,7 +138,9 @@ def _fragment(published, hid, *, native=False):
     h = next(h for h in m['hosts'] if h['host_id'] == hid)
     store._keys(h, v3.HOST_KEYS)
     original = next(h for h in doc['hosts'] if h['host_id'] == hid)
-    _require(original == bridge.host_record(m['run_id'], h['target_id'], h['host_state'], h['reason_code']))
+    authority = bridge._native_scope_authority(v3._b1_scope(scope)) if native else None
+    _require(original == bridge.host_record(m['run_id'], h['target_id'], h['host_state'], h['reason_code'],
+                                            inventory_authority_id=authority))
     _require(all(h[k] == original[k] for k in original))
     flags = m['flags'][hid]
     _require(type(flags) is dict and flags.keys() == set(store.COLLECTORS) and
@@ -201,7 +203,7 @@ def _proof(published, entries, host, fragment):
     return _paired_key_record(published, entries, host, fragment, ssh_rows[0])
 
 
-def _paired_key_record(published, entries, host, fragment, row, *, native=False):
+def _paired_key_record(published, entries, host, fragment, row, *, native=False, identity=None):
     m = published.manifest
     hid, rid = host['host_id'], m['run_id']
     collections = fragment['collections']
@@ -242,7 +244,11 @@ def _paired_key_record(published, entries, host, fragment, row, *, native=False)
              re['sha256'] == m['producer_rules_sha256'] and
              all(re[k] == [] for k in ('collection_ids', 'asset_ids', 'evidence_ids')))
     rules = v2.load_rules(m, rules_raw)
-    ssh.validate_details(fragment, detail, rules)
+    if native:
+        _require(identity is not None)
+        ssh._validate_details(fragment, detail, rules, identity=identity)
+    else:
+        ssh.validate_details(fragment, detail, rules)
     keys = next(r for r in slots if r['slot'] == 'keys')
     terminal_keys = next(r for r in host['terminal']['collectors'] if r['collector_id'] == bridge.KEYS)
     key_collection = next(c for c in collections if c['collection_id'] == keys['collection_id'])
@@ -320,7 +326,8 @@ def _native_proof(published, context, host, fragment):
         _require(ssh_key not in local and not ssh_ids)
         return None
     _require(ssh_key in local and host['attempted'] is True and host['dispatch_intent'] is True)
-    return _paired_key_record(published, entries, host, fragment, ssh_rows[0], native=True)
+    identity = bridge._native_identity(v3._b1_scope(context.scope), m['run_id'], target, facts['scope_sha256'])
+    return _paired_key_record(published, entries, host, fragment, ssh_rows[0], native=True, identity=identity)
 
 
 def _native_context(published, context):
@@ -355,7 +362,7 @@ def _project(published, hid, *, _context=None):
         _require(m['recovered_at'] is None and m['finished_at'] is not None)
     if native:
         context = _native_context(published, _context)
-        host, fragment = _fragment(published, hid, native=True)
+        host, fragment = _fragment(published, hid, native=True, scope=context.scope)
         record = _native_proof(published, context, host, fragment)
     else:
         _require(_context is None)

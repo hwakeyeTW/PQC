@@ -6437,7 +6437,8 @@ def test_native_transport_b3_entry_authority(native, monkeypatch, tmp_path, mode
     assert nt._B1_ACTIVE.get() is None and nt._B1_PROJECTION.get() is None and rs._STORAGE_LEASE.get() is None
 
 
-def _b4a_actual(native, monkeypatch, tmp_path, mode, *, receipt_hook=None, run_id='b4a-product'):
+def _b4a_actual(native, monkeypatch, tmp_path, mode, *, receipt_hook=None, run_id='b4a-product',
+                inventory_authority_id=None, report_root=None, captured=None):
     """Actual B3 publication or unprepared recovery, never a fabricated snapshot."""
     import errno
     from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
@@ -6454,9 +6455,11 @@ def _b4a_actual(native, monkeypatch, tmp_path, mode, *, receipt_hook=None, run_i
         overrides[C] = dict(common, ansible_connection='ssh', **all_flags)
         extra = dict(pqc_scan_groups=['pqc_targets', 'excluded'], pqc_max_hosts=3)
     rid = run_id
-    ctx = nb._NativeCollectorA2Context(source(overrides=overrides), request(pqc_run_id=rid, **extra))
-    root = tmp_path / 'private-store'; root.mkdir(mode=0o700)
-    observed = []
+    ctx = nb._NativeCollectorA2Context(source(overrides=overrides), request(pqc_run_id=rid, **extra),
+                                       inventory_authority_id=inventory_authority_id)
+    root = tmp_path / 'private-store' if report_root is None else report_root
+    root.mkdir(mode=0o700, exist_ok=report_root is not None)
+    observed = [] if captured is None else captured
     def io(original, argv, in_data, *args, **kw):
         producer, stage = _a1_packaged(in_data, nt, a2=True)
         target = A if b'a-address.example.invalid' in argv else B
@@ -6489,6 +6492,17 @@ def _b4a_actual(native, monkeypatch, tmp_path, mode, *, receipt_hook=None, run_i
                 assert exc.value.reason == 'INTENT_FAILED'
                 assert not (root/rid/'run_manifest.json').exists()
                 assert not (root/rid/'prepared.json').exists()
+            elif mode == 'prepared':
+                write = rs._write
+                def interrupted(parent, name, raw, device, **kw):
+                    if name == 'run_manifest.json':
+                        raise OSError(errno.EIO, 'synthetic before marker')
+                    return write(parent, name, raw, device, **kw)
+                mp.setattr(rs, '_write', interrupted)
+                with pytest.raises(sw._WorkflowError) as exc:
+                    sw._execute_native_scan_workflow(ctx, store)
+                assert exc.value.publication_unconfirmed
+                assert not (root/rid/'run_manifest.json').exists() and (root/rid/'prepared.json').is_file()
             else:
                 answer = sw._execute_native_scan_workflow(ctx, store)
         if mode == 'recovery':
@@ -6499,6 +6513,15 @@ def _b4a_actual(native, monkeypatch, tmp_path, mode, *, receipt_hook=None, run_i
             pub = store.open_v3(rid)
             assert pub == answer and cp.read_bytes() == raw and marker.read_bytes() == before
             assert not observed
+        elif mode == 'prepared':
+            plan = rs._unseal((root/rid/'prepared.json').read_bytes(), v3.MANIFEST_BYTES)
+            before = marker.read_bytes()
+            with pytest.raises(rs.StoreError): store.open_v3(rid)
+            assert not (root/rid/'run_manifest.json').exists()
+            answer = store.recover_v3(rid)
+            pub = store.open_v3(rid)
+            assert pub == answer and pub.manifest == plan['manifest'] and not pub.manifest['recovery']
+            assert marker.read_bytes() == before and len(observed) == 1
         else:
             pub = store.open_v3(rid)
             assert pub == answer.published and len(observed) == 1
@@ -7406,3 +7429,387 @@ def test_native_transport_b4c_strict_unpublished(native,monkeypatch,tmp_path,bou
         with pytest.raises(rs.StoreError,match='ALREADY_PUBLISHED'):s.recover_v3(rid)
     assert all(_b4c_disk(run)[n]==digest for n,digest in before.items() if n.startswith('checkpoints/'))
     assert native[1]()==[['--list']]
+
+
+def _entry_id_duplicate_receipt(nt, target, producer, stage, receipt):
+    from copy import deepcopy
+    br = nt.bridge
+    # Real typed receipts enter the existing Task/Action/Worker path. Identical
+    # fingerprints on both hosts and multiple sources on each host are intended.
+    if producer == br.SSH and stage == 'keys' and receipt['payload'] is not None:
+        rows = receipt['payload']['rows']
+        rows.append(dict(rows[0], source_ref='key-'+'d'*64))
+        rows.sort(key=lambda r: r['source_ref'])
+    if producer == br.CERT and receipt['payload'] is not None:
+        root = receipt['payload']['roots']['system-tls-certs']
+        other = deepcopy(root['sources'][0])
+        other.update(source_id='src-'+'f'*64, target_id='src-'+'f'*64)
+        root['sources'].append(other); root['sources'].sort(key=lambda r:r['source_id']); root['entries'] += 1
+    return receipt
+
+
+def _entry_id_assert(pub, authority):
+    from tools import evidence, run_store_v3 as v3, scan_collectors as br
+    import jsonschema
+    schema=json.loads((ROOT/'schemas/run-manifest-1.1.0.schema.json').read_bytes())
+    assert schema == v3.manifest_schema_v3()
+    jsonschema.Draft202012Validator.check_schema(schema)
+    jsonschema.Draft202012Validator(schema).validate(pub.manifest)
+    m=pub.manifest; d=pub.document; rid=m['run_id']
+    expected = {}
+    for h in m['hosts']:
+        key=None if authority is not None else h['target_id']
+        hid=evidence.host_id(authority,h['target_id'],run_id=rid,identity_key=key)
+        assert h['host_id']==hid and h['identity_key']==key and h['inventory_authority_id']==authority
+        assert h['identity_scope']==('STABLE' if authority is not None else 'RUN_SCOPED')
+        expected[hid]=h
+    assert set(m['expected_host_ids'])==set(expected)=={h['host_id'] for h in d['hosts']}
+    assert all(all(h[k]==expected[h['host_id']][k] for k in h) for h in d['hosts'])
+    assert all(a['identity_scope']=='RUN_SCOPED' and a['asset_id']==evidence.asset_id(a['host_id'],a['asset_kind'],a['identity_key'],run_id=rid)
+               for a in d['assets'])
+    for c in d['collections']:
+        assert c['collection_id']==evidence.collection_id(rid,c['host_id'],c['collector_id'],c['scope_key'])
+    for e in d['evidence']:
+        assert e['evidence_id']==evidence.evidence_id(rid,e['host_id'],e['collection_id'],e['observation_key'])
+    evidence._validate_v3_raw(d)
+    return expected
+
+
+@pytest.mark.parametrize('mode', ['all','disabled','stopped','recovery','prepared'])
+def test_native_transport_entry_id_actual(native, monkeypatch, tmp_path, mode):
+    from tools import run_store_v3 as v3, run_store as rs, native_replay as replay, native_transport as nt, scan_collectors as br
+    from copy import deepcopy
+    auth='fixture-authority-a'; captured=[]
+    pub,root=_b4a_actual(native,monkeypatch,tmp_path,mode,run_id='entry-id-'+mode,
+                        inventory_authority_id=auth,captured=captured,
+                        receipt_hook=_entry_id_duplicate_receipt if mode=='all' else None)
+    hosts=_entry_id_assert(pub,auth); rid=pub.manifest['run_id']; before=_b4c_disk(root/rid)
+    journal=rs._unseal((root/rid/'journal.json').read_bytes(),v3.MANIFEST_BYTES); scope=v3._b1_scope(journal['scope'])
+    assert scope.keys()=={'target_ids','flags','limits','profile','inventory_authority_id'} and scope['inventory_authority_id']==auth
+    assert journal['scope']['hosts']==[br.host_record(rid,hosts[h]['target_id'],'NOT_ATTEMPTED','NOT_ATTEMPTED',inventory_authority_id=auth) for h in sorted(hosts)]
+    for h in hosts.values():
+        if h['terminal'] is not None:
+            facts=json.loads(pub.artifacts[f"details/{h['host_id']}/{v3.NATIVE_HOST_FACTS}.json"])
+            assert facts['scope_sha256']==nt._b1_sha(scope)
+        else:
+            assert not any(e['host_id']==h['host_id'] for e in pub.manifest['artifacts'])
+    if mode=='recovery':
+        assert [next(h['attempt_status'] for h in hosts.values() if h['target_id']==n) for n in (A,B,C)]==['ATTEMPTED','UNKNOWN','NOT_ATTEMPTED']
+        assert pub.manifest['recovery'] and pub.assessed is None
+    else:
+        rc,result=captured[0]
+        assert result['scope']==scope and result['run_facts']['scope_sha256']==nt._b1_sha(scope)
+        assert rc==pub.manifest['batch_rc']
+        projections=replay._replay_run(result,rc,rules_raw=pub.artifacts['producer_rules.json'])
+        for n,p in projections.items():
+            row=next(x for x in result['hosts'] if x['facts']['target_id']==n)
+            assert p.document==row['evidence'] and p.companions==row['companions']
+        if mode=='all':
+            assert rc==5 and pub.manifest['run_state']=='PARTIAL'
+            assert len(pub.document['assets'])==4
+            for hid in hosts:
+                assets=[a for a in pub.document['assets'] if a['host_id']==hid]
+                assert {a['asset_kind'] for a in assets}=={'public_key','certificate'}
+                assert {a['asset_kind']:len(a['evidence_ids']) for a in assets}=={'public_key':2,'certificate':6}
+        if mode=='disabled':assert rc==6 and not pub.document['assets']
+    with rs.RunStore(root) as store:
+        assert store.open_v3(rid)==pub
+        with pytest.raises(rs.StoreError,match='ALREADY_PUBLISHED'): store.recover_v3(rid)
+    assert _b4c_disk(root/rid)==before
+
+
+def _entry_id_compare_runs(pubs, foreign='foreign-a'):
+    def hostmap(pub):return {h['target_id']:h['host_id'] for h in pub.document['hosts']}
+    def assets(pub):return {a['asset_id'] for a in pub.document['assets']}
+    assert hostmap(pubs['stable-a'])==hostmap(pubs['stable-b'])
+    assert not set(hostmap(pubs['stable-a']).values()) & set(hostmap(pubs[foreign]).values())
+    assert not set(hostmap(pubs['stable-a']).values()) & set(hostmap(pubs['run-scoped']).values())
+    assert all(len(assets(p))==4 for p in pubs.values())
+    for rid,p in pubs.items():
+        for other,q in pubs.items():
+            if rid!=other:
+                assert not assets(p)&assets(q)
+                for reg,key in (('collections','collection_id'),('evidence','evidence_id')):
+                    assert not {r[key] for r in p.document[reg]} & {r[key] for r in q.document[reg]}
+
+
+def _entry_id_compare_replay(pubs,captures):
+    from tools import native_replay as replay, scan_collectors as br
+    rc,result=captures['run-scoped'][0]
+    assert set(result['scope'])=={'target_ids','flags','limits','profile'}
+    # Cross-run substitution, even with the same stable host IDs, is not a
+    # valid replay. No foreign companion or evidence is allowed to migrate.
+    from copy import deepcopy
+    bad=deepcopy(captures['stable-b'][0][1]);bad['hosts'][0]=deepcopy(captures['stable-a'][0][1]['hosts'][0])
+    from tools import native_transport as nt
+    bad['run_facts']['host_facts_sha256s'][0]=nt._b1_sha(bad['hosts'][0]['facts'])
+    with pytest.raises(br.BridgeError,match='INVALID_NATIVE_RESULT'):
+        replay._replay_run(bad,captures['stable-b'][0][0],rules_raw=pubs['stable-b'].artifacts['producer_rules.json'])
+
+
+def _entry_id_render_one(root,rid,p):
+    import hashlib
+    import jsonschema
+    import test_portal_v7_publication as witness
+    from tools import run_store as rs, run_store_v3 as v3, render_portal as portal, cbom_generation as cbom, cbom_validation as validator
+    cff_schema=json.loads((ROOT/'schemas/cff-projection-1.0.0.schema.json').read_bytes())
+    cff=json.loads(p.artifacts['cff_projection.json']);jsonschema.Draft202012Validator(cff_schema).validate(cff)
+    assert cff['evidence_document_sha256']==hashlib.sha256(p.artifacts['assessed_evidence.json']).hexdigest()
+    assert {r['host_id'] for r in cff['per_host']}==set(p.manifest['expected_host_ids'])
+    assert portal.main(['--report-root',str(root),'--run-id',rid,'--with-portal-v7'])==0
+    pages=witness.verify_receipt(root/rid,p)
+    with rs.RunStore(root) as s:
+        assert s.open_v3(rid)==p
+        for hid in p.manifest['expected_host_ids']:
+            pair=cbom.build_cbom_v3_bytes(s,rid,hid)
+            assert pair==(pages[hid+'.cbom.json'],pages[hid+'.cbom.provenance.json'])
+            assert validator.validate_cbom_bytes(pair[0])==validator.ValidationResult()
+            bom,prov=map(json.loads,pair)
+            assert prov['host_id']==hid and prov['run_id']==rid and prov['source_kind']=='NATIVE_COLLECTOR'
+            local={a['asset_id'] for a in p.document['assets'] if a['host_id']==hid}
+            local_e={e['evidence_id'] for e in p.document['evidence'] if e['host_id']==hid}
+            assert set(prov['observations'])==local_e
+            assert all(n['host_id']==hid and set(n['asset_ids'])<=local and set(n['evidence_ids'])<=local_e
+                       for n in prov['nodes'].values())
+            assert set(prov['coverage']['standalone_key_coverage']['projected_asset_ids'])=={
+                a['asset_id'] for a in p.document['assets'] if a['host_id']==hid and a['asset_kind']=='public_key'}
+            page=pages[hid+'.html']
+            for slot in (v3.NATIVE_PREFIX,v3.NATIVE_HOST_FACTS):
+                assert f'href="../details/{hid}/{slot}.json"'.encode() in page
+    print('ENTRY_ID_RENDERED',rid,flush=True)
+
+
+def _entry_id_check_history(root,pubs,before,old,old_bytes):
+    from tools import run_store as rs, run_catalog as cat, render_portal as portal, check_portal as checker
+    assert cat.main(['--report-root',str(root),'--with-v3'])==0
+    assert checker.main(['--report-root',str(root),'--with-v3'])==0
+    checked=checker.check_portal(root,with_v3=True)
+    assert checked['checked_runs']==3 and checked['checked_links']>0
+    for rid in ('stable-a','stable-b',old):assert _b4c_row(root,rid)['portal_generation']=='portal-v7'
+    assert all(_b4c_row(root,r)['portal_status']=='NOT_GENERATED' for r in pubs if r not in ('stable-a','stable-b',old))
+    assert _b4c_disk(root/old)==old_bytes
+    for r,files in before.items():assert all(_b4c_disk(root/r)[n]==h for n,h in files.items())
+    final={r:_b4c_disk(root/r) for r in pubs}; catalog=_b4c_catalog_bytes(root)
+    with pytest.raises(rs.StoreError,match='CATALOG_V3_OPT_IN_REQUIRED'):cat.build_catalog(root)
+    portal.render_run(root,'stable-a',with_portal_v7=True)
+    assert final=={r:_b4c_disk(root/r) for r in pubs} and catalog==_b4c_catalog_bytes(root)
+
+
+def test_native_transport_entry_id_cross_run_consumers(monkeypatch,tmp_path):
+    from tools import run_catalog as cat, render_portal as portal
+    root=tmp_path/'shared-reports';root.mkdir(mode=0o700)
+    pubs={}; captures={}; traces={}
+    for rid,auth in (('stable-a','fixture-authority-a'),('stable-b','fixture-authority-a'),
+                     ('foreign-a','fixture-authority-b'),('run-scoped',None)):
+        t=tmp_path/rid;t.mkdir(mode=0o700); fixture=native.__wrapped__(t)
+        captures[rid]=[]
+        pub,_=_b4a_actual(fixture,monkeypatch,t,'all',run_id=rid,inventory_authority_id=auth,
+            report_root=root,captured=captures[rid],receipt_hook=_entry_id_duplicate_receipt)
+        assert fixture[1]()==[['--list']]
+        traces[rid]=(fixture[4],fixture[4].read_bytes())
+        _entry_id_assert(pub,auth); pubs[rid]=pub
+        print('ENTRY_ID_ACTUAL_RUN',rid,auth, pub.manifest['batch_rc'],flush=True)
+    _entry_id_compare_runs(pubs)
+    _entry_id_compare_replay(pubs,captures)
+    # Render original RUN_SCOPED history before either stable report. Keep its
+    # published files and catalog opt-in protection exactly intact.
+    old='run-scoped'; before={r:_b4c_disk(root/r) for r in pubs}
+    assert cat.main(['--report-root',str(root),'--with-v3'])==0
+    assert portal.main(['--report-root',str(root),'--run-id',old,'--with-portal-v7'])==0
+    old_bytes=_b4c_disk(root/old)
+    for rid in ('stable-a','stable-b'):
+        _entry_id_render_one(root,rid,pubs[rid])
+    _entry_id_check_history(root,pubs,before,old,old_bytes)
+    assert all(p.read_bytes()==raw for p,raw in traces.values())
+
+
+@pytest.mark.parametrize('value',['','../bad','https://fixture.invalid','a/b',True,1,'A'*129,'fixture authority'])
+def test_native_transport_entry_id_invalid_authority(native,value):
+    from tools import batch_execution as nb
+    source,calls,request,_,marker,_=native
+    with pytest.raises(nb.Denied,match='INVALID_INVENTORY_AUTHORITY'):
+        nb._NativeCollectorA2Context(source(),request(),inventory_authority_id=value)
+    assert calls()==[] and not marker.exists()
+
+
+@pytest.mark.parametrize('mode',['a2','b1','drift','foreign-expected','scope-drift','injection'])
+def test_native_transport_entry_id_authority_boundaries(native,monkeypatch,tmp_path,mode):
+    from tools import batch_execution as nb, native_transport as nt, scan_workflow as sw, scan_collectors as br
+    from tools import run_store as rs, run_store_v3 as v3
+    source,calls,request,_,marker,_=native
+    _a2_reset(monkeypatch,nb)
+    flags=_a1_flags() if mode=='injection' else _a1_flags(br.KEYS)
+    common=dict(ansible_python_interpreter='/usr/bin/python3',ansible_pipelining=True,**flags)
+    overrides={A:dict(common),B:dict(common)}
+    auth='fixture-authority-a'
+    if mode=='injection':
+        for h in overrides.values():h.update(inventory_authority_id='untrusted-label',pqc_inventory_authority_id='untrusted-label')
+        monkeypatch.setenv('PQC_INVENTORY_AUTHORITY_ID','untrusted-environment')
+        with pytest.raises(batch.Denied,match='UNSUPPORTED_SCOPE_FIELD'):request(pqc_inventory_authority_id='untrusted-scope')
+        auth=None
+    path=source(overrides=overrides)
+    ctx=nb._NativeCollectorA2Context(path,request(pqc_run_id='entry-id-boundary'),inventory_authority_id=auth)
+    root=tmp_path/'private-store';root.mkdir(mode=0o700)
+    monkeypatch.setattr(nt,'_worker',lambda *a,**k:pytest.fail('unexpected managed worker'))
+    if mode in ('a2','b1'):
+        with pytest.raises(nb.Denied):getattr(nb,'_execute_native_collectors_'+mode)(ctx)
+        assert not ctx._batch_used
+    else:
+        with rs.RunStore(root) as s:
+            if mode=='drift':ctx._inventory_authority_id='foreign-authority'
+            if mode=='foreign-expected':
+                begin=v3._begin
+                def foreign(store,**kw):
+                    kw['expected_hosts'][0]['inventory_authority_id']='foreign-authority'
+                    return begin(store,**kw)
+                monkeypatch.setattr(v3,'_begin',foreign)
+            if mode=='scope-drift':
+                reserve=sw._NativeControl.reserve
+                def drift(control,session,horizon):
+                    session.scope['inventory_authority_id']='foreign-authority'
+                    session.scope_sha=nt._b1_sha(session.scope)
+                    return reserve(control,session,horizon)
+                monkeypatch.setattr(sw._NativeControl,'reserve',drift)
+            if mode=='injection':
+                result=sw._execute_native_scan_workflow(ctx,s)
+                assert result.batch_rc==6
+                _entry_id_assert(s.open_v3('entry-id-boundary'),None)
+            else:
+                with pytest.raises((nb.Denied,sw._WorkflowError)):
+                    sw._execute_native_scan_workflow(ctx,s)
+    assert not marker.exists() and calls()==[['--list']]
+    if mode!='injection':assert not (root/'entry-id-boundary').exists()
+    assert nt._B1_ACTIVE.get() is None and nt._B1_PROJECTION.get() is None and rs._STORAGE_LEASE.get() is None
+
+
+def test_native_transport_entry_id_schema_runtime(native,monkeypatch,tmp_path):
+    from copy import deepcopy
+    import jsonschema
+    from tools import run_store as rs, run_store_v3 as v3, run_store_v2 as v2, scan_collectors as br, evidence
+    pub,root=_b4a_actual(native,monkeypatch,tmp_path,'disabled',run_id='entry-id-schema',inventory_authority_id='fixture-authority-a')
+    m=pub.manifest;rid=m['run_id']; journal=rs._unseal((root/rid/'journal.json').read_bytes(),v3.MANIFEST_BYTES)
+    schema=jsonschema.Draft202012Validator(v3.manifest_schema_v3());schema.validate(m)
+    def substitute(h,auth):
+        h.update(br.host_record(rid,h['target_id'],h['host_state'],h['reason_code'],inventory_authority_id=auth))
+    for kind in ('mixed','foreign','invalid','wrong-id','source-cross','synthetic-stable','key-not-null'):
+        x=deepcopy(m); s=deepcopy(journal['scope'])
+        for d in (x,s):
+            if kind=='mixed':substitute(d['hosts'][0],None)
+            elif kind=='foreign':substitute(d['hosts'][0],'fixture-authority-b')
+            elif kind=='invalid':d['hosts'][0]['inventory_authority_id']='bad/path'
+            elif kind=='wrong-id':d['hosts'][0]['host_id']='h-'+'0'*64
+            elif kind=='source-cross':d['source']=deepcopy(v2.SOURCE)
+            elif kind=='synthetic-stable':d.update(run_kind='SYNTHETIC',source=deepcopy(v2.SOURCE))
+            else:d['hosts'][0]['identity_key']=d['hosts'][0]['target_id']
+        if kind not in ('foreign','wrong-id'):assert not schema.is_valid(x),kind
+        with pytest.raises(rs.StoreError):v3._scope(s)
+    b=deepcopy(journal['scope']);targets=[h['target_id'] for h in b['hosts']]
+    before=_b4c_disk(root)
+    with rs.RunStore(root) as store:
+        with pytest.raises(rs.StoreError):store._begin_v3(run_id='not-native',
+            expected_hosts=[dict(target_id=n,inventory_authority_id='fixture-authority-a',identity_key=None) for n in targets],
+            requested_flags=v3._b1_scope(b)['flags'],limits=b['limits'],profile=b['profile'],producer_rules_raw=pub.artifacts['producer_rules.json'])
+        assert store.open_v3(rid)==pub
+    assert _b4c_disk(root)==before and not (root/'not-native').exists()
+
+
+def _entry_id_rehashed_rejections(pub,root,result,rc):
+    from copy import deepcopy
+    from tools import (assessment, evidence, native_transport as nt, native_replay as replay,
+        scan_collectors as br, ssh_posture as ssh, cert_assets as cert, run_store as rs, run_store_v3 as v3)
+    rid=result['run_id'];scope=result['scope'];started=result['run_facts']['started_at']
+    raw=pub.artifacts['producer_rules.json'];rules=assessment.load_rules(raw)
+    before=_b4c_disk(root/rid);row=result['hosts'][0];target=row['facts']['target_id'];flags=scope['flags'][target]
+    identity=br._native_identity(scope,rid,target,row['facts']['scope_sha256'])
+    hid=row['evidence']['hosts'][0]['host_id']; cp=root/rid/'checkpoints'/(hid+'.json'); cp_raw=cp.read_bytes()
+    def reject(bad):
+        with pytest.raises(br.BridgeError,match='INVALID_NATIVE_RESULT'):
+            replay._replay_run(bad,rc,rules_raw=raw)
+    # Rebuild the alternative with the genuine original public producer APIs,
+    # not a guessed ID or invalid hash. The public Native source label alone
+    # still has the old STABLE semantics, not the private Native asset policy.
+    for promoted in (br.SSH,br.CERT):
+        bad=deepcopy(result); altered=bad['hosts'][0];host=deepcopy(row['evidence']['hosts'][0])
+        doc=br._document(rid,started,[host],evidence._native_v3_source());companions={};platform=None
+        for record in row['prefix']['records']:
+            producer=record['producer_id'];snapshot=deepcopy(record['snapshot']);observed=record['observed_at']
+            source=dict(source_kind='NATIVE_COLLECTOR',producer_id=producer,producer_version=br.VERSIONS[producer],
+                        origin_ref='i2-native-a2',input_sha256=nt._b1_sha(snapshot))
+            doc,detail=br._normalize(doc,host,producer,snapshot,source,observed,rules,flags,platform,
+                                    None if producer==promoted else identity)
+            companions[producer]=detail
+            if producer==br.PLATFORM:platform=snapshot
+        doc['run']=deepcopy(row['evidence']['run'])
+        evidence.validate_document(doc)
+        asset,=[a for a in doc['assets'] if a['asset_kind']==('public_key' if promoted==br.SSH else 'certificate')]
+        assert asset['identity_scope']=='STABLE' and asset['asset_id']==evidence.asset_id(hid,asset['asset_kind'],asset['identity_key'])
+        if promoted==br.SSH:
+            ssh.validate_details(doc,companions[promoted],rules)
+            with pytest.raises(evidence.EvidenceError,match='SSH_DETAIL_MISMATCH'):
+                ssh._validate_details(doc,companions[promoted],rules,identity=identity)
+        else:
+            cert.validate_cert_details(doc,companions[promoted],rules)
+            with pytest.raises(evidence.EvidenceError,match='CERT_DETAILS'):
+                cert._validate_cert_details(doc,companions[promoted],rules,identity=identity)
+        altered.update(evidence=doc,companions=companions)
+        altered['facts'].update(evidence_sha256=nt._b1_hash(evidence._encode(doc)),companions_sha256=nt._b1_sha(companions))
+        bad['run_facts']['host_facts_sha256s'][0]=nt._b1_sha(altered['facts']);reject(bad)
+        with pytest.raises(br.BridgeError,match='INVALID_NATIVE_RESULT'):
+            replay._replay_host(run_id=rid,scope=scope,started_at=started,rules_raw=raw,host=altered)
+        # Exact sealed checkpoint hash is recomputed as well. The real Store
+        # must reject rather than trust an internally self-consistent forgery.
+        body=rs._unseal(cp_raw,v3.CHECKPOINT_BYTES);body['document']=doc
+        for d in body['details']:
+            if d['slot']==v3.NATIVE_HOST_FACTS:d['value']=altered['facts']
+            elif d['slot']==v3.PRODUCER_SLOTS[promoted]:d['value']=companions[promoted]
+        cp.write_bytes(rs._seal(body,v3.CHECKPOINT_BYTES))
+        try:
+            with rs.RunStore(root) as s:
+                with pytest.raises(rs.StoreError):s.open_v3(rid)
+        finally:cp.write_bytes(cp_raw)
+        print('ENTRY_ID_REHASHED_PROMOTION_REJECTED',promoted,flush=True)
+    for mode in ('foreign-authority','missing-authority','null-authority','scope-digest','foreign-host','foreign-companion','snapshot-label'):
+        bad=deepcopy(result);h=bad['hosts'][0]
+        if mode=='foreign-authority':bad['scope']['inventory_authority_id']='fixture-authority-b'
+        elif mode=='missing-authority':del bad['scope']['inventory_authority_id']
+        elif mode=='null-authority':bad['scope']['inventory_authority_id']=None
+        elif mode=='scope-digest':h['facts']['scope_sha256']='0'*64
+        elif mode=='foreign-host':h['evidence']=deepcopy(bad['hosts'][1]['evidence'])
+        elif mode=='foreign-companion':h['companions'][br.CERT]=deepcopy(bad['hosts'][1]['companions'][br.CERT])
+        else:h['prefix']['records'][-1]['snapshot']['inventory_authority_id']='fixture-authority-b'
+        if mode in ('foreign-authority','missing-authority','null-authority'):
+            digest=nt._b1_sha(bad['scope']);bad['run_facts']['scope_sha256']=digest
+            for item in bad['hosts']:item['facts']['scope_sha256']=digest
+        h['facts'].update(evidence_sha256=nt._b1_hash(evidence._encode(h['evidence'])),
+            companions_sha256=nt._b1_sha(h['companions']),prefix_sha256=nt._b1_sha(h['prefix']))
+        bad['run_facts']['host_facts_sha256s']=[nt._b1_sha(x['facts']) for x in bad['hosts']];reject(bad)
+    # Outside an actual active session, even the exact published prefix and
+    # facts cannot obtain the live policy. Offline proof is not a Writer grant.
+    with pytest.raises(nt.batch.Denied,match='INVALID_NATIVE_RESULT'):
+        br._normalize_native_prefix(row['prefix'],rid,target,flags,started,rules,row['facts'])
+    with rs.RunStore(root) as s:
+        with pytest.raises(rs.StoreError):v3.begin_native(s,session=None)
+        assert s.open_v3(rid)==pub
+    assert _b4c_disk(root/rid)==before
+    print('ENTRY_ID_REHASHED_SCOPE_HOST_COMPANION_AND_GRANT_REJECTED',flush=True)
+
+
+def test_native_transport_entry_id_rehashed_rejections(native,monkeypatch,tmp_path):
+    captured=[]
+    pub,root=_b4a_actual(native,monkeypatch,tmp_path,'all',run_id='entry-id-rehashed',
+                         inventory_authority_id='fixture-authority-a',captured=captured,
+                         receipt_hook=_entry_id_duplicate_receipt)
+    trace=native[4].read_bytes();rc,result=captured[0]
+    _entry_id_rehashed_rejections(pub,root,result,rc)
+    assert native[4].read_bytes()==trace
+
+
+def test_native_transport_entry_id_synthetic_stable_public(tmp_path):
+    import test_ssh_posture as fixture
+    from tools import evidence, ssh_posture as ssh
+    fixture.make_fixture(tmp_path)
+    snapshot=fixture.snapshot(sshd_on=False,keys=fixture.read_fixture(tmp_path,'keys'))
+    doc,detail=fixture.norm(snapshot,fixture.document())
+    asset,=doc['assets'];assert doc['hosts'][0]['identity_scope']=='STABLE'
+    assert asset['identity_scope']=='STABLE' and asset['asset_id']==evidence.asset_id(asset['host_id'],'public_key',asset['identity_key'])
+    ssh.validate_details(doc,detail,fixture.RULES)

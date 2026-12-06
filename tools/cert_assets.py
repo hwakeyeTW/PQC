@@ -207,6 +207,10 @@ def source_record(source):
 
 
 def project(document, host_id, source, observed_at, snapshot, rules):
+    return _project(document, host_id, source, observed_at, snapshot, rules)
+
+
+def _project(document, host_id, source, observed_at, snapshot, rules, *, identity=None):
     # Called after validation. Identity and actual refs are derived, not supplied by discovery.
     source_record(source)
     source = dict(source)
@@ -219,6 +223,9 @@ def project(document, host_id, source, observed_at, snapshot, rules):
     rid = document["run"]["run_id"]
     assets, collections, evidence, root_records, occurrences = {}, [], [], [], []
     stable = host["identity_scope"] == "STABLE"
+    if identity is not None:
+        from tools.scan_collectors import _native_asset_stable
+        stable = _native_asset_stable(identity, rid, host, source)
     common = dict(run_id=rid, host_id=host_id, source=source, observed_at=observed_at)
     for root in ROOTS:
         row = snapshot[root]
@@ -279,6 +286,13 @@ def project(document, host_id, source, observed_at, snapshot, rules):
 def build_cert_assets(document, host_id, *, source, observed_at, snapshot, rules,
                       requested, platform_snapshot, system_python_available):
     """Return additions plus mandatory private typed companion; no caller mutation."""
+    return _build_cert_assets(document, host_id, source=source, observed_at=observed_at, snapshot=snapshot,
+        rules=rules, requested=requested, platform_snapshot=platform_snapshot,
+        system_python_available=system_python_available)
+
+
+def _build_cert_assets(document, host_id, *, source, observed_at, snapshot, rules,
+                       requested, platform_snapshot, system_python_available, identity=None):
     require(type(requested) is bool and type(system_python_available) is bool)
     source_record(source)
     validate_snapshot(snapshot)
@@ -299,10 +313,10 @@ def build_cert_assets(document, host_id, *, source, observed_at, snapshot, rules
         expected = "PLATFORM_UNKNOWN" if platform_snapshot["facts_state"] != "OK" or data["platform_status"] == "UNKNOWN" else (
             "PLATFORM_OUT_OF_SCOPE" if data["platform_status"] == "OUT_OF_SCOPE" else "TOOL_UNAVAILABLE")
         require(all(r["gaps"][0] in (expected, "PROFILE_NOT_VALIDATED", "NOT_ATTEMPTED") for r in snapshot.values()), "CERT_OUTSIDE_SCOPE")
-    result = project(document, host_id, source, observed_at, snapshot, rules)
+    result = _project(document, host_id, source, observed_at, snapshot, rules, identity=identity)
     merged = {**document, **{k: document[k] + result[k] for k in ("collections", "assets", "evidence")}}
     ev.validate_document(merged)
-    validate_cert_details(merged, result["details"], rules)
+    _validate_cert_details(merged, result["details"], rules, identity=identity)
     return result
 
 
@@ -318,13 +332,17 @@ def strict_equal(a, b):
 
 def validate_cert_details(document, details, rules):
     """Reject mismatched, omitted, duplicated or tampered paired records and hashes."""
+    return _validate_cert_details(document, details, rules)
+
+
+def _validate_cert_details(document, details, rules, *, identity=None):
     shape(details, ("detail_format", "detail_version", "run_id", "host_id", "source", "observed_at",
                     "snapshot", "roots", "occurrences"))
     require(details["detail_format"] == FORMAT and details["detail_version"] == VERSION
             and details["run_id"] == document["run"]["run_id"], "CERT_DETAILS")
     require(type(details["roots"]) is list and len(details["roots"]) == len(ROOTS)
             and type(details["occurrences"]) is list and len(details["occurrences"]) <= MAX_BLOCKS, "CERT_DETAILS")
-    expected = project(document, details["host_id"], details["source"], details["observed_at"], details["snapshot"], rules)
+    expected = _project(document, details["host_id"], details["source"], details["observed_at"], details["snapshot"], rules, identity=identity)
     require(strict_equal(details, expected["details"]), "CERT_DETAILS")
     actual_collections = {c["collection_id"]: c for c in document["collections"]
                           if c["collector_id"] == COLLECTOR and c["host_id"] == details["host_id"]}
