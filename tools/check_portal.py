@@ -91,8 +91,14 @@ class _Page(HTMLParser):
         _require(tag in _TAGS, 'PORTAL_HTML_UNSAFE')
         a = dict(attrs)
         _require(len(a) == len(attrs), 'PORTAL_HTML_UNSAFE')
+        # The installed certificate/service templates have one fixed empty
+        # table cell spanning three columns (including old Legacy pages).
+        # This is not a general attribute/URL exception.
+        span = (tag == 'td' and a.get('colspan') == '3' and
+                self.page.split('/')[-1] in ('certificates.html', 'services.html') and
+                self.page.split('/')[-2:-1] in (['portal-v5'], ['portal-v6'], ['portal-v7']))
         _require(all(k in _ATTRS or re.fullmatch(r'data-[a-z][a-z0-9-]*', k)
-                     for k in a), 'PORTAL_HTML_UNSAFE')
+                     or (k == 'colspan' and span) for k in a), 'PORTAL_HTML_UNSAFE')
         if tag == 'meta':
             _require(a == {'charset': 'utf-8'} or
                      a == {'name': 'viewport', 'content': 'width=device-width, initial-scale=1'},
@@ -211,8 +217,9 @@ def _layout(ids, generation):
 
 def _core_layout(header, entries=None):
     if entries is None:  # only after actual V3 bound replay
-        return {'/'.join(v3._slot(r['kind'], r['host_id'], r['slot'])[0]):
-                v3._slot(r['kind'], r['host_id'], r['slot'])[1] for r in header['artifacts']}
+        native = v3._native_pair(header)
+        return {'/'.join(v3._slot(r['kind'], r['host_id'], r['slot'], native=native)[0]):
+                v3._slot(r['kind'], r['host_id'], r['slot'], native=native)[1] for r in header['artifacts']}
     return {'/'.join(cat._core_slot(key, header['run_kind'],
                                   producer_v2=rs._is_producer_v2(header))[0]):
             cat._core_slot(key, header['run_kind'], producer_v2=rs._is_producer_v2(header))[1]

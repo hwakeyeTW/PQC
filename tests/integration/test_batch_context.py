@@ -6982,3 +6982,427 @@ def test_native_transport_b4b_store_tamper_and_run_isolation(native, monkeypatch
 
 def test_native_transport_b4b_public_deny(native):
     test_no_public_live_contract(native)
+
+
+# B4c: actual Native published Store -> bounded offline consumer chain.
+def _b4c_disk(path):
+    import hashlib
+    return {str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(path.rglob('*')) if p.is_file()}
+
+
+def _b4c_row(root, rid):
+    return next(r for r in json.loads((root/'run_catalog.json').read_bytes())['rows']
+                if r['run_id'] == rid)
+
+
+def _b4c_catalog_bytes(root):
+    return {name: (root/name).read_bytes() if (root/name).exists() else None
+            for name in ('index.html', 'run_catalog.json')} | {
+                'generations': _b4c_disk(root/'catalog.generations')}
+
+
+def _b4c_charge_sizes(pub, run):
+    from tools import run_store_v2 as v2
+    sizes = [(run/n).stat().st_size for n in
+             ('journal.json', 'run_manifest.json', 'prepared.json', v2.FROZEN_FILE)]
+    sizes += [p.stat().st_size for p in (run/'checkpoints').glob('*.json')]
+    sizes += [len(raw) for raw in pub.artifacts.values()]
+    derived = [p.stat().st_size for n in ('index.html', 'portal.css')
+               if (p := run/n).is_file()]
+    derived += [p.stat().st_size for p in (run/'portal-v7').glob('*') if p.is_file()]
+    sizes.append(sum(derived))  # original _derived_shape aggregate charge, zero if absent
+    return sorted(sizes)
+
+
+@pytest.mark.parametrize('mode', ['all', 'recovery'])
+def test_native_transport_b4c_bounded_admission(native, monkeypatch, tmp_path, mode):
+    from tools import run_store as rs, run_store_v3 as v3, run_catalog as cat
+    from types import MappingProxyType
+    pub, root = _b4a_actual(native, monkeypatch, tmp_path, mode, run_id='b4c-admission')
+    rid = pub.manifest['run_id']; run = root/rid
+    before, trace = _b4c_disk(run), native[4].read_bytes()
+    expected = _b4c_charge_sizes(pub, run)
+    with rs.RunStore(root) as s, s._locked_v3_run(rid, shared=True) as (fd, lock, check):
+        plain, _ = v3._read_bound(s, rid, fd, lock, check)
+        assert plain == pub
+        for marker_input in (False, True):
+            charges=[]; budget=cat._Budget()
+            def charge(n):
+                charges.append(n); budget.add(n)
+            marker = (run/'run_manifest.json').read_bytes()
+            marker_arg = None
+            if marker_input:
+                charge(len(marker)); marker_arg=(marker, v3._signature(fd,'run_manifest.json',s._device))
+            actual, binding = v3._read_bound(s,rid,fd,lock,check,admission=charge,marker_input=marker_arg)
+            assert actual == pub and sorted(charges) == expected and budget.used == sum(expected)
+            binding.recheck(s,fd,lock,check,check_derived=True)
+            assert sorted(charges) == expected
+    cat.build_catalog(root, with_v3=True)
+    row = _b4c_row(root,rid)
+    assert (row['publication_status'],row['portal_status'],row['href']) == ('PUBLISHED','NOT_GENERATED',None)
+    stable = _b4c_catalog_bytes(root)
+    def denied(*a,**kw): pytest.fail('replay after capacity refusal')
+    with monkeypatch.context() as mp:
+        mp.setattr(cat,'MAX_ADMITTED',sum(expected))
+        cat.build_catalog(root,with_v3=True)
+        assert _b4c_catalog_bytes(root)==stable
+        mp.setattr(cat,'MAX_ADMITTED',sum(expected)-1)
+        mp.setattr(v3.Writer,'_replay',denied)
+        with pytest.raises(rs.StoreError,match='CATALOG_CAPACITY'):
+            cat.build_catalog(root,with_v3=True)
+        assert _b4c_catalog_bytes(root)==stable
+    caps = [(v3,'CORE_BYTES',sum(map(len,pub.artifacts.values())),lambda n:n),
+            (v3,'CHECKPOINT_BYTES',max(p.stat().st_size for p in (run/'checkpoints').glob('*.json')),lambda n:n)]
+    for slot in (v3.NATIVE_PREFIX,v3.NATIVE_HOST_FACTS):
+        n=max(len(raw) for name,raw in pub.artifacts.items() if name.endswith('/'+slot+'.json'))
+        caps.append((v3,'NATIVE_SLOTS',n,lambda n,slot=slot:MappingProxyType({**v3.NATIVE_SLOTS,slot:n})))
+    if not pub.manifest['recovery']:
+        caps.append((v3,'NATIVE_FILES',len(pub.artifacts['native-run-facts.json']),
+                     lambda n:MappingProxyType({**v3.NATIVE_FILES,v3.NATIVE_RUN_FACTS:('native-run-facts.json',n)})))
+    for module, name, n, value in caps:
+        with monkeypatch.context() as mp:
+            mp.setattr(module,name,value(n)); cat.build_catalog(root,with_v3=True)
+            assert _b4c_row(root,rid)['publication_status']=='PUBLISHED'
+            mp.setattr(module,name,value(n-1)); mp.setattr(v3.Writer,'_replay',denied)
+            with pytest.raises(rs.StoreError,match='CATALOG_CAPACITY'):
+                cat.build_catalog(root,with_v3=True)
+            assert _b4c_catalog_bytes(root)==stable
+    assert _b4c_disk(run)==before and native[4].read_bytes()==trace
+
+
+def _b4c_old_native(root, rid):
+    import test_portal_overview as old
+    from tools import run_store as rs
+    args = old.options(('NOT_ATTEMPTED',))
+    args.update(run_id=rid, run_kind='NATIVE_SCAN', batch_contract=rs.S1_BATCH_CONTRACT)
+    args['source'] = dict(args['source'], source_kind='NATIVE_COLLECTOR')
+    args['requested_flags'] = {t: dict.fromkeys(flags, False)
+                              for t, flags in args['requested_flags'].items()}
+    with rs.RunStore(root) as s:
+        with s.begin(**args): pass
+        pub = s.recover(rid)
+        assert pub == s.open(rid)
+    assert (pub.manifest['manifest_version'],pub.manifest['run_kind']) == ('1.0.0','NATIVE_SCAN')
+    return pub
+
+
+@pytest.mark.parametrize('mode', ['all','mixed','key-only','disabled','stopped','recovery'])
+def test_native_transport_b4c_integrated_site(native, monkeypatch, tmp_path, mode):
+    from collections import Counter
+    from copy import deepcopy
+    import hashlib
+    import test_portal_v7_publication as witness
+    import test_portal_generation_c as legacy
+    from tools import (run_store as rs, run_store_v3 as v3, run_catalog as cat,
+                       check_portal as checker, render_portal as portal, cbom_generation as cbom,
+                       cbom_validation as validator, portal_generation_c as assembler,
+                       portal_indexes as indexes, scan_collectors as br, evidence)
+    def receipt(nt, target, producer, stage, value):
+        if producer == br.CERT and mode == 'all':
+            block = value['payload']['roots']['system-tls-certs']['sources'][0]['blocks'][0]
+            block['certificate']['subject']='CN=Fixture <tag> & "quoted"'
+        return value
+    pub, root = _b4a_actual(native,monkeypatch,tmp_path,mode,receipt_hook=receipt,run_id='b4c-product')
+    rid=pub.manifest['run_id'];run=root/rid;ids=pub.manifest['expected_host_ids']
+    before=_b4c_disk(run); original=deepcopy(pub)
+    trace=native[4].read_bytes() if native[4].exists() else None
+    other=[]
+    if mode=='all':
+        other=[_b4c_old_native(root,'b4c-old-native'), legacy._cb2a_publication(root,tmp_path,'legacy'),
+               witness.old._noncomplete(root,monkeypatch,'disabled')]
+        assert {p.manifest['run_kind'] for p in other}=={'NATIVE_SCAN','LEGACY_IMPORT','SYNTHETIC'}
+    assert cat.main(['--report-root',str(root),'--with-v3'])==0
+    assert _b4c_row(root,rid)['publication_status']=='PUBLISHED'
+    assert _b4c_row(root,rid)['portal_status']=='NOT_GENERATED'
+    stable=_b4c_catalog_bytes(root)
+    with pytest.raises(rs.StoreError,match='CATALOG_V3_OPT_IN_REQUIRED'):cat.build_catalog(root)
+    assert _b4c_catalog_bytes(root)==stable
+    for old in other:
+        old_id=old.manifest['run_id']
+        portal.render_run(root,old_id,**({'with_portal_v7':True} if old.manifest['manifest_version']==v3.VERSION else {'with_portal_search':True}))
+    old_bytes={old.manifest['run_id']:_b4c_disk(root/old.manifest['run_id']) for old in other}
+    calls=Counter(); trusted=[]
+    def wrap(mod,name):
+        original=getattr(mod,name)
+        def call(*a,**kw):
+            calls[name]+=1
+            if name=='_assemble_v3_render_payload': assert a[0] is trusted[-1]
+            result=original(*a,**kw)
+            if name=='_read_bound':trusted.append(result[0])
+            return result
+        return call
+    with monkeypatch.context() as mp:
+        for mod,name in ((v3,'_read_bound'),(v3.Writer,'_replay'),(assembler,'_assemble_v3_render_payload'),
+                         (indexes,'_v3_projection_context'),(validator,'validate_cbom_bytes'),(validator,'_reference_integrity')):
+            mp.setattr(mod,name,wrap(mod,name))
+        assert portal.main(['--report-root',str(root),'--run-id',rid,'--with-portal-v7'])==0
+        assert calls['_read_bound']==calls['_replay']==calls['_assemble_v3_render_payload']==1
+        assert calls['validate_cbom_bytes']==calls['_reference_integrity']==len(ids)
+        # Existing crypto, asset, native key and summary contexts are per batch.
+        assert calls['_v3_projection_context']==4
+    assert cat.main(['--report-root',str(root),'--with-v3'])==0
+    assert checker.main(['--report-root',str(root),'--with-v3'])==0
+    checked=checker.check_portal(root,with_v3=True)
+    assert checked['checked_runs']==1+len(other) and checked['checked_links']>0
+    assert _b4c_row(root,rid)['portal_generation']=='portal-v7' and _b4c_row(root,rid)['href']==rid+'/index.html'
+    pages=witness.verify_receipt(run,pub)
+    index=(run/'index.html').read_bytes()
+    assert b'Native run facts' in index if not pub.manifest['recovery'] else b'native-run-facts.json' in index
+    if mode=='all':
+        for name in ('certificates.html','search.html'):
+            assert b'CN=Fixture &lt;tag&gt; &amp; &#34;quoted&#34;' in pages[name] and b'<tag>' not in pages[name]
+    assert (b'href="native-run-facts.json"' in index) is not pub.manifest['recovery']
+    for h in pub.manifest['hosts']:
+        hid=h['host_id']; raw=pages[hid+'.html']; sealed=h['terminal'] is not None
+        for slot in (v3.NATIVE_PREFIX,v3.NATIVE_HOST_FACTS):
+            path=f'details/{hid}/{slot}.json'
+            assert (path in pub.artifacts) is sealed
+            assert (f'href="../{path}"'.encode() in raw) is sealed
+    assert all(_b4c_disk(run)[n]==h for n,h in before.items()) and pub==original
+    assert all(_b4c_disk(root/r)==b for r,b in old_bytes.items())
+    with rs.RunStore(root) as s:
+        assert s.open_v3(rid)==pub
+        with pytest.raises(rs.StoreError):s.open(rid)
+        with pytest.raises(rs.StoreError,match='ALREADY_PUBLISHED'):s.recover_v3(rid)
+        for hid in ids:
+            pair=cbom.build_cbom_v3_bytes(s,rid,hid)
+            assert pair==(pages[hid+'.cbom.json'],pages[hid+'.cbom.provenance.json'])
+            assert validator.validate_cbom_bytes(pair[0])==validator.ValidationResult()
+            prov=json.loads(pair[1]);assert prov['source_kind']=='NATIVE_COLLECTOR'
+            assert prov['bom_sha256']==hashlib.sha256(pair[0]).hexdigest()
+            assert prov['coverage']['recovery'] is pub.manifest['recovery']
+    after=_b4c_disk(run);stable=_b4c_catalog_bytes(root)
+    for opts in ({},{'with_portal_search':True},{'with_portal_v5':True}):
+        with pytest.raises(rs.StoreError):portal.render_run(root,rid,**opts)
+    with pytest.raises(rs.StoreError,match='CATALOG_V3_OPT_IN_REQUIRED'):cat.build_catalog(root)
+    with pytest.raises(rs.StoreError,match='CATALOG_V3_OPT_IN_REQUIRED'):checker.check_portal(root)
+    portal.render_run(root,rid,with_portal_v7=True)
+    assert _b4c_disk(run)==after and _b4c_catalog_bytes(root)==stable
+    if mode=='all':
+        moved=tmp_path/'relocated site';root.rename(moved)
+        assert checker.check_portal(moved,with_v3=True)==checked
+        assert _b4c_disk(moved/rid)==after
+    assert native[1]()==[['--list']] and (native[4].read_bytes() if native[4].exists() else None)==trace
+
+
+def test_native_transport_b4c_publication_boundary(native, monkeypatch, tmp_path):
+    from tools import (run_store as rs, run_store_v3 as v3, run_catalog as cat,
+                       render_portal as portal, check_portal as checker)
+    import test_portal_v7_publication as witness
+    pub, root = _b4a_actual(native, monkeypatch, tmp_path, 'disabled', run_id='b4c-boundary')
+    rid=pub.manifest['run_id']; run=root/rid; core=_b4c_disk(run)
+    cat.build_catalog(root,with_v3=True); stable=_b4c_catalog_bytes(root); hit=[]
+    original=rs._write
+    def interrupt(fd,name,raw,device,**kw):
+        if name==portal._RECEIPT:
+            hit.append(name); raise rs.StoreError('STORE_IO')
+        return original(fd,name,raw,device,**kw)
+    with monkeypatch.context() as mp:
+        mp.setattr(rs,'_write',interrupt)
+        with pytest.raises(rs.StoreError,match='STORE_IO'):portal.render_run(root,rid,with_portal_v7=True)
+    assert hit==[portal._RECEIPT] and not (run/'index.html').exists()
+    assert (run/'portal.css').is_file() and _b4c_catalog_bytes(root)==stable
+    partial=_b4c_disk(run); assert all(partial[k]==v for k,v in core.items())
+    with rs.RunStore(root) as s:assert s.open_v3(rid)==pub
+    cat.build_catalog(root,with_v3=True)
+    assert (_b4c_row(root,rid)['publication_status'],_b4c_row(root,rid)['portal_status'],_b4c_row(root,rid)['href'])==('PUBLISHED','INVALID',None)
+    portal.render_run(root,rid,with_portal_v7=True)
+    assert all(_b4c_disk(run)[k]==v for k,v in partial.items())
+    cat.build_catalog(root,with_v3=True); assert checker.check_portal(root,with_v3=True)['checked_runs']==1
+    witness.verify_receipt(run,pub)
+    complete=_b4c_disk(run); stable=_b4c_catalog_bytes(root)
+    portal.render_run(root,rid,with_portal_v7=True)
+    assert _b4c_disk(run)==complete and _b4c_catalog_bytes(root)==stable
+    expected=_b4c_charge_sizes(pub,run)
+    with rs.RunStore(root) as s,s._locked_v3_run(rid,shared=True) as (fd,lock,check):
+        charges=[]; actual,binding=v3._read_bound(s,rid,fd,lock,check,admission=charges.append)
+        assert actual==pub and sorted(charges)==expected
+        binding.recheck(s,fd,lock,check,check_derived=True); assert sorted(charges)==expected
+    with monkeypatch.context() as mp:
+        mp.setattr(cat,'MAX_ADMITTED',sum(expected));cat.build_catalog(root,with_v3=True)
+        assert checker.check_portal(root,with_v3=True)['checked_runs']==1
+        mp.setattr(cat,'MAX_ADMITTED',sum(expected)-1)
+        mp.setattr(v3.Writer,'_replay',lambda *a,**k:pytest.fail('capacity failure replayed core'))
+        with pytest.raises(rs.StoreError,match='CATALOG_CAPACITY'):cat.build_catalog(root,with_v3=True)
+        with pytest.raises(rs.StoreError,match='CATALOG_CAPACITY'):checker.check_portal(root,with_v3=True)
+        assert _b4c_catalog_bytes(root)==stable
+    with monkeypatch.context() as mp:
+        css=run/'portal.css'; limit=css.stat().st_size
+        mp.setattr(portal,'_MAX_CSS',limit);cat.build_catalog(root,with_v3=True)
+        mp.setattr(portal,'_MAX_CSS',limit-1)
+        mp.setattr(v3.Writer,'_replay',lambda *a,**k:pytest.fail('derived capacity failure replayed core'))
+        with pytest.raises(rs.StoreError,match='CATALOG_CAPACITY'):cat.build_catalog(root,with_v3=True)
+        assert _b4c_catalog_bytes(root)==stable
+    # A same-shape edit must not gain content authority through Store admission.
+    page=run/portal._V7_GENERATION/'search.html';raw=page.read_bytes()
+    with rs.RunStore(root) as s,s._locked_v3_run(rid,shared=True) as (fd,lock,check):
+        actual,binding=v3._read_bound(s,rid,fd,lock,check)
+        page.write_bytes(raw+b' ')
+        with pytest.raises(rs.StoreError,match='ARTIFACT_CHANGED'):binding.recheck(s,fd,lock,check,check_derived=True)
+    with pytest.raises(rs.StoreError):checker.check_portal(root,with_v3=True)
+    with rs.RunStore(root) as s:assert s.open_v3(rid)==pub
+    cat.build_catalog(root,with_v3=True)
+    row=_b4c_row(root,rid);assert (row['publication_status'],row['portal_status'],row['href'])==('PUBLISHED','INVALID',None)
+    altered=_b4c_disk(run)
+    with pytest.raises(rs.StoreError):portal.render_run(root,rid,with_portal_v7=True)
+    assert _b4c_disk(run)==altered
+    page.write_bytes(raw)  # test-only restoration, never product repair
+    cat.build_catalog(root,with_v3=True)
+    # Fixed derived shape is mandatory; a stable index with missing files is unsafe.
+    gen=page.parent;foreign=gen/'foreign.html'
+    for fault in ('foreign','unsafe-mode','empty','missing','core'):
+        if fault=='foreign':witness.write(foreign,b'foreign')
+        elif fault=='unsafe-mode':page.chmod(0o644)
+        elif fault=='empty':page.write_bytes(b'')
+        elif fault=='missing':page.unlink()
+        else:(run/'evidence.json').write_bytes(b'{}')
+        with pytest.raises(rs.StoreError):checker.check_portal(root,with_v3=True)
+        with rs.RunStore(root) as s:
+            with pytest.raises(rs.StoreError):s.open_v3(rid)
+        cat.build_catalog(root,with_v3=True)
+        row=_b4c_row(root,rid);assert (row['publication_status'],row['portal_status'],row['href'])==('INVALID','NOT_VERIFIED',None)
+        if fault=='foreign':foreign.unlink()
+        elif fault=='unsafe-mode':page.chmod(0o600)
+        elif fault in ('empty','missing'):witness.write(page,raw)
+        else:(run/'evidence.json').write_bytes(pub.artifacts['evidence.json'])
+        cat.build_catalog(root,with_v3=True)
+    assert _b4c_disk(run)==complete and checker.check_portal(root,with_v3=True)['checked_runs']==1
+
+
+def test_native_transport_b4c_history_two_digests(native,monkeypatch,tmp_path):
+    from tools import run_store as rs,run_catalog as cat
+    from contextlib import ExitStack
+    import test_portal_v7_publication as witness
+    pub,root=_b4a_actual(native,monkeypatch,tmp_path,'disabled',run_id='b4c-history')
+    rid=pub.manifest['run_id'];run=root/rid
+    cat.build_catalog(root,with_v3=True);prior=_b4c_row(root,rid)
+    assert prior['run_kind']=='NATIVE_SCAN' and prior['publication_status']=='PUBLISHED' and prior['href'] is None
+    original={n:(run/n).read_bytes() for n in ('run_manifest.json','prepared.json','journal.json')}
+    for fault in ('missing','invalid','busy','half-json','half-html','removed'):
+        # Reset each admitted history using actual explicit validation.
+        cat.build_catalog(root,with_v3=True); saved={n:(root/n).read_bytes() for n in (cat.JSON,cat.HTML)}
+        if fault=='removed':run.rename(tmp_path/'detached-history')
+        else:
+            if fault=='invalid':witness.write(run/'run_manifest.json',b'{}')
+            else:(run/'run_manifest.json').unlink()
+            if fault.startswith('half-'):(root/(cat.JSON if fault=='half-json' else cat.HTML)).unlink()
+        before=_b4c_catalog_bytes(root)
+        with ExitStack() as stack:
+            if fault=='busy':
+                s=stack.enter_context(rs.RunStore(root));stack.enter_context(s._locked_v3_run(rid,shared=False))
+            with pytest.raises(rs.StoreError,match='^CATALOG_V3_OPT_IN_REQUIRED$'):
+                cat.build_catalog(root,recover=fault.startswith('half-'))
+            assert _b4c_catalog_bytes(root)==before
+            cat.build_catalog(root,recover=fault.startswith('half-'),with_v3=True)
+            if fault!='removed':
+                row=_b4c_row(root,rid)
+                assert row['publication_status']==('INVALID' if fault=='invalid' else 'BUSY' if fault=='busy' else 'UNPUBLISHED_OR_INCOMPLETE')
+                assert row['href'] is None
+        if fault=='removed':(tmp_path/'detached-history').rename(run)
+        else:witness.write(run/'run_manifest.json',original['run_manifest.json'])
+    # Both historical digests remain protected across an interrupted pair switch.
+    cat.build_catalog(root,with_v3=True); prior=_b4c_row(root,rid)
+    run.rename(tmp_path/'prior-v3');old=_b4c_old_native(root,rid)
+    replace=cat._replace_slot
+    def interrupt(fd,device,name,old,raw):
+        if name==cat.HTML:raise rs.StoreError('STORE_IO')
+        return replace(fd,device,name,old,raw)
+    with monkeypatch.context() as mp:
+        mp.setattr(cat,'_replace_slot',interrupt)
+        with pytest.raises(rs.StoreError,match='STORE_IO'):cat.build_catalog(root,with_v3=True)
+    current=_b4c_row(root,rid);assert current['publication_status']=='PUBLISHED' and current['manifest_sha256']!=prior['manifest_sha256']
+    before=_b4c_catalog_bytes(root);damaged=_b4c_disk(run)
+    with pytest.raises(rs.StoreError,match='^CATALOG_V3_OPT_IN_REQUIRED$'):cat.build_catalog(root,recover=True)
+    assert _b4c_catalog_bytes(root)==before and _b4c_disk(run)==damaged
+    cat.build_catalog(root,recover=True,with_v3=True);cat.build_catalog(root)
+    assert _b4c_row(root,rid)==current and _b4c_disk(run)==damaged
+    # Exact old Native proof remains sufficient when a marker is absent and
+    # its original sealed plan identifies the same admitted digest.
+    (run/'run_manifest.json').unlink();cat.build_catalog(root)
+    assert _b4c_row(root,rid)['publication_status']=='UNPUBLISHED_OR_INCOMPLETE'
+    # Re-admit the old snapshot, then lose both historical witnesses.
+    with rs.RunStore(root) as s:assert s.recover(rid)==old
+    cat.build_catalog(root);(run/'run_manifest.json').unlink();(run/'prepared.json').unlink()
+    before=_b4c_catalog_bytes(root)
+    with pytest.raises(rs.StoreError,match='^CATALOG_V3_OPT_IN_REQUIRED$'):cat.build_catalog(root)
+    assert _b4c_catalog_bytes(root)==before
+    cat.build_catalog(root,with_v3=True);assert _b4c_row(root,rid)['href'] is None
+
+
+def test_native_transport_b4c_context_rejections(native,monkeypatch,tmp_path):
+    from tools import (run_store as rs,run_store_v3 as v3,render_portal as portal,
+                       portal_generation_c as assembler,portal_search as search,check_portal as checker)
+    from copy import deepcopy
+    pub,root=_b4a_actual(native,monkeypatch,tmp_path,'all',run_id='b4c-context')
+    before=_b4c_disk(root);original=deepcopy(pub)
+    fn=assembler._assemble_v3_buffers
+    for fault in ('foreign-state','source','prefix-refs','facts-refs','run-facts-path','missing','cert-digest'):
+        def inject(published):
+            state=fn(published);m=published.manifest
+            if fault=='foreign-state':return state._replace(published=deepcopy(published))
+            if fault=='source':m['source']['producer_id']='foreign'
+            if fault=='prefix-refs':
+                entry=next(r for r in m['artifacts'] if r['slot']==v3.NATIVE_PREFIX and r['evidence_ids'])
+                entry['evidence_ids']=[]
+            if fault=='facts-refs':
+                entry=next(r for r in m['artifacts'] if r['slot']==v3.NATIVE_HOST_FACTS)
+                entry['evidence_ids']=['e-'+'f'*64]
+            if fault=='run-facts-path':next(r for r in m['artifacts'] if r['kind']==v3.NATIVE_RUN_FACTS)['path']='foreign.json'
+            if fault=='missing':m['missing_artifacts'].append(dict(path='native-run-facts.json',reason_code='REQUIRED_ARTIFACT_MISSING'))
+            if fault=='cert-digest':next(iter(state.batch.asset_projection['occurrences'].values()))['detail_sha256']='f'*64
+            return state
+        with monkeypatch.context() as mp:
+            mp.setattr(assembler,'_assemble_v3_buffers',inject)
+            with pytest.raises(rs.StoreError,match='^PORTAL_PAYLOAD_INVALID$'):assembler._assemble_v3_render_payload(deepcopy(pub))
+    state=fn(pub);ctx=portal._V3RenderContext(pub,state)
+    for foreign in (None,{},ctx):
+        with pytest.raises(rs.StoreError,match='^PORTAL_PAYLOAD_INVALID$'):
+            search._render_search_page(pub,deepcopy(ctx.crypto),ctx.assets,ctx.summary,page_limit=assembler._MAX_HTML,
+                html_limit=assembler._MAX_HTML_TOTAL,bundle_limit=assembler._MAX_BUNDLE,v3_context=foreign)
+    # A fixed legacy empty-table span is allowed only at the renderer's
+    # certificate/service page locations, not a general HTML attribute.
+    for version in ('portal-v5','portal-v6','portal-v7'):
+        checker._Page(b'<td colspan="3">none</td>',f'run/{version}/certificates.html')
+    for raw,path in ((b'<td colspan="4">x</td>','run/portal-v7/certificates.html'),
+                     (b'<a colspan="3">x</a>','run/portal-v7/certificates.html'),
+                     (b'<td colspan="3">x</td>','run/portal-v7/coverage.html')):
+        with pytest.raises(rs.StoreError,match='PORTAL_HTML_UNSAFE'):checker._Page(raw,path)
+    assert _b4c_disk(root)==before and pub==original
+
+
+@pytest.mark.parametrize('boundary',['unprepared','prepared','stage'])
+def test_native_transport_b4c_strict_unpublished(native,monkeypatch,tmp_path,boundary):
+    from tools import run_store as rs,run_store_v3 as v3,scan_workflow as sw,render_portal as portal
+    rid='b4c-strict';root=tmp_path/'private-store';run=root/rid;injected=[]
+    def write(path):
+        path.write_bytes(portal._render_css());path.chmod(0o600);injected.append(path)
+    with monkeypatch.context() as mp:
+        if boundary=='unprepared':
+            original=v3.Writer._prepare_native
+            def before(w,result):
+                write(run/'portal.css');return original(w,result)
+            mp.setattr(v3.Writer,'_prepare_native',before)
+        else:
+            original=v3.Writer._native_before_marker
+            def before(w,tx):
+                write((run/tx.stage if boundary=='stage' else run)/'portal.css')
+                return original(w,tx)
+            mp.setattr(v3.Writer,'_native_before_marker',before)
+        with pytest.raises(sw._WorkflowError) as exc:
+            _b4a_actual(native,mp,tmp_path,'disabled',run_id=rid)
+        assert exc.value.store_code=='UNINDEXED_ARTIFACT'
+    assert len(injected)==1 and not (run/'run_manifest.json').exists()
+    assert (run/'prepared.json').exists() is (boundary!='unprepared')
+    before=_b4c_disk(run)
+    with rs.RunStore(root) as s:
+        with pytest.raises(rs.StoreError):s.open_v3(rid)
+        with pytest.raises(rs.StoreError,match='UNINDEXED_ARTIFACT'):s.recover_v3(rid)
+        assert _b4c_disk(run)==before
+        injected[0].unlink()  # test removes the deliberately foreign file
+        recovered=s.recover_v3(rid)
+        assert s.open_v3(rid)==recovered
+        assert recovered.manifest['recovery'] is (boundary=='unprepared')
+        with pytest.raises(rs.StoreError,match='ALREADY_PUBLISHED'):s.recover_v3(rid)
+    assert all(_b4c_disk(run)[n]==digest for n,digest in before.items() if n.startswith('checkpoints/'))
+    assert native[1]()==[['--list']]
