@@ -967,10 +967,52 @@ class Handoff:
         return clean
 
 
-def host_record(run_id, target, state='ERROR', reason='NO_VALID_RESULT'):
-    return dict(host_id=evidence.host_id(None, target, run_id=run_id, identity_key=target),
-                target_id=target, identity_scope='RUN_SCOPED', host_state=state, reason_code=reason,
-                inventory_authority_id=None, identity_key=target)
+def host_record(run_id, target, state='ERROR', reason='NO_VALID_RESULT', *, inventory_authority_id=None):
+    key = target if inventory_authority_id is None else None
+    return dict(host_id=evidence.host_id(inventory_authority_id, target, run_id=run_id, identity_key=key),
+                target_id=target, identity_scope='RUN_SCOPED' if inventory_authority_id is None else 'STABLE',
+                host_state=state, reason_code=reason, inventory_authority_id=inventory_authority_id, identity_key=key)
+
+
+_NATIVE_SCOPE = frozenset(('target_ids', 'flags', 'limits', 'profile'))
+
+
+def _native_scope_authority(scope):
+    require(type(scope) is dict and scope.keys() in (_NATIVE_SCOPE, _NATIVE_SCOPE | {'inventory_authority_id'}),
+            'INVALID_NATIVE_RESULT')
+    if 'inventory_authority_id' not in scope:
+        return None
+    authority = scope['inventory_authority_id']
+    evidence.REF.check(authority, '$identity.authority')
+    return authority
+
+
+class _NativeIdentity(NamedTuple):
+    """Private projection inputs, not an acquisition or persistence capability."""
+    run_id: str
+    target: str
+    authority: str | None
+    scope_sha: str
+
+
+def _native_identity(scope, run_id, target, scope_sha):
+    # Called only after the active session or offline replay/context has bound
+    # the frozen scope. Nothing in a snapshot or companion selects this policy.
+    authority = _native_scope_authority(scope)
+    require(target in scope['target_ids'] and hashlib.sha256(wire_bytes(scope)).hexdigest() == scope_sha,
+            'INVALID_NATIVE_RESULT')
+    return _NativeIdentity(run_id, target, authority, scope_sha)
+
+
+def _native_asset_stable(identity, run_id, host, source):
+    # Shared by generation and exact paired reconstruction. Public builders
+    # never receive this private identity argument, including with a Native label.
+    require(type(identity) is _NativeIdentity and identity.run_id == run_id and
+            host == host_record(run_id, identity.target, host['host_state'], host['reason_code'],
+                                inventory_authority_id=identity.authority) and
+            source['source_kind'] == 'NATIVE_COLLECTOR' and source['origin_ref'] == 'i2-native-a2',
+            'INVALID_NATIVE_RESULT')
+    return False
 
 
 def _document(run_id, started_at, hosts, source, state='PARTIAL', finished_at=None):
@@ -1152,7 +1194,7 @@ def _partition(producer, snapshot):
     return {s: CERT_FLAG for s in cert_assets.ROOTS}
 
 
-def _normalize(doc, host, producer, snapshot, source, observed_at, rules, flags, platform_snapshot):
+def _normalize(doc, host, producer, snapshot, source, observed_at, rules, flags, platform_snapshot, identity=None):
     hid = host['host_id']
     if producer == PLATFORM:
         value = platform.build_platform_evidence(doc, hid, source=source, observed_at=observed_at, snapshot=snapshot)
@@ -1164,11 +1206,15 @@ def _normalize(doc, host, producer, snapshot, source, observed_at, rules, flags,
                     snapshot=snapshot, rules=rules, platform_snapshot=platform_snapshot, requested=flags[POLICY_FLAG])
         return _append(doc, value), {k: value[k] for k in ('metadata', 'diagnostics')}
     if producer == SSH:
+        if identity is not None:
+            return ssh_posture._normalize_ssh(doc, hid, snapshot, source, observed_at, rules, identity=identity)
         return ssh_posture.normalize_ssh(doc, hid, snapshot, source, observed_at, rules)
     require(producer == CERT)
-    value = cert_assets.build_cert_assets(doc, hid, source=source, observed_at=observed_at, snapshot=snapshot['roots'],
+    builder = cert_assets._build_cert_assets if identity is not None else cert_assets.build_cert_assets
+    value = builder(doc, hid, source=source, observed_at=observed_at, snapshot=snapshot['roots'],
                     rules=rules, requested=flags[CERT_FLAG], platform_snapshot=platform_snapshot,
-                    system_python_available=snapshot['system_python_available'])
+                    system_python_available=snapshot['system_python_available'],
+                    **({'identity': identity} if identity is not None else {}))
     return _append(doc, value), value['details']
 
 
@@ -1326,30 +1372,32 @@ def _normalize_native_prefix(prefix, run_id, target, flags, started_at, rules, f
 def _normalize_records(envelope, run_id, target, flags, started_at, rules, *,
                        staged_openssl=False, staged_policy=False, staged_ssh=False, staged_cert=False,
                        native=None):
+    identity = None
     if native is not None:
         from tools import native_transport
-        native_transport._require_native_projection(native[0], run_id, target, flags,
+        scope = native_transport._require_native_projection(native[0], run_id, target, flags,
                                                      started_at, rules, native[1])
+        identity = _native_identity(scope, run_id, target, native[1]['scope_sha256'])
         require(envelope == _native_prefix_envelope(native[0], run_id, target, flags)
                 and staged_openssl == any(flags[f] for f in (PACKAGES, SSL))
                 and staged_policy == flags[POLICY_FLAG]
                 and staged_ssh == any(flags[f] for f in (SSHD, KEYS)) and staged_cert == flags[CERT_FLAG])
     return _project_records(envelope, run_id, target, flags, started_at, rules,
         staged_openssl=staged_openssl, staged_policy=staged_policy,
-        staged_ssh=staged_ssh, staged_cert=staged_cert, native=native)
+        staged_ssh=staged_ssh, staged_cert=staged_cert, native=native, identity=identity)
 
 
-def _normalize_offline_native_prefix(prefix, run_id, target, flags, started_at, rules, facts):
+def _normalize_offline_native_prefix(prefix, run_id, target, flags, started_at, rules, facts, *, scope):
     """Fixed consistency-only projection, without live or writer authority."""
     envelope = _native_prefix_envelope(prefix, run_id, target, flags)
     return _project_records(envelope, run_id, target, flags, started_at, rules,
         staged_openssl=any(flags[f] for f in (PACKAGES, SSL)), staged_policy=flags[POLICY_FLAG],
         staged_ssh=any(flags[f] for f in (SSHD, KEYS)), staged_cert=flags[CERT_FLAG],
-        native=(prefix, facts))
+        native=(prefix, facts), identity=_native_identity(scope, run_id, target, facts['scope_sha256']))
 
 
 def _project_records(envelope, run_id, target, flags, started_at, rules, *,
-                     staged_openssl, staged_policy, staged_ssh, staged_cert, native):
+                     staged_openssl, staged_policy, staged_ssh, staged_cert, native, identity=None):
     # Shared pure core. Authority checks stay in _normalize_records and
     # _normalize_native_prefix; only the fixed offline route bypasses them
     # for consistency verification, never for acquisition or persistence.
@@ -1371,7 +1419,8 @@ def _project_records(envelope, run_id, target, flags, started_at, rules, *,
     require((native is not None or bool(required)) and connection in CONNECTIONS
             and type(records) is list and len(records) <= len(required))
     assessment.validate_rules(rules)
-    host = host_record(run_id, target)
+    require((native is None) == (identity is None), 'INVALID_NATIVE_RESULT')
+    host = host_record(run_id, target, inventory_authority_id=identity.authority if identity is not None else None)
     if native is None:
         doc = document(run_id, started_at, [host])
     else:
@@ -1429,7 +1478,8 @@ def _project_records(envelope, run_id, target, flags, started_at, rules, *,
             source = (_source(producer, snapshot) if native is None else dict(
                 source_kind='NATIVE_COLLECTOR', producer_id=producer, producer_version=VERSIONS[producer],
                 origin_ref='i2-native-a2', input_sha256=hashlib.sha256(wire_bytes(snapshot)).hexdigest()))
-            doc, detail = _normalize(doc, host, producer, snapshot, source, observed_at, rules, flags, platform_snapshot)
+            doc, detail = _normalize(doc, host, producer, snapshot, source, observed_at, rules, flags, platform_snapshot,
+                                     *(() if identity is None else (identity,)))
             by_flag = _bind(doc, producer, host, snapshot, source, observed_at, detail)
             companions[producer] = detail
             if producer == PLATFORM:
@@ -1478,13 +1528,13 @@ def validate_bindings(manifest, doc, companions, projections):
     return _bind_validated(manifest, doc, companions, projections)
 
 
-def _validate_v3_bindings(manifest, doc, companions, projections):
+def _validate_v3_bindings(manifest, doc, companions, projections, *, native_scope=None):
     """Fixed private Store V3 path; never selected by a wire field or caller cap."""
     evidence._validate_v3_raw(doc)
-    return _bind_validated(manifest, doc, companions, projections)
+    return _bind_validated(manifest, doc, companions, projections, native_scope=native_scope)
 
 
-def _bind_validated(manifest, doc, companions, projections):
+def _bind_validated(manifest, doc, companions, projections, *, native_scope=None):
     require(doc['schema_version'] == '1.1.0' and doc['run']['run_state'] == manifest['run_state']
             and not doc['claims'] and not doc['findings'])
     rid = doc['run']['run_id']
@@ -1492,10 +1542,16 @@ def _bind_validated(manifest, doc, companions, projections):
     require(len(hosts) == len(doc['hosts']) == len(manifest['target_ids'])
             and set(hosts) == set(manifest['target_ids']) and set(companions) == set(projections)
             and set(projections) <= set(hosts))
+    authority = None
+    if native_scope is not None:
+        authority = _native_scope_authority(native_scope)
+        require(doc['run']['source'] == evidence._native_v3_source() and
+                manifest['target_ids'] == native_scope['target_ids'])
     expected_rows = {k: [] for k in ('collections', 'assets', 'evidence')}
     for row in manifest['hosts']:
         n = row['target_id']
-        require(hosts[n] == host_record(rid, n, row['host_state'], row['reason_code']))
+        require(hosts[n] == host_record(rid, n, row['host_state'], row['reason_code'],
+                                        inventory_authority_id=authority))
         actual_outcomes = {r['collector_id']: r for r in [row['platform'], *row['collectors']]}
         actual = {k: v['collection_ids'] for k, v in actual_outcomes.items()}
         if n not in projections:
@@ -1504,7 +1560,8 @@ def _bind_validated(manifest, doc, companions, projections):
         p = projections[n]
         require(actual == {k: r['collection_ids'] for k, r in p.outcomes.items()}
                 and companions[n] == p.companions and p.document['run']['run_id'] == rid
-                and p.document['hosts'][0]['target_id'] == n, 'PRODUCER_REFERENCE_MISMATCH')
+                and p.document['hosts'][0]['target_id'] == n and
+                (native_scope is None or p.document['hosts'][0] == hosts[n]), 'PRODUCER_REFERENCE_MISMATCH')
         # Preserve full trusted outcomes, except the original lifecycle rule
         # downgrading provisional UNREACHABLE when cleanup/reap is unconfirmed.
         for flag, expected in p.outcomes.items():

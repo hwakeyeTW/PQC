@@ -364,3 +364,46 @@ Parent signal, timer and subreaper state is restored on exit. The original
 prepared/unprepared recovery, marker-last durability, capacities, schema,
 and public live denial remain in force; actual Controller/OL qualification
 and filesystem timing/durability remain formal release QA work.
+
+## ENTRY-ID: trusted Inventory identity and Native asset policy
+
+The exact private Native A2 context accepts the keyword-only optional
+`inventory_authority_id`. A non-null value must satisfy Evidence REF and is
+supplied by the trusted local invocation, never by Inventory variables,
+addresses, paths, environment, scope files or serialized reports. It selects
+an identity namespace, not authentication, authorization or acquisition.
+Only the actual B3 workflow may use a non-null namespace. The original
+four-field B1 scope is unchanged when absent; a valid non-null namespace
+adds one private field, bound by the original scope digest. Receipt, prefix,
+host facts and run facts wire shapes and lifecycle version are unchanged.
+
+Host IDs reuse ID-V1: a stable host is derived from the exact authority and
+target alias, with a null identity key; a run-scoped host is derived from the
+run ID and target alias, with a null authority. All hosts in a Native run
+have one authority or none. Synthetic V3 Store remains run-scoped. The exact
+active B3 session and frozen scope bind reservation and replay, including
+disabled, stopped, prepared and unprepared recovery hosts; offline replay
+supplies no live or writer grant. The original storage budget, marker-last
+publication and explicit recovery are unchanged.
+
+Native SSH public keys and certificates remain RUN_SCOPED even under a
+STABLE host. Their IDs include the run ID, host ID and existing identity
+key. The private Native projection inputs come from the active session or
+verified frozen scope. Generation and paired reconstruction use the same
+policy before producing evidence and companion hashes. Duplicate fingerprints
+within one host/run retain the original deduplication and back-references;
+identical fingerprints across hosts/runs do not imply identical asset IDs.
+Neither an arbitrary source label nor a companion field selects the policy.
+The existing public normalizer/validator APIs and their Synthetic STABLE
+asset behavior remain unchanged; no post-generation ID or hash rewriting.
+
+Manifest 1.1.0 retains its fields and version. The closed schema distinguishes
+Native stable or run-scoped host identity from Synthetic run-scoped identity;
+runtime also validates the single namespace, derived IDs, references and
+hashes. Existing RUN_SCOPED V3 archives remain readable without changing
+bytes; older readers may reject new STABLE reports. Native CBOM key proof
+uses the actual verified host identity and still requires RUN_SCOPED keys.
+The existing offline B4 consumer chain retains history opt-in and immutable
+publication. No public execute mode, new source grant or new schema version
+is introduced. Namespace administration and real Controller/OL, Inventory,
+SSH, capacity, durability and browser qualification remain release QA (#28).

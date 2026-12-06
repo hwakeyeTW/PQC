@@ -119,7 +119,36 @@ def _files(native):
 def _b1_scope(s):
     m.require(_native_pair(s), 'BATCH_CONTRACT')
     flags = {h['target_id']: _flags(s, h['host_id']) for h in s['hosts']}
-    return dict(target_ids=sorted(flags), flags=flags, limits=s['limits'], profile=s['profile'])
+    scope = dict(target_ids=sorted(flags), flags=flags, limits=s['limits'], profile=s['profile'])
+    authority = _host_authority(s)
+    m.require(all(h == bridge.host_record(s['run_id'], h['target_id'], 'NOT_ATTEMPTED', 'NOT_ATTEMPTED',
+                    inventory_authority_id=authority) for h in s['hosts']), 'HOST_IDENTITY')
+    if authority is not None:
+        scope['inventory_authority_id'] = authority
+    return scope
+
+
+def _host_authority(s):
+    # A validated Native scope has one namespace for the whole batch. Do
+    # not use an arbitrary document, source label or individual host as trust.
+    hs = s['hosts']
+    m.require(type(hs) is list and bool(hs) and
+              all(type(h) is dict and 'inventory_authority_id' in h for h in hs), 'HOST_IDENTITY')
+    authority = hs[0]['inventory_authority_id']
+    m.require(all(h['inventory_authority_id'] == authority for h in hs) and
+              (authority is None or _native_pair(s)), 'HOST_IDENTITY')
+    if authority is not None:
+        try:
+            evidence.REF.check(authority, '$identity.authority')
+        except evidence.EvidenceError:
+            raise m.StoreError('HOST_IDENTITY') from None
+    return authority
+
+
+def _native_expected_hosts(session):
+    authority = bridge._native_scope_authority(session.scope)
+    return [dict(target_id=n, identity_key=n if authority is None else None,
+                 inventory_authority_id=authority) for n in session.targets]
 
 
 def _required(s):
@@ -139,6 +168,7 @@ def _scope(s):
     _native_pair(s)
     m._rid(s['run_id']); _order(s['started_at'], s['reserved_at'])
     hs = s['hosts']; m.require(type(hs) is list and 1 <= len(hs) <= 10, 'HOST_LIMIT')
+    authority = _host_authority(s)
     targets = []
     for h in hs:
         m._keys(h, 'host_id target_id identity_scope inventory_authority_id identity_key host_state reason_code')
@@ -146,7 +176,8 @@ def _scope(s):
         m.require(type(target) is str and bridge.TARGET.fullmatch(target) and
                   api._scope.HOST.fullmatch(target) and target.lower() not in api._scope.RESERVED
                   and not api._scope.loopback(target), 'INVALID_TARGET')
-        m.require(h == bridge.host_record(s['run_id'], target, 'NOT_ATTEMPTED', 'NOT_ATTEMPTED'), 'HOST_IDENTITY')
+        m.require(h == bridge.host_record(s['run_id'], target, 'NOT_ATTEMPTED', 'NOT_ATTEMPTED',
+                                          inventory_authority_id=authority), 'HOST_IDENTITY')
         targets.append(target)
     ids = m._ids([h['host_id'] for h in hs], limit=10)
     m.require(len(set(targets)) == len(hs) and [h['host_id'] for h in hs] == sorted(ids), 'HOST_MANIFEST')
@@ -200,6 +231,12 @@ def _session_check(session, *, finished=False):
                   and type(session.ctx) is api._NativeCollectorA2Context and session.ctx._batch_used
                   and session.targets == tuple(session.ctx._targets), 'NATIVE_WRITER_AUTHORITY')
         session.check_frozen()
+        if 'inventory_authority_id' in session.scope:
+            from tools.scan_workflow import _NativeControl
+            control = session.workflow
+            m.require(type(control) is _NativeControl and control.ctx is session.ctx and
+                      control.session is session and control.pid == os.getpid(),
+                      'NATIVE_WRITER_AUTHORITY')
         m.require(session.scope == api._native_b1_scope(session.ctx, {
             n: session.ctx._decisions[n]['requested_flags'] for n in session.targets}), 'NATIVE_WRITER_AUTHORITY')
     except (api.Denied, bridge.BridgeError, AttributeError, KeyError, TypeError):
@@ -263,6 +300,9 @@ class _NativeStorageBudget:
 def _storage_authority(store, session):
     budget = getattr(session, '_native_storage_budget', None)
     lease = m._STORAGE_LEASE.get()
+    if 'inventory_authority_id' in session.scope:
+        m.require(type(budget) is _NativeStorageBudget and session.workflow.budget is budget,
+                  'NATIVE_WRITER_AUTHORITY')
     if budget is not None or lease is not None:
         m.require(type(budget) is _NativeStorageBudget and lease is budget
                   and budget.store is store and budget.session is session,
@@ -339,7 +379,7 @@ def begin_native(store, *, session):
     try:
         grant.check()
         return _begin(store, run_id=session.run_id,
-            expected_hosts=[dict(target_id=n, identity_key=n, inventory_authority_id=None) for n in session.targets],
+            expected_hosts=_native_expected_hosts(session),
             requested_flags=session.scope['flags'], limits=session.scope['limits'], profile=session.scope['profile'],
             producer_rules_raw=session.rules_raw, started_at=session.started_at, grant=grant)
     except BaseException:
@@ -362,8 +402,7 @@ def _begin(store, *, run_id, expected_hosts, requested_flags, limits, profile,
         m.require(run_id == session.run_id and started_at == session.started_at
                   and requested_flags == session.scope['flags'] and limits == session.scope['limits']
                   and profile == session.scope['profile'] and producer_rules_raw == session.rules_raw
-                  and expected_hosts == [dict(target_id=n, identity_key=n, inventory_authority_id=None)
-                                         for n in session.targets], 'NATIVE_WRITER_AUTHORITY')
+                  and expected_hosts == _native_expected_hosts(session), 'NATIVE_WRITER_AUTHORITY')
     store._check(); m._rid(run_id)
     meta = v2.rules_metadata(producer_rules_raw)
     # The trusted writer samples reservation time itself. The caller may
@@ -1359,7 +1398,8 @@ class Writer(m.RunWriter):
         # as the old binder. Unknown recovery hosts have no invented terminal.
         if not recovery:
             try:
-                bridge._validate_v3_bindings(batch, document, companions, projections)
+                bridge._validate_v3_bindings(batch, document, companions, projections,
+                                             native_scope=_b1_scope(s) if native else None)
             except evidence.V3CapacityError:
                 raise
             except (ValueError, KeyError, TypeError):
@@ -2125,10 +2165,15 @@ def manifest_schema_v3():
         if value in ('nginx_certs', 'tls_services'): defs['collector_flags']['properties'][value] = const(False)
     counts = fields['counts']['properties']
     for k in counts: counts[k] = {'type': 'integer', 'minimum': 0, 'maximum': 10}
-    host = defs['host']; host['properties'].update(identity_scope=const('RUN_SCOPED'), inventory_authority_id=const(None),
-        target_id=host['properties']['target_id']['anyOf'][0], identity_key=host['properties']['identity_key']['anyOf'][0],
+    host = defs['host']; host['properties'].update(
+        target_id=host['properties']['target_id']['anyOf'][0],
         dispatch_intent={'type': 'boolean'}, attempt_status={'enum': ['ATTEMPTED', 'NOT_ATTEMPTED', 'UNKNOWN']}, terminal=nullable(ref('v3_terminal')))
     add(host, dispatch_intent_at=nullable(timestamp), checkpoint_recorded_at=nullable(timestamp))
+    host['allOf'] = [{'if': {'properties': {'identity_scope': const('STABLE')}},
+        'then': {'properties': {'inventory_authority_id': evidence.REF.schema, 'identity_key': const(None)}},
+        'else': {'properties': {'inventory_authority_id': const(None),
+                                'identity_key': host['properties']['identity_key']['anyOf'][0]}}}]
+
     # Extend the existing terminal schema with the real long flag names and
     # producer-specific caps, rather than changing the V1 schema helper.
     from copy import deepcopy
@@ -2173,6 +2218,9 @@ def manifest_schema_v3():
         slots, files = _slots(native), _files(native); namespace = path_schema(files, slots)
         return {'properties': {
             'source': const(evidence._native_v3_source() if native else dict(v2.SOURCE)),
+            'hosts': {'anyOf': [{'items': {'properties': {'identity_scope': const(k)}}}
+                               for k in ('RUN_SCOPED', 'STABLE')]} if native else
+                     {'items': {'properties': {'identity_scope': const('RUN_SCOPED')}}},
             'requirements': {'properties': {'details': {'maxItems': 70 if native else 60,
                 'items': {'properties': {'slot': {'enum': list(slots)}}}}}},
             'artifacts': {'maxItems': 77 if native else 66, 'items': {'properties': {

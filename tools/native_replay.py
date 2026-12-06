@@ -34,7 +34,7 @@ def _same(value, expected):
 
 def _scope(run_id, scope, started_at, rules_raw):
     _require(type(run_id) is str and bridge.RUN.fullmatch(run_id))
-    bridge.shape(scope, _SCOPE)
+    bridge._native_scope_authority(scope)
     targets, flags, limits = scope['target_ids'], scope['flags'], scope['limits']
     bridge.shape(limits, _LIMITS)
     _require(type(targets) is list and 1 <= len(targets) <= 10
@@ -206,7 +206,7 @@ def _host(run_id, scope, started_at, rules, rules_sha, scope_sha, row, uuids):
     # Normalizers receive private copies of bounded input; never mutate or
     # return aliases of the archived projection/typed snapshots.
     projection = bridge._normalize_offline_native_prefix(copy.deepcopy(prefix), run_id, name,
-                                                          flags, started_at, rules, facts)
+                                                          flags, started_at, rules, facts, scope=scope)
     records = prefix['records']
     plan = bridge._native_a2_plan(flags)
     native._b1_validate_stages(facts['stages'], plan, records, uuids)

@@ -286,7 +286,7 @@ def unknown_algorithm(name, rules):
                 taxonomy_version=rules['taxonomy_version'])
 
 
-def _project(rid, host, snapshot, source, observed_at, rules):
+def _project(rid, host, snapshot, source, observed_at, rules, *, identity=None):
     validate_snapshot(snapshot)
     assessment.validate_rules(rules)
     mapping(source, {'source_kind', 'producer_id', 'producer_version', 'origin_ref', 'input_sha256'})
@@ -304,6 +304,9 @@ def _project(rid, host, snapshot, source, observed_at, rules):
     ev.STAMP.check(observed_at, '$ssh.observed_at')
     hid = host['host_id']
     stable = host['identity_scope'] == 'STABLE'
+    if identity is not None:
+        from tools.scan_collectors import _native_asset_stable
+        stable = _native_asset_stable(identity, rid, host, source)
     collections, evidence, records, assets, key_refs = [], [], [], {}, {}
     for slot in slots(snapshot):
         r = snapshot['slots'][slot]
@@ -390,20 +393,29 @@ def _project(rid, host, snapshot, source, observed_at, rules):
 
 def normalize_ssh(document, host_id, snapshot, source, observed_at, rules):
     """Return a new integrated Evidence document and mandatory private companion."""
+    return _normalize_ssh(document, host_id, snapshot, source, observed_at, rules)
+
+
+def _normalize_ssh(document, host_id, snapshot, source, observed_at, rules, *, identity=None):
     ev.validate_document(document)
     require(document['schema_version'] == '1.1.0', 'SCHEMA_VERSION')
     host = next((h for h in document['hosts'] if h['host_id'] == host_id), None)
     require(host is not None, 'SSH_HOST')
-    c, a, e, d = _project(document['run']['run_id'], host, snapshot, source, observed_at, rules)
+    c, a, e, d = _project(document['run']['run_id'], host, snapshot, source, observed_at, rules, identity=identity)
     result = {**document, 'collections': document['collections'] + c,
               'assets': document['assets'] + a, 'evidence': document['evidence'] + e}
     # Existing identical asset/collection IDs are a conflict until an explicit merger owns backrefs.
     ev.validate_document(result)
-    validate_details(result, d, rules)
+    _validate_details(result, d, rules, identity=identity)
     return result, d
 
 
 def validate_details(document, details, rules):
+    """Reconstruct and cross-check the closed companion against actual Evidence."""
+    return _validate_details(document, details, rules)
+
+
+def _validate_details(document, details, rules, *, identity=None):
     """Reconstruct and cross-check the closed companion against actual Evidence.
 
     A hash alone is insufficient: the typed projection, all IDs, records,
@@ -442,7 +454,7 @@ def validate_details(document, details, rules):
                 all(ref(x, 'e') for x in record['evidence_ids']))
         snapshot['slots'][slot] = {k: record[k] for k in ('state', 'reason', 'rc', 'gaps')} | {
             'rows': [x['row'] for x in observations]}
-    c, a, e, expected = _project(document['run']['run_id'], host, snapshot, details['source'], details['observed_at'], rules)
+    c, a, e, expected = _project(document['run']['run_id'], host, snapshot, details['source'], details['observed_at'], rules, identity=identity)
     detail_wire = canonical(details)
     require(len(detail_wire) <= 2097300 and detail_wire == canonical(expected), 'SSH_DETAIL_MISMATCH')
     by_cid = {row['collection_id'] for row in c}

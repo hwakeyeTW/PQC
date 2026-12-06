@@ -1967,10 +1967,24 @@ def _execute_native_collectors(ctx):
 
 class _NativeCollectorA2Context(_Context):
     """Fixed private five-producer context; not a CLI mode or source grant."""
-    __slots__ = ()
+    __slots__ = ('_inventory_authority_id', '_inventory_authority_pin')
 
-    def __init__(self, source, request):
+    def __init__(self, source, request, *, inventory_authority_id=None):
+        from tools import evidence
+        if inventory_authority_id is not None:
+            try:
+                evidence.REF.check(inventory_authority_id, '$identity.authority')
+            except evidence.EvidenceError:
+                raise Denied(2, 'INVALID_INVENTORY_AUTHORITY') from None
+        self._inventory_authority_id = self._inventory_authority_pin = inventory_authority_id
         self._initialize(source, request, native_transport=True)
+
+    def _identity_authority(self):
+        require(type(self) is _NativeCollectorA2Context and
+                self._inventory_authority_id == self._inventory_authority_pin and
+                type(self._inventory_authority_id) is type(self._inventory_authority_pin),
+                4, 'CONNECTION_CONTEXT_DRIFT')
+        return self._inventory_authority_pin
 
 
 def _execute_native_collectors_a2(ctx):
@@ -4169,10 +4183,14 @@ def _valid_v2_outcome(row, flag, requested, cap):
 
 def _native_b1_scope(ctx, flags):
     # This small value is frozen before dispatch, not derived from results.
-    return dict(target_ids=list(ctx._targets), flags=copy.deepcopy(flags),
+    scope = dict(target_ids=list(ctx._targets), flags=copy.deepcopy(flags),
         limits=dict(max_hosts=ctx._request['max_hosts'], forks=ctx._request['forks'],
                     serial=2, ssh_timeout_s=15, command_timeout_s=30),
         profile=ctx._request['profile'])
+    authority = ctx._identity_authority()
+    if authority is not None:
+        scope['inventory_authority_id'] = authority
+    return scope
 
 
 def _native_b1_host(name, flags, projection, facts):

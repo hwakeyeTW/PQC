@@ -685,6 +685,43 @@
     },
     "host": {
       "additionalProperties": false,
+      "allOf": [
+        {
+          "else": {
+            "properties": {
+              "identity_key": {
+                "maxLength": 512,
+                "minLength": 1,
+                "pattern": "^(?:[A-Za-z0-9_:][A-Za-z0-9_.:@+-]{0,511})$(?![\\s\\S])",
+                "type": "string"
+              },
+              "inventory_authority_id": {
+                "const": null
+              }
+            }
+          },
+          "if": {
+            "properties": {
+              "identity_scope": {
+                "const": "STABLE"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "identity_key": {
+                "const": null
+              },
+              "inventory_authority_id": {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127})$(?![\\s\\S])",
+                "type": "string"
+              }
+            }
+          }
+        }
+      ],
       "properties": {
         "attempt_status": {
           "enum": [
@@ -751,16 +788,37 @@
           "type": "string"
         },
         "identity_key": {
-          "maxLength": 512,
-          "minLength": 1,
-          "pattern": "^(?:[A-Za-z0-9_:][A-Za-z0-9_.:@+-]{0,511})$(?![\\s\\S])",
-          "type": "string"
+          "anyOf": [
+            {
+              "maxLength": 512,
+              "minLength": 1,
+              "pattern": "^(?:[A-Za-z0-9_:][A-Za-z0-9_.:@+-]{0,511})$(?![\\s\\S])",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "identity_scope": {
-          "const": "RUN_SCOPED"
+          "enum": [
+            "STABLE",
+            "RUN_SCOPED"
+          ],
+          "type": "string"
         },
         "inventory_authority_id": {
-          "const": null
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127})$(?![\\s\\S])",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "reason_code": {
           "maxLength": 96,
@@ -1575,6 +1633,15 @@
             },
             "maxItems": 66
           },
+          "hosts": {
+            "items": {
+              "properties": {
+                "identity_scope": {
+                  "const": "RUN_SCOPED"
+                }
+              }
+            }
+          },
           "missing_artifacts": {
             "items": {
               "properties": {
@@ -1669,6 +1736,28 @@
               }
             },
             "maxItems": 77
+          },
+          "hosts": {
+            "anyOf": [
+              {
+                "items": {
+                  "properties": {
+                    "identity_scope": {
+                      "const": "RUN_SCOPED"
+                    }
+                  }
+                }
+              },
+              {
+                "items": {
+                  "properties": {
+                    "identity_scope": {
+                      "const": "STABLE"
+                    }
+                  }
+                }
+              }
+            ]
           },
           "missing_artifacts": {
             "items": {
