@@ -35,6 +35,19 @@ class _WorkflowError(Exception):
         self.store_code, self.capacity_stage = store_code, capacity_stage
         self.batch_rc = batch_rc
         self.publication_unconfirmed = publication_unconfirmed
+        self.interrupted = self.late_interrupted = False
+        self.run_state = None
+
+
+class _CancellationDisposition:
+    """Private invocation-local signal observation, never a dispatch grant."""
+    def __init__(self):
+        self.interrupted = self.late_interrupted = self.finished = False
+
+    def observe(self):
+        self.interrupted = True
+        if self.finished:
+            self.late_interrupted = True
 
 
 def _identity(st):
@@ -331,13 +344,36 @@ def _execute_scan_workflow(ctx, store, producer_rules_raw):
 
 class _NativeControl:
     """Private B3 parent-owned lifecycle for the original B1 scheduler."""
-    def __init__(self, ctx, store):
+    def __init__(self, ctx, store, cancellation=None):
+        batch.require(cancellation is None or type(cancellation) is _CancellationDisposition,
+                      3, 'NATIVE_CONTEXT_UNVERIFIED')
+        self.cancellation = _CancellationDisposition() if cancellation is None else cancellation
         self.ctx, self.store, self.pid = ctx, store, os.getpid()
         self.session = self.writer = self.budget = self.owned_fds = None
         self.current = self.failure = self.batch_rc = None
         self.checkpointed = []
         self.deferring_interruption = True  # Reservation must precede even disabled seals.
         self.finalize_started = self.late_interrupted = False
+        self.run_state = None
+
+    def observe_cancel(self, session):
+        if session is not None and session.finished:
+            self.cancellation.finished = True
+            self.late_interrupted = True
+        self.cancellation.observe()
+
+    def disposition(self):
+        # Called after the original scheduler has completed all cleanup.
+        if (self.session is not None and self.session.run_interrupted) or self.batch_rc == 7:
+            self.cancellation.interrupted = True
+        if self.late_interrupted:
+            self.cancellation.interrupted = self.cancellation.late_interrupted = True
+        if self.failure is not None:
+            self.failure.interrupted = self.cancellation.interrupted
+            self.failure.late_interrupted = self.cancellation.late_interrupted
+            self.failure.batch_rc = self.batch_rc
+            self.failure.run_state = self.run_state
+            self.failure.publication_unconfirmed = self.finalize_started
 
     def reject(self, stage, reason, exc=None):
         code = exc.code if isinstance(exc, m.StoreError) else None
@@ -431,11 +467,17 @@ class _NativeControl:
         except Exception as exc:
             self.reject('DISPATCH', 'STORE_FD_IDENTITY', exc)
 
-    def publish(self, rc, result):
+    def finish_observed(self, rc):
         self.batch_rc = rc  # Only the genuine original finish establishes RC.
+        self.cancellation.finished = True
+        if rc == 7:
+            self.cancellation.interrupted = True
+
+    def publish(self, rc, result):
         try:
             m.require(self.healthy() and tuple(self.checkpointed) == self.session.targets
-                      and self.current is None and self.session.finished and not self.finalize_started,
+                      and self.current is None and self.session.finished and self.batch_rc == rc
+                      and not self.finalize_started,
                       'NATIVE_WRITER_AUTHORITY')
             mask = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
             try:
@@ -462,6 +504,7 @@ class _NativeControl:
             raise
         except Exception as exc:
             self.reject('FINALIZE', 'PUBLICATION_FAILED', exc)
+        self.run_state = result['manifest']['run_state']
         return _Result(rc, result['manifest'], published, self.late_interrupted)
 
     def close(self):
@@ -476,12 +519,12 @@ class _NativeControl:
                 self.reject('CLEANUP', 'STORE_CLOSE_UNCONFIRMED', exc)
 
 
-def _execute_native_scan_workflow(ctx, store):
+def _execute_native_scan_workflow(ctx, store, *, cancellation=None):
     """Private B3 only. The caller retains its exact pinned root Store."""
     from tools import native_transport as nt
     batch.require(type(ctx) is batch._NativeCollectorA2Context and not ctx._batch_used
                   and type(store) is m.RunStore, 3, 'NATIVE_CONTEXT_UNVERIFIED')
-    control = _NativeControl(ctx, store)
+    control = _NativeControl(ctx, store, cancellation)
     try:
         result = nt._run(ctx, a1=True, b1=True, workflow=control)
     except (batch.Denied, batch._Deadline):
@@ -490,6 +533,11 @@ def _execute_native_scan_workflow(ctx, store):
         control.reject('TERMINAL', 'TERMINAL_UNCONFIRMED')
     except _WorkflowError:
         raise
+    except KeyboardInterrupt:
+        control.observe_cancel(control.session)
+        control.reject('TERMINAL' if control.session is not None else 'PREFLIGHT', 'INTERRUPTED')
     except Exception as exc:
         control.reject('TERMINAL', 'TERMINAL_UNCONFIRMED', exc)
-    return result._replace(late_interrupted=control.late_interrupted)
+    finally:
+        control.disposition()
+    return result._replace(late_interrupted=control.cancellation.late_interrupted)

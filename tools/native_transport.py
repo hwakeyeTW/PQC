@@ -1225,6 +1225,10 @@ class _B1Session:
                 late = cancelled() or bool(signal.sigpending() & {signal.SIGINT, signal.SIGTERM})
                 if not late or interrupted:
                     self.finished = True
+                    if self.workflow is not None:
+                        # Bind disposition at the actual freeze, before the
+                        # return/admission handoff can observe a late signal.
+                        self.workflow.finish_observed(rc)
                     return rc, result
             finally:
                 signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -1830,24 +1834,61 @@ def _run(ctx, *, a1, b1=False, workflow=None):
     rows, stop, interrupted = [], None, False
     used_task_ids = set()
     libc, old = ctypes.CDLL(None, use_errno=True), ctypes.c_int()
-    _require(libc.prctl(37, ctypes.byref(old), 0, 0, 0) == 0 and libc.prctl(36, 1, 0, 0, 0) == 0)
     handlers = {}
     completed = False
-    session_token = _B1_ACTIVE.set(session) if session is not None else None
+    session_token = None
+    subreaper_changed = False
+    signals = (signal.SIGINT, signal.SIGTERM)
 
     def cancel(*_):
         nonlocal interrupted
-        if workflow is not None and session.finished:
-            workflow.late_interrupted = True
-            return
+        if workflow is not None:
+            workflow.observe_cancel(session)
+            if session.finished:
+                return
         interrupted = True
         if session is not None and (workflow is None or not workflow.deferring_interruption):
             session.run_interrupted = True
 
+    # Short protected transfer only: no Store I/O, worker or acquisition
+    # under this mask. The caller's non-raising invocation latch covers
+    # preflight and receives ownership back after native cleanup.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    setup_masked = True
     try:
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            handlers[sig] = signal.signal(sig, cancel)
+        signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+        _require(libc.prctl(37, ctypes.byref(old), 0, 0, 0) == 0)
+        for sig in signals:
+            previous = signal.getsignal(sig)
+            try:
+                signal.signal(sig, cancel)
+            finally:
+                if signal.getsignal(sig) is cancel:
+                    handlers[sig] = previous
+        _require(libc.prctl(36, 1, 0, 0, 0) == 0)
+        subreaper_changed = True
+        session_token = _B1_ACTIVE.set(session) if session is not None else None
+        if (signal.sigpending().intersection(signals) or
+                workflow is not None and workflow.cancellation.interrupted):
+            cancel()
+        setup_masked = False
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         if workflow is not None:
+            # Linearize admission with cancellation. A signal after this
+            # point may stop dispatch but cannot undo the admitted reserve.
+            admitted = False
+            admission_mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+            try:
+                # The final pending check is the admission point while
+                # signals are blocked. Later arrivals are post-admission.
+                admitted = (not interrupted and not workflow.cancellation.interrupted
+                            and not signal.sigpending().intersection(signals))
+                if not admitted:
+                    cancel()
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, admission_mask)
+            if not admitted:
+                workflow.reject('PREFLIGHT', 'INTERRUPTED')
             try:
                 workflow.reserve(session, horizon)
             finally:
@@ -1960,12 +2001,21 @@ def _run(ctx, *, a1, b1=False, workflow=None):
                 row['reason_code'] = 'NO_VALID_RESULT'
         completed = True
     finally:
-        # Cancellation is a run-level priority, not proof of remote/local
-        # cleanup. Keep observing it through the final controller cleanup.
+        # The same protected lifetime covers partial setup and cleanup. Never
+        # keep the setup mask across storage operations or worker execution.
+        cleanup_failed = False
         try:
-            if libc.prctl(36, old.value, 0, 0, 0) != 0:
+            if setup_masked:
+                # Finish/close are not admitted on a partial setup. Keep
+                # pending signals blocked until the short reverse transfer.
+                if signal.sigpending().intersection(signals):
+                    cancel()
+            if subreaper_changed and libc.prctl(36, old.value, 0, 0, 0) != 0:
                 batch._latch_remote_cleanup()
                 stop = 'CONTROLLER_CLEANUP_UNCONFIRMED'
+                cleanup_failed = True
+            if cleanup_failed and workflow is not None:
+                workflow.reject('CLEANUP', stop)
             if session is not None and len(session.sealed) == len(session.targets) and (
                     workflow is None or (completed and workflow.healthy())):
                 result = session.finish(stop, lambda: interrupted,
@@ -1977,10 +2027,39 @@ def _run(ctx, *, a1, b1=False, workflow=None):
                 if workflow is not None:
                     workflow.close()
             finally:
-                if session_token is not None:
-                    _B1_ACTIVE.reset(session_token)
-                for sig, previous in handlers.items():
-                    signal.signal(sig, previous)
+                # Short reverse handoff: try all restorations, even if one
+                # fails. Pending cancellation belongs to this invocation.
+                signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+                try:
+                    if session_token is not None:
+                        try:
+                            _B1_ACTIVE.reset(session_token)
+                        except Exception:
+                            cleanup_failed = True
+                    for sig, previous in handlers.items():
+                        try:
+                            signal.signal(sig, previous)
+                        except Exception:
+                            cleanup_failed = True
+                    # Drain only actual pending, blocked signals, not a
+                    # caller label. The restored CLI handler only latches.
+                    for sig in signals:
+                        if sig in signal.sigpending():
+                            signal.sigwait({sig})
+                            cancel()
+                finally:
+                    try:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+                    except KeyboardInterrupt:
+                        # An original raising caller may observe a signal at
+                        # the final unmask. Preserve the frozen disposition.
+                        cancel()
+                    except Exception:
+                        cleanup_failed = True
+                if cleanup_failed:
+                    if workflow is not None:
+                        workflow.reject('CLEANUP', 'CONTROLLER_CLEANUP_UNCONFIRMED')
+                    _require(False, 'CONTROLLER_CLEANUP_UNCONFIRMED')
     if session is not None:
         _require(result is not None, 'INVALID_NATIVE_RESULT')
         return result

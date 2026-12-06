@@ -1,4 +1,4 @@
-"""Controller-only scope/profile planner. No managed execution is implemented."""
+"""Controller-only scope planner and explicitly admitted native V2.0 scan."""
 import argparse
 import ctypes
 import importlib.util
@@ -83,7 +83,7 @@ class Once(argparse.Action):
         setattr(namespace, self.dest, True if self.nargs == 0 else values)
 
 
-def parse_cli(argv):
+def _parse_invocation(argv):
     parser = Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument('-i', required=True, action=Once)
     parser.add_argument('--scope-file', action=Once)
@@ -91,9 +91,20 @@ def parse_cli(argv):
     parser.add_argument('--host', action='append', default=[])
     parser.add_argument('--group', action='append', default=[])
     parser.add_argument('--plan-only', action=Once, nargs=0)
+    parser.add_argument('--execute', action=Once, nargs=0)
+    parser.add_argument('--report-root', action=Once)
+    parser.add_argument('--inventory-authority-id', action=Once)
     parser.add_argument('--forks', action=Once)
     args = parser.parse_args(argv)
-    require(args.plan_only is True, 2, 'LIVE_NOT_AVAILABLE')
+    require(args.plan_only or args.execute, 2, 'LIVE_NOT_AVAILABLE')
+    require(not (args.plan_only and args.execute), 2, 'INVALID_CLI')
+    if args.execute:
+        require(args.report_root is not None, 2, 'REPORT_ROOT_REQUIRED')
+        require(args.inventory_authority_id is None or re.fullmatch(
+            r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', args.inventory_authority_id),
+            2, 'INVALID_INVENTORY_AUTHORITY')
+    else:
+        require(args.report_root is None and args.inventory_authority_id is None, 2, 'INVALID_CLI')
     require(args.forks in (None, '1', '2'), 2, 'INVALID_FORKS')
     require(not (args.scope_file is not None and args.e is not None), 2, 'CONFLICTING_SCOPE')
     if args.e is not None:
@@ -103,7 +114,14 @@ def parse_cli(argv):
     raw = read_scope(args.scope_file) if args.scope_file is not None else {
         'pqc_scan_hosts': args.host, 'pqc_scan_groups': args.group,
     }
-    return args.i, parse_scope(raw, int(args.forks or '2'))
+    request = parse_scope(raw, int(args.forks or '2'))
+    require(not args.execute or request['profile'] != 'active', 2, 'ACTIVE_NOT_AVAILABLE_V2_0')
+    return args, request
+
+
+def parse_cli(argv):
+    args, request = _parse_invocation(argv)
+    return args.i, request
 
 
 class ScopeLoader(yaml.SafeLoader):
@@ -667,9 +685,339 @@ PUBLIC_FIELDS = ('scope_plan_version', 'plan_status', 'reason_code', 'plan_only'
                  'profile_decision_version', 'profile', 'profile_status', 'profile_decisions')
 
 
-def main(argv=None):
+# Execute's public diagnostics are closed. In particular, an arbitrary
+# uppercase exception string is not a reason or store code.
+_PREFLIGHT_CODES = frozenset('''
+ACTIVE_NOT_AVAILABLE_V2_0 ACTIVE_OPT_IN_REQUIRED ADAPTER_NOT_AVAILABLE BATCH_GUARD_DENIED
+BATCH_GUARD_TIMEOUT COMMAND_START_FAILED CONFLICTING_SCOPE CONNECTION_CONTEXT_DRIFT
+CONNECTION_POLICY_DENIED CONTROLLER_CLEANUP_UNCONFIRMED CONTROLLER_TIMEOUT DUPLICATE_INVENTORY_KEY
+DUPLICATE_OPTION DUPLICATE_SCOPE_KEY EMPTY_SCOPE ENDPOINT_INVALID HANDOFF_SIZE_LIMIT
+HOST_KEY_CHECKING_REQUIRED HOST_LIMIT_EXCEEDED INCONSISTENT_INVENTORY_HOSTS INTERRUPTED
+INVALID_ACTIVE_INTENT INVALID_ADAPTER_REGISTRY INVALID_ADAPTER_RESULT INVALID_BATCH_REQUEST
+INVALID_CLI INVALID_COLLECTOR_FLAG INVALID_EXTRA_VARS INVALID_FORKS INVALID_INVENTORY_AUTHORITY
+INVALID_INVENTORY_DIAGNOSTIC INVALID_INVENTORY_JSON INVALID_INVENTORY_STRUCTURE INVALID_MAX_HOSTS
+INVALID_NATIVE_RESULT INVALID_PROFILE INVALID_RUN_ID INVALID_SCOPE INVALID_SCOPE_FILE
+INVALID_SCOPE_KEY INVALID_TERMINAL_MANIFEST INVENTORY_CLEANUP_UNCONFIRMED INVENTORY_CONFIG_ERROR
+INVENTORY_CONFIG_MISSING INVENTORY_CONFIG_UNVERIFIED INVENTORY_CYCLE INVENTORY_OUTPUT_LIMIT
+INVENTORY_PARSE_FAILURE INVENTORY_PROCESS_CONTROL INVENTORY_PROVIDER_ERROR
+INVENTORY_RESIDUAL_PROCESS INVENTORY_SCOPE_CONFLICT INVENTORY_SOURCE_DRIFT INVENTORY_TIMEOUT
+INVENTORY_TOOL_ERROR INVENTORY_TOOL_MISSING LIVE_NOT_AVAILABLE LOCAL_OR_UNSAFE_CONNECTION
+LOCAL_TARGET NATIVE_CONTEXT_ERROR NATIVE_CONTEXT_UNVERIFIED NATIVE_MODULE_UNVERIFIED
+OPENSSH_EFFECTIVE_CONFIG_UNAVAILABLE ORPHAN_INVENTORY_GROUP PLATFORM_LEASE_UNAVAILABLE
+PRODUCER_ADAPTER_NOT_AVAILABLE PRODUCER_VALIDATION_TIMEOUT PROFILE_CONFLICT PROFILE_POLICY_ERROR
+PROFILE_RESOLVER_ERROR REMOTE_CLEANUP_UNCONFIRMED REPORT_ROOT_REQUIRED RESERVED_TARGET
+SCOPE_COMPLEXITY SCOPE_TOO_LARGE SSH_CONFIG_GLOB_ORDER_UNVERIFIED SSH_CONFIG_INCLUDE_UNVERIFIED
+SSH_CONFIG_LIMIT SSH_CONFIG_LIMIT_OR_CYCLE SSH_CONFIG_LIMIT_OR_DRIFT SSH_CONFIG_OS_LINK_UNQUALIFIED
+SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED SSH_CONFIG_SNAPSHOT_DRIFT SSH_CONFIG_SNAPSHOT_ERROR
+SSH_CONFIG_SNAPSHOT_UNAVAILABLE SSH_CONFIG_UNVERIFIED SSH_IMPLICIT_ROOT_UNQUALIFIED
+SSH_PROXY_CONFLICT SSSD_PROXY_UNQUALIFIED SSSD_PROXY_UNVERIFIED UNKNOWN_INVENTORY_DIAGNOSTIC
+TARGET_NOT_AUTHORIZED UNKNOWN_TARGET UNRESOLVED_CONNECTION UNSAFE_INVENTORY_SOURCE UNSAFE_SCOPE_YAML UNSAFE_TARGET_NAME
+UNSUPPORTED_PRODUCER UNSUPPORTED_SCOPE_FIELD UNSUPPORTED_SSH_EFFECTIVE_CONFIG
+UNSUPPORTED_SSH_EXECUTABLE UNSUPPORTED_SSH_OPTION
+'''.split())
+_STORE_CODES = frozenset('''
+ALREADY_EXISTS ALREADY_PUBLISHED ARTIFACT_CHANGED ARTIFACT_HASH ARTIFACT_SIZE ASSESSMENT_MISMATCH
+ATTEMPT_STATE BATCH_COLLECTORS BATCH_CONTRACT BATCH_COVERAGE BATCH_HOSTS BATCH_HOST_STATE BATCH_RC
+BATCH_RUN_REASON BATCH_RUN_STATE BATCH_SCOPE BATCH_TARGETS CFF_COUNTS CFF_EVIDENCE_HASH CFF_HOSTS
+CFF_PAIR CFF_PROJECTION_LIMIT CFF_PROJECTION_MISMATCH CHECKPOINT_MISMATCH CHECKPOINT_SIZE_LIMIT
+CHECKPOINT_TIME CORE_SIZE_LIMIT CORRUPT_CHECKPOINT DETAIL_COVERAGE DETAIL_STATE DIRECTORY_LIMIT
+DUPLICATE_ARTIFACT DUPLICATE_INTENT DUPLICATE_KEY DUPLICATE_REF DUPLICATE_SLOT DUPLICATE_TARGET
+DURABILITY_UNCONFIRMED EVIDENCE_SCOPE FORBIDDEN_FIELD FOREIGN_CHECKPOINT FOREIGN_COLLECTOR
+FOREIGN_HOST FOREIGN_REF FROZEN_HOST FROZEN_SCOPE_MISMATCH HANDOFF_SIZE_LIMIT HOST_COVERAGE
+HOST_IDENTITY HOST_LIMIT HOST_MANIFEST HOST_ORDER INCOMPLETE_PREPARED_ARTIFACT INCOMPLETE_RUN
+INVALID_CAPACITY_STAGE INVALID_DETAIL INVALID_DETAIL_REQUIREMENT INVALID_ENUM INVALID_EVIDENCE
+INVALID_ID INVALID_INTEGER INVALID_JSON INVALID_LEGACY_PROVENANCE INVALID_NATIVE_RESULT
+INVALID_PRODUCER_BINDING INVALID_PRODUCER_DETAIL INVALID_REASON INVALID_REFS INVALID_ROOT
+INVALID_RUN_ID INVALID_SHAPE INVALID_SLOT INVALID_SLOT_PATH INVALID_STAGE INVALID_STORE_DATA
+INVALID_TARGET INVALID_TERMINAL_MANIFEST INVALID_TYPE JSON_LIMIT LEGACY_ATTEMPT LEGACY_BATCH
+LEGACY_INPUT_HASH LEGACY_OUTCOME LEGACY_SCOPE LEGACY_SOURCE MANIFEST_IDENTITY MANIFEST_MISMATCH
+MISSING_ARTIFACT MISSING_ASSESSMENT_PAIR MISSING_BATCH MISSING_EVIDENCE MISSING_TERMINAL_CHECKPOINT
+NATIVE_BATCH_UNAVAILABLE NATIVE_CHECKPOINT_MISMATCH NATIVE_CHECKPOINT_ORDER NATIVE_INTENT_ORDER
+NATIVE_INTENT_REQUIRED NATIVE_RUN_FACTS_MISMATCH NATIVE_TASK_REUSE NATIVE_WRITER_AUTHORITY
+NONCANONICAL_EVIDENCE NONCANONICAL_MANIFEST NONCANONICAL_PRODUCER_DETAIL NO_EXECUTABLE_COLLECTORS
+PRODUCER_DETAIL_MISMATCH PRODUCER_HANDOFF_MISSING PRODUCER_OUTCOME_MISMATCH
+PRODUCER_REFERENCE_LIMIT PRODUCER_REFERENCE_MISMATCH PRODUCER_RULES_LIMIT PRODUCER_RULES_MISMATCH
+PRODUCER_RULES_MISSING PRODUCER_TIME_MISMATCH PRODUCER_V2_UNAVAILABLE PROFILE_FLAGS
+PUBLICATION_PREPARED RECOVERY_STAGE_LIMIT RECOVERY_STATE REQUIRED_ARTIFACT_MISSING
+REQUIRED_DETAIL_MISSING RUN_BUSY RUN_IDENTITY_CHANGED RUN_ID_COLLISION RUN_NOT_FOUND RUN_STATE
+SIZE_LIMIT SLOT_LIMIT SOURCE_KIND STORAGE_DEADLINE STORE_CLOSED STORE_CLOSE_UNCONFIRMED
+STORE_IDENTITY_CHANGED STORE_IO TERMINAL_EXISTS TERMINAL_MISMATCH UNINDEXED_ARTIFACT
+UNKNOWN_ATTEMPT UNPREPARED_CORE_ARTIFACT UNSAFE_ANCESTOR UNSAFE_DIRECTORY UNSAFE_FILE
+UNSUPPORTED_ATOMIC_PUBLISH UNSUPPORTED_CHECKPOINT_VERSION UNSUPPORTED_FILESYSTEM
+UNSUPPORTED_JOURNAL_VERSION UNSUPPORTED_LOCK UNSUPPORTED_MANIFEST_VERSION UNSUPPORTED_PLATFORM
+UNVERIFIED_PRODUCER_FORMAT V3_ADMISSION_CAPACITY V3_CAPACITY_LIMIT WRITER_CLOSED_OR_FAILED
+'''.split())
+
+_WORKFLOW_STAGES = frozenset(('PREFLIGHT', 'RESERVATION', 'DISPATCH_INTENT',
+    'DISPATCH', 'CHECKPOINT', 'FINALIZE', 'CLEANUP', 'TERMINAL'))
+_WORKFLOW_REASONS = frozenset(('INTERRUPTED', 'RESERVATION_FAILED', 'INTENT_FAILED',
+    'CHECKPOINT_FAILED', 'STORE_FD_IDENTITY', 'WORKER_IDENTITY_UNVERIFIED',
+    'PERSISTENCE_CANCELLED', 'PUBLICATION_FAILED', 'STORE_CLOSE_UNCONFIRMED',
+    'TERMINAL_UNCONFIRMED', 'STORAGE_DEADLINE', 'CONTROLLER_CLEANUP_UNCONFIRMED'))
+
+
+def _closed(value, choices, fallback=None):
+    return value if type(value) is str and value in choices else fallback
+
+
+class _InvocationSignals:
+    """Caller-owned, non-raising latch through preflight and root close.
+
+    The native workflow receives the explicit private disposition, not a
+    module-global flag (batch_execution loads another Scope module instance).
+    """
+    def __init__(self):
+        self.observed = self.committed = False
+        self.native = None
+
+    def observe(self, *_):
+        if not self.committed:
+            self.observed = True
+            if self.native is not None:
+                self.native.observe()
+
+    def attach(self, native):
+        self.native = native
+        if self.observed:
+            native.observe()
+
+    def check(self):
+        if self.observed:
+            raise _InvocationCancelled()
+
+
+class _InvocationCancelled(Exception):
+    pass
+
+
+def _execute_request(argv, out, latch):
+    """One trusted invocation. Only the original B3 owns durable transitions."""
+    import uuid
+    from contextlib import redirect_stdout, redirect_stderr
+    store, verified, entered = None, False, False
+    denied, deadlines, workflow_errors, store_errors = (Denied,), (), (), ()
+    code = 8
+    phase = 'PREFLIGHT'
+    env = {}
+    added_root = None
     try:
-        source, request = parse_cli(sys.argv[1:] if argv is None else argv)
+        args, request = _parse_invocation(argv)
+        latch.check()
+        request['run_id'] = request['run_id'] or 'native-' + uuid.uuid4().hex
+        out['run_id'] = request['run_id']
+        # Fixed installed source, including script -I -B from another CWD.
+        # Imports are lazy: Scope loading and plan-only never enter B3.
+        root = Path(__file__).resolve().parents[1]
+        if not sys.path or sys.path[0] != str(root):
+            added_root = str(root)
+            sys.path.insert(0, added_root)
+        env = {k: os.environ.get(k) for k in FATAL_ENV}
+        os.environ.update(FATAL_ENV)
+        with open(os.devnull, 'w', encoding='utf-8') as sink, redirect_stdout(sink), redirect_stderr(sink):
+            from tools import batch_execution as nb, run_store as rs, scan_workflow as sw
+            from tools import run_store_v3 as v3, evidence
+            require(all(Path(mod.__file__).resolve() == root/'tools'/name for mod, name in (
+                (nb, 'batch_execution.py'), (rs, 'run_store.py'), (sw, 'scan_workflow.py'),
+                (v3, 'run_store_v3.py'), (evidence, 'evidence.py'))), 3, 'NATIVE_CONTEXT_UNVERIFIED')
+            denied, deadlines, workflow_errors, store_errors = (Denied, nb.Denied), (nb._Deadline,), (sw._WorkflowError,), (rs.StoreError,)
+            latch.attach(sw._CancellationDisposition())
+            latch.check()
+            phase = 'ROOT_OPEN'
+            store = rs.RunStore(args.report_root)
+            latch.check()
+            phase = 'PREFLIGHT'
+            ctx = nb._NativeCollectorA2Context(args.i, request, inventory_authority_id=args.inventory_authority_id)
+            latch.check()
+            require(not any(ctx._decisions[n]['requested_flags'][f] for n in ctx._targets
+                for f in ('pqc_collect_nginx_certs', 'pqc_collect_tls_services')), 4, 'ADAPTER_NOT_AVAILABLE')
+            latch.check()
+            phase = 'TERMINAL'
+            entered = True
+            out['publication_state'] = 'NOT_PUBLISHED'
+            answer = sw._execute_native_scan_workflow(ctx, store, cancellation=latch.native)
+            # A returned but inconsistent result cannot prove publication.
+            out['publication_state'] = 'UNCONFIRMED'
+            if not (type(answer) is sw._Result and type(answer.published) is rs.PublishedRun
+                    and type(answer.batch_rc) is int and answer.batch_rc in (0, 5, 6, 7)):
+                raise ValueError('INVALID_RESULT')
+            manifest, batch = answer.published.manifest, answer.batch_manifest
+            if not (manifest['run_id'] == request['run_id'] and manifest['publication_state'] == 'PUBLISHED'
+                    and manifest['run_kind'] == 'NATIVE_SCAN' and manifest['source'] == evidence._native_v3_source()
+                    and manifest['batch_rc'] == answer.batch_rc and manifest['run_state'] == batch['run_state']
+                    and manifest['reason_code'] == batch['reason_code']
+                    and batch['run_state'] in ('COMPLETE', 'PARTIAL', 'ERROR') and batch['reason_code'] in nb._RUN_REASONS):
+                raise ValueError('INVALID_RESULT')
+            code = answer.batch_rc
+            out.update(batch_rc=code, run_state=batch['run_state'], reason_code=batch['reason_code'], stage=None)
+            verified = True
+    except denied as exc:
+        code = exc.code if type(exc.code) is int and exc.code in (2, 3, 4) else 3
+        out.update(stage='PREFLIGHT', reason_code=_closed(exc.reason, _PREFLIGHT_CODES, 'NATIVE_CONTEXT_ERROR'))
+    except deadlines:
+        code = 3
+        out.update(stage='PREFLIGHT', reason_code='CONTROLLER_TIMEOUT')
+    except workflow_errors as exc:
+        out.update(stage=_closed(exc.stage, _WORKFLOW_STAGES, 'TERMINAL'),
+            reason_code=_closed(exc.reason, _WORKFLOW_REASONS, 'TERMINAL_UNCONFIRMED'),
+            store_code=_closed(exc.store_code, _STORE_CODES),
+            capacity_stage=_closed(exc.capacity_stage, v3.STAGES),
+            batch_rc=exc.batch_rc if type(exc.batch_rc) is int and exc.batch_rc in (0, 5, 6, 7) else None,
+            run_state=_closed(exc.run_state, ('COMPLETE', 'PARTIAL', 'ERROR')),
+            publication_state='UNCONFIRMED' if exc.publication_unconfirmed else 'NOT_PUBLISHED')
+        code = 7 if exc.interrupted or exc.late_interrupted or exc.batch_rc == 7 or exc.reason == 'PERSISTENCE_CANCELLED' else 8
+    except store_errors as exc:
+        out.update(stage=phase, reason_code='ROOT_OPEN_FAILED' if phase == 'ROOT_OPEN' else 'TERMINAL_UNCONFIRMED',
+                   store_code=_closed(exc.code, _STORE_CODES))
+        if entered:
+            out['publication_state'] = 'UNCONFIRMED'
+    except _InvocationCancelled:
+        code = 7
+        out.update(stage=phase, reason_code='INTERRUPTED')
+    except KeyboardInterrupt:
+        latch.observe()
+        code = 7
+        out.update(stage=phase, reason_code='INTERRUPTED')
+        if entered:
+            out['publication_state'] = 'UNCONFIRMED'
+    except SystemExit as exc:
+        # argparse help retains the original informational exit.
+        if out['run_id'] is None and exc.code == 0:
+            raise
+        code = 3 if phase == 'PREFLIGHT' and not entered else 8
+        out.update(stage=phase, reason_code='NATIVE_CONTEXT_ERROR' if code == 3 else 'TERMINAL_UNCONFIRMED')
+        if entered:
+            out['publication_state'] = 'UNCONFIRMED'
+    except Exception:
+        # Last-resort safe failure, never a successful or partial publication.
+        code = 3 if phase == 'PREFLIGHT' and not entered else 8
+        out.update(stage=phase, reason_code='NATIVE_CONTEXT_ERROR' if code == 3 else
+            'ROOT_OPEN_FAILED' if phase == 'ROOT_OPEN' else 'TERMINAL_UNCONFIRMED')
+        if entered:
+            out['publication_state'] = 'UNCONFIRMED'
+    finally:
+        if store is not None:
+            try:
+                store.close()
+                if store._fd is not None:
+                    raise ValueError('ROOT_CLOSE_UNCONFIRMED')
+            except KeyboardInterrupt:
+                latch.observe()
+                code = 8
+                out.update(stage='ROOT_CLOSE', reason_code='ROOT_CLOSE_UNCONFIRMED')
+                verified = False
+            except Exception as exc:
+                code = 8
+                out.update(stage='ROOT_CLOSE', reason_code='ROOT_CLOSE_UNCONFIRMED',
+                    store_code=_closed(exc.code, _STORE_CODES) if isinstance(exc, store_errors) else None,
+                    capacity_stage=None)
+                verified = False
+            if verified:
+                out['publication_state'] = 'PUBLISHED'
+        for key, previous in env.items():
+            if previous is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous
+        if added_root is not None:
+            sys.path.remove(added_root)
+    return code
+
+
+def _execute_main(argv):
+    import threading
+    out = dict(execution_result_version=1, run_id=None, batch_rc=None, run_state=None,
+        reason_code='NATIVE_CONTEXT_ERROR', publication_state='NOT_STARTED',
+        publication_unconfirmed=False, interrupted=False, late_interrupted=False,
+        stage='PREFLIGHT', store_code=None, capacity_stage=None)
+    if (threading.current_thread() is not threading.main_thread() or threading.active_count() != 1
+            or signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0)):
+        print('NATIVE_CONTEXT_UNVERIFIED', file=sys.stderr)
+        return 3
+    signals = (signal.SIGINT, signal.SIGTERM)
+    latch = _InvocationSignals()
+    handlers = {}
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    restore_failed = False
+    code = 3
+    try:
+        if mask.intersection(signals):
+            print('NATIVE_CONTEXT_UNVERIFIED', file=sys.stderr)
+            return 3
+        try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+            handler = latch.observe
+            for sig in signals:
+                previous = signal.getsignal(sig)
+                try:
+                    signal.signal(sig, handler)
+                finally:
+                    if signal.getsignal(sig) is handler:
+                        handlers[sig] = previous
+        except KeyboardInterrupt:
+            latch.observe()
+            out['reason_code'] = 'INTERRUPTED'
+        except Exception:
+            # Partial caller setup is not execution authority. Keep the
+            # short mask until cleanup/commit; no Context or Store opened.
+            out['reason_code'] = 'NATIVE_CONTEXT_UNVERIFIED'
+        else:
+            if signal.sigpending().intersection(signals):
+                latch.observe()
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            code = _execute_request(argv, out, latch)
+        # Terminal result commit: all owned Store resources have had their
+        # one cleanup attempt. A later signal cannot mutate this result.
+        signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+        try:
+            if signal.sigpending().intersection(signals):
+                latch.observe()
+            out['late_interrupted'] = bool(latch.native and latch.native.late_interrupted)
+            out['interrupted'] = bool(latch.observed or latch.native and latch.native.interrupted
+                or code == 7 or out['batch_rc'] == 7)
+            if out['interrupted']:
+                code = 7
+            out['publication_unconfirmed'] = out['publication_state'] == 'UNCONFIRMED'
+            latch.committed = True
+            # Consume a pending signal before unmasking even if setup did
+            # not acquire the corresponding handler.
+            for sig in signals:
+                if sig in signal.sigpending() and sig not in mask:
+                    signal.sigwait({sig})
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        try:
+            if code in (2, 3, 4):
+                print(out['reason_code'], file=sys.stderr)
+            else:
+                print(json.dumps(out, sort_keys=True), flush=True)
+        except (OSError, ValueError, KeyboardInterrupt):
+            code = 7 if code == 7 else 8
+    finally:
+        # Retain the non-raising handler through output. The short final
+        # transfer restores only the handlers acquired by this invocation.
+        signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+        try:
+            for sig, previous in handlers.items():
+                try:
+                    signal.signal(sig, previous)
+                except Exception:
+                    restore_failed = True
+            for sig in signals:
+                if sig in signal.sigpending() and sig not in mask:
+                    signal.sigwait({sig})
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    # Never rewrite already committed stdout or repeat work after an output
+    # or final caller-handoff failure.
+    return 8 if restore_failed and code != 7 else code
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if '--execute' in argv:
+        return _execute_main(argv)
+    try:
+        source, request = parse_cli(argv)
         plan = build_plan(load_effective_inventory(source), request)
         print(json.dumps({k: plan[k] for k in PUBLIC_FIELDS}, sort_keys=True))
         return 0

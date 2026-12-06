@@ -7813,3 +7813,549 @@ def test_native_transport_entry_id_synthetic_stable_public(tmp_path):
     asset,=doc['assets'];assert doc['hosts'][0]['identity_scope']=='STABLE'
     assert asset['identity_scope']=='STABLE' and asset['asset_id']==evidence.asset_id(asset['host_id'],'public_key',asset['identity_key'])
     ssh.validate_details(doc,detail,fixture.RULES)
+
+
+# ENTRY-CLI R2: use actual Controller, native scheduler, Store and typed I/O.
+# Fault seams only schedule a local signal or fail an existing transition.
+_ENTRY_RESULT_KEYS = frozenset(('execution_result_version', 'run_id', 'batch_rc', 'run_state',
+    'reason_code', 'publication_state', 'publication_unconfirmed', 'interrupted',
+    'late_interrupted', 'stage', 'store_code', 'capacity_stage'))
+
+
+def _entry_cli_state():
+    import ctypes
+    import signal
+    from tools import native_transport as nt, run_store as rs
+    old = ctypes.c_int()
+    assert ctypes.CDLL(None, use_errno=True).prctl(37, ctypes.byref(old), 0, 0, 0) == 0
+    return (old.value, signal.pthread_sigmask(signal.SIG_BLOCK, ()),
+            tuple(signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)),
+            signal.getitimer(signal.ITIMER_REAL), nt._B1_ACTIVE.get(), nt._B1_PROJECTION.get(),
+            nt._B3_CREATED_WORKER.get(), rs._STORAGE_LEASE.get())
+
+
+def _entry_cli_fixture(native, monkeypatch, tmp_path, *, kind='key', rid='entry-cli',
+                       profile='baseline', authority=None, raw_update=None, host_update=None,
+                       provider_mode='inline', behavior='normal'):
+    from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
+    from tools import run_store as rs, run_store_v3 as v3
+    source, calls, request, cfg, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    enabled = () if kind == 'disabled' else (br.KEYS, br.CERT_FLAG) if kind == 'cert' else (
+        br.PACKAGES, br.SSL, br.POLICY_FLAG, br.SSHD, br.KEYS, br.CERT_FLAG) if kind == 'all' else (br.KEYS,)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True, **_a1_flags(*enabled))
+    hosts = {A: dict(common), B: dict(common)}
+    if host_update is not None:
+        host_update(hosts)
+    path = source(provider_mode, overrides=hosts, behavior=behavior)
+    raw = dict(pqc_scan_groups=['pqc_targets'], pqc_scan_profile=profile)
+    if rid is not None: raw['pqc_run_id'] = rid
+    if raw_update: raw.update(raw_update)
+    scope = tmp_path/'scope.json'; scope.write_text(json.dumps(raw))
+    root = tmp_path/'private-store'; root.mkdir(mode=0o700)
+    argv = ['-i', path, '--scope-file', str(scope), '--execute', '--report-root', str(root)]
+    if authority is not None: argv += ['--inventory-authority-id', authority]
+    def io(original, argv, in_data, *args, **kw):
+        producer, stage = _a1_packaged(in_data, nt, a2=True)
+        target = A if b'a-address.example.invalid' in argv else B
+        with marker.open('a') as stream:
+            stream.write(json.dumps([target, producer, stage])+'\n')
+        receipt = (_a1_receipt(nt, producer, stage, failure='ordinary')
+                   if kind == 'ordinary' and target == A and producer == br.PLATFORM and stage == 'metadata'
+                   else _a2_receipt(nt, producer, stage))
+        return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': stage}}, receipt=receipt)).encode(), b''
+    monkeypatch.setattr(nt, '_native_io', io)
+    roots, writers = [], []
+    init, reserve = rs.RunStore.__init__, rs.RunStore._begin_native_v3
+    def opened(store, *args, **kw):
+        init(store, *args, **kw)
+        roots.append((store, store._fd))
+    def reserved(store, **kw):
+        w = reserve(store, **kw)
+        writers.append((w, w._fd, w._lock))
+        return w
+    monkeypatch.setattr(rs.RunStore, '__init__', opened)
+    monkeypatch.setattr(rs.RunStore, '_begin_native_v3', reserved)
+    return argv, root, marker, calls, roots, writers
+
+
+def _entry_cli_invoke(fixture, capsys, *, argv=None, rc=None, script=False):
+    from tools import pqc_scan as cli
+    args, root, marker, calls, roots, writers = fixture
+    state = _entry_cli_state()
+    if script:
+        p = subprocess.run([sys.executable, '-I', '-B', str(ROOT/'tools/pqc_scan.py'), *(argv or args)],
+                           cwd=root.parent, capture_output=True, text=True, timeout=45)
+        code, stdout, stderr = p.returncode, p.stdout, p.stderr
+    else:
+        code = cli.main(argv or args)
+        stdout, stderr = capsys.readouterr()
+    assert _entry_cli_state() == state
+    for obj, fd in roots:
+        assert obj._fd is None
+        with pytest.raises(OSError) as error: os.fstat(fd)
+        assert error.value.errno == 9
+    for obj, fd, lock in writers:
+        assert obj._fd is None and obj._lock is None and obj._native_grant.revoked
+        for owned in (fd, lock):
+            with pytest.raises(OSError) as error: os.fstat(owned)
+            assert error.value.errno == 9
+    if rc is not None: assert code == rc, (code, stdout, stderr)
+    assert all(x not in stdout+stderr for x in (A, B, str(root), 'DUMMY_PRIVATE_SENTINEL',
+                                                'DUMMY_PRIVATE_CODE', 'fixture-authority', 'Traceback'))
+    if code in (2, 3, 4):
+        assert not stdout and len(stderr.splitlines()) == 1
+        return code, stderr.strip()
+    assert not stderr and len(stdout.splitlines()) == 1
+    result = json.loads(stdout)
+    assert result.keys() == _ENTRY_RESULT_KEYS and result['execution_result_version'] == 1
+    assert result['publication_unconfirmed'] is (result['publication_state'] == 'UNCONFIRMED')
+    assert result['interrupted'] is (code == 7)
+    return code, result
+
+
+def _entry_cli_signal_at(monkeypatch, fn, fragment, sig):
+    """Schedule a real signal at one original product line, not fake state."""
+    import inspect
+    import signal
+    lines, first = inspect.getsourcelines(fn)
+    indexes = [first+i for i, line in enumerate(lines) if fragment in line]
+    assert len(indexes) == 1, (fragment, indexes)
+    seen = []
+    def trace(frame, event, arg):
+        if frame.f_code is fn.__code__ and event == 'line' and frame.f_lineno == indexes[0] and not seen:
+            seen.append(sig)
+            os.kill(os.getpid(), sig)
+        return trace
+    return trace, seen
+
+
+@pytest.mark.parametrize('style', ['raise','latch'])
+@pytest.mark.parametrize('signame', ['SIGINT','SIGTERM'])
+def test_native_transport_entry_cli_signal_original_gap(native, monkeypatch, tmp_path, style, signame):
+    import signal
+    from tools import batch_execution as nb, native_transport as nt, scan_workflow as sw, run_store as rs
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path)
+    argv, root, marker, calls, roots, writers = f
+    from tools import pqc_scan as cli
+    args, request = cli._parse_invocation(argv)
+    ctx = nb._NativeCollectorA2Context(args.i, request)
+    sig = getattr(signal, signame)
+    previous = signal.getsignal(sig); caller_seen = []
+    def caller(*_):
+        caller_seen.append(sig)
+        if style == 'raise': raise KeyboardInterrupt
+    signal.signal(sig, caller)
+    state = _entry_cli_state()
+    trace, seen = _entry_cli_signal_at(monkeypatch, nt._run, 'if (signal.sigpending().intersection(signals)', sig)
+    try:
+        with rs.RunStore(root) as store:
+            sys.settrace(trace)
+            try:
+                with pytest.raises(sw._WorkflowError) as caught:
+                    sw._execute_native_scan_workflow(ctx, store)
+            finally: sys.settrace(None)
+            err = caught.value
+            assert err.interrupted and not err.late_interrupted and err.batch_rc is None
+            assert err.reason == 'INTERRUPTED' and not err.publication_unconfirmed
+            assert store._fd is not None
+        assert seen == [sig] and not caller_seen and _entry_cli_state() == state
+        assert not list(root.iterdir()) and not marker.exists() and not writers and calls() == [['--list']]
+    finally:
+        signal.signal(sig, previous)
+
+
+@pytest.mark.parametrize('point', ['handler-first', 'handler-second', 'setup-token', 'admission',
+                                   'partial-install', 'partial-install-cancel', 'provider-setup', 'mask-acquire'])
+def test_native_transport_entry_cli_signal_setup(native, monkeypatch, tmp_path, capsys, point):
+    import signal
+    from tools import native_transport as nt, batch_execution as nb
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path)
+    seen = []
+    if point.startswith('handler') or point.startswith('partial-install'):
+        original = signal.signal
+        def install(sig, handler):
+            is_native = getattr(handler, '__name__', '') == 'cancel' and getattr(handler, '__module__', '') == nt.__name__
+            if is_native and sig == signal.SIGTERM and point.startswith('partial-install'):
+                seen.append(sig)
+                if point.endswith('cancel'): os.kill(os.getpid(), sig)
+                raise RuntimeError('DUMMY_PRIVATE_SENTINEL')
+            old = original(sig, handler)
+            if is_native and ((point == 'handler-first' and sig == signal.SIGINT) or
+                              (point == 'handler-second' and sig == signal.SIGTERM)):
+                seen.append(sig); os.kill(os.getpid(), sig)
+            return old
+        monkeypatch.setattr(signal, 'signal', install)
+    else:
+        fn, fragment = (nb._scope.bounded_command, 'deadline = time.monotonic() + timeout') if point == 'provider-setup' else (
+            nt._run, 'admitted = (not interrupted' if point == 'admission' else
+            'setup_masked = True' if point == 'mask-acquire' else 'if (signal.sigpending().intersection(signals)')
+        trace, seen = _entry_cli_signal_at(monkeypatch, fn, fragment, signal.SIGTERM)
+        sys.settrace(trace)
+    try:
+        code, result = _entry_cli_invoke(f, capsys, rc=8 if point == 'partial-install' else 7)
+    finally: sys.settrace(None)
+    assert len(seen) == 1
+    assert result['batch_rc'] is None and result['run_state'] is None and not result['late_interrupted']
+    assert result['publication_state'] == ('NOT_STARTED' if point == 'provider-setup' else 'NOT_PUBLISHED')
+    assert not list(f[1].iterdir()) and not f[2].exists() and not f[5] and f[3]() == [['--list']]
+    if point.startswith('partial-install'): assert result['reason_code'] == 'TERMINAL_UNCONFIRMED'
+
+
+@pytest.mark.parametrize('kind,profile,expected,authority,auto', [
+    ('key','baseline',0,'fixture-authority',False), ('key','extended',0,None,True),
+    ('disabled','baseline',6,None,False), ('ordinary','baseline',5,None,False),
+    ('all','baseline',5,'fixture-authority',False)])
+def test_native_transport_entry_cli_actual(native, monkeypatch, tmp_path, capsys, kind, profile, expected, authority, auto):
+    from tools import run_store as rs, native_replay, native_transport as nt
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path, kind=kind, profile=profile,
+                           authority=authority, rid=None if auto else 'entry-cli')
+    captured = []
+    finish = nt._B1Session.finish
+    def finished(session, *args):
+        result = finish(session, *args); captured.append(result); return result
+    monkeypatch.setattr(nt._B1Session, 'finish', finished)
+    code, result = _entry_cli_invoke(f, capsys, rc=expected)
+    rid = result['run_id']
+    assert (rid.startswith('native-') and len(rid)==39) if auto else rid=='entry-cli'
+    assert result['batch_rc']==expected and result['publication_state']=='PUBLISHED'
+    assert result['stage'] is result['store_code'] is result['capacity_stage'] is None
+    assert len(f[4])==len(f[5])==len(captured)==1 and f[3]()==[['--list']]
+    with rs.RunStore(f[1]) as store:
+        pub=store.open_v3(rid)
+    assert pub.manifest['batch_rc']==expected and pub.manifest['run_state']==result['run_state']
+    assert pub.manifest['reason_code']==result['reason_code']
+    _entry_id_assert(pub, authority)
+    rc, actual = captured[0]
+    assert rc == expected
+    replayed = native_replay._replay_run(actual,rc,rules_raw=pub.artifacts['producer_rules.json'])
+    for name, projection in replayed.items():
+        row=next(x for x in actual['hosts'] if x['facts']['target_id']==name)
+        assert projection.document==row['evidence'] and projection.companions==row['companions']
+    assert not (f[1]/'run_catalog.json').exists() and not (f[1]/rid/'index.html').exists()
+    if expected==0:
+        stages=[json.loads(x) for x in f[2].read_text().splitlines()]
+        assert len(stages)==8 and {x[0] for x in stages}=={A,B}
+    elif kind=='disabled':assert not f[2].exists()
+
+
+def test_native_transport_entry_cli_actual_script_disabled(native, monkeypatch, tmp_path, capsys):
+    from tools import run_store as rs
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path, kind='disabled')
+    code, result = _entry_cli_invoke(f, capsys, rc=6, script=True)
+    assert result['publication_state']=='PUBLISHED' and f[3]()==[['--list']] and not f[2].exists()
+    with rs.RunStore(f[1]) as store:
+        assert store.open_v3(result['run_id']).manifest['batch_rc']==6
+
+
+@pytest.mark.parametrize('point', ['reserve-cancel','intent-cancel','pre-freeze','late-pre-admit',
+                                   'late-post-admit','intent-fail-cancel','checkpoint-fail',
+                                   'marker-fail','marker-fail-cancel','marker-after','capacity',
+                                   'writer-close','writer-close-cancel','root-close',
+                                   'root-close-cancel','root-close-fail-cancel','return-handoff',
+                                   'after-commit','output-failure'])
+def test_native_transport_entry_cli_signal_durable(native, monkeypatch, tmp_path, capsys, point):
+    import errno
+    import signal
+    import builtins
+    from tools import native_transport as nt, run_store as rs, run_store_v3 as v3
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path)
+    root, marker, run = f[1], f[2], f[1]/'entry-cli'
+    fault = OSError(errno.EIO, 'DUMMY_PRIVATE_SENTINEL')
+    signal_seen = []
+    def cancel():
+        signal_seen.append(True); os.kill(os.getpid(), signal.SIGTERM)
+    if point == 'reserve-cancel':
+        orig = rs.RunStore._begin_native_v3
+        def reserve(*a, **kw):
+            value=orig(*a, **kw); cancel(); return value
+        monkeypatch.setattr(rs.RunStore,'_begin_native_v3',reserve)
+    elif point in ('intent-cancel','intent-fail-cancel'):
+        orig = v3.Writer._native_dispatch_intent
+        def intent(w,name):
+            value=orig(w,name)
+            if name==A:
+                cancel()
+                if point.endswith('fail-cancel'): raise fault
+            return value
+        monkeypatch.setattr(v3.Writer,'_native_dispatch_intent',intent)
+    elif point == 'pre-freeze':
+        orig = nt._B1Session.finish
+        def finish(session,*a):
+            cancel(); return orig(session,*a)
+        monkeypatch.setattr(nt._B1Session,'finish',finish)
+    elif point == 'late-pre-admit':
+        orig = nt._B1Session.finish
+        def finish(session,*a):
+            value=orig(session,*a); cancel(); return value
+        monkeypatch.setattr(nt._B1Session,'finish',finish)
+    elif point == 'late-post-admit':
+        orig = v3.Writer._native_finalize
+        def finalize(*a):
+            cancel(); return orig(*a)
+        monkeypatch.setattr(v3.Writer,'_native_finalize',finalize)
+    elif point == 'checkpoint-fail':
+        orig = v3.Writer._native_record_host
+        def record(w,name):
+            value=orig(w,name)
+            if name==A: raise fault
+            return value
+        monkeypatch.setattr(v3.Writer,'_native_record_host',record)
+    elif point.startswith('marker-'):
+        orig = rs._write
+        def write(parent,name,raw,device,**kw):
+            if name=='run_manifest.json':
+                if point.endswith('cancel'):cancel()
+                if point=='marker-after':orig(parent,name,raw,device,**kw)
+                raise fault
+            return orig(parent,name,raw,device,**kw)
+        monkeypatch.setattr(rs,'_write',write)
+    elif point == 'capacity':
+        orig=v3.Writer._native_finalize
+        def finalize(w,result,rc):
+            with monkeypatch.context() as mp:
+                mp.setattr(v3,'RAW_BYTES',1)
+                return orig(w,result,rc)
+        monkeypatch.setattr(v3.Writer,'_native_finalize',finalize)
+    elif point.startswith('writer-close'):
+        orig = v3.Writer.close
+        def close(w):
+            orig(w)
+            if any(w is x[0] for x in f[5]):
+                if point.endswith('cancel'):cancel()
+                raise rs.StoreError('STORE_CLOSE_UNCONFIRMED')
+        monkeypatch.setattr(v3.Writer,'close',close)
+    elif point.startswith('root-close'):
+        orig = rs.RunStore.close
+        def close(s):
+            orig(s)
+            if any(s is x[0] for x in f[4]):
+                if point.endswith('cancel'):cancel()
+                if point!='root-close-cancel':raise rs.StoreError('STORE_CLOSE_UNCONFIRMED')
+        monkeypatch.setattr(rs.RunStore,'close',close)
+    elif point == 'return-handoff':
+        orig = signal.signal
+        def restore(sig,handler):
+            old=orig(sig,handler)
+            if sig==signal.SIGINT and getattr(old,'__module__','')==nt.__name__ and getattr(old,'__name__','')=='cancel':cancel()
+            return old
+        monkeypatch.setattr(signal,'signal',restore)
+    else:
+        orig=builtins.print
+        def printed(*args,**kw):
+            if args and isinstance(args[0],str) and '"execution_result_version"' in args[0]:
+                if point=='output-failure':raise fault
+                cancel()
+            return orig(*args,**kw)
+        monkeypatch.setattr(builtins,'print',printed)
+    if point=='output-failure':
+        from tools import pqc_scan as cli
+        state=_entry_cli_state(); assert cli.main(f[0])==8 and not capsys.readouterr().out
+        assert _entry_cli_state()==state and f[4][0][0]._fd is None and f[5][0][0]._fd is None
+        with rs.RunStore(root) as store: assert store.open_v3('entry-cli').manifest['batch_rc']==0
+        return
+    expected=0 if point=='after-commit' else 8 if point in ('checkpoint-fail','marker-fail','marker-after','capacity','writer-close','root-close') else 7
+    code, result = _entry_cli_invoke(f,capsys,rc=expected)
+    batch_rc = (7 if point in ('reserve-cancel','intent-cancel','pre-freeze') else None
+                if point in ('intent-fail-cancel','checkpoint-fail') else 0)
+    assert result['batch_rc']==batch_rc
+    pubstate=('NOT_PUBLISHED' if point in ('late-pre-admit','intent-fail-cancel','checkpoint-fail') else
+              'UNCONFIRMED' if point in ('marker-fail','marker-fail-cancel','marker-after','capacity','writer-close','writer-close-cancel','root-close','root-close-fail-cancel') else 'PUBLISHED')
+    assert result['publication_state']==pubstate
+    assert result['late_interrupted'] is (point in ('late-pre-admit','late-post-admit','marker-fail-cancel','writer-close-cancel','root-close-cancel','root-close-fail-cancel','return-handoff'))
+    assert f[3]()==[['--list']] and len(f[5])==1
+    assert bool((run/'run_manifest.json').exists()) is (pubstate=='PUBLISHED' or point in ('marker-after','writer-close','writer-close-cancel','root-close','root-close-fail-cancel'))
+    if point in ('reserve-cancel','intent-cancel','intent-fail-cancel'):assert not marker.exists()
+    if point=='intent-fail-cancel':assert result['stage']=='DISPATCH_INTENT' and result['reason_code']=='INTENT_FAILED'
+    if point=='checkpoint-fail':assert result['stage']=='CHECKPOINT' and result['reason_code']=='CHECKPOINT_FAILED'
+    if point=='late-pre-admit':assert result['stage']=='FINALIZE' and result['reason_code']=='PERSISTENCE_CANCELLED'
+    if point.startswith('marker-'):assert result['stage']=='FINALIZE' and result['reason_code']=='PUBLICATION_FAILED'
+    if point.startswith('writer-close'):assert result['stage']=='CLEANUP' and result['reason_code']=='STORE_CLOSE_UNCONFIRMED'
+    if point in ('root-close','root-close-fail-cancel'):assert result['stage']=='ROOT_CLOSE' and result['reason_code']=='ROOT_CLOSE_UNCONFIRMED'
+    if point=='capacity':assert result['stage']=='FINALIZE' and result['store_code']=='V3_CAPACITY_LIMIT' and result['capacity_stage']=='RAW_EVIDENCE'
+    before=marker.read_bytes() if marker.exists() else None
+    # Explicit recovery only here, after the public entry has returned.
+    monkeypatch.undo()
+    with rs.RunStore(root) as store:
+        if (run/'run_manifest.json').exists():
+            pub=store.open_v3('entry-cli')
+            assert pub.manifest['batch_rc']==batch_rc
+            facts=json.loads(pub.artifacts['native-run-facts.json'])
+            assert facts['interrupted'] is (batch_rc==7)
+        else:
+            pub=store.recover_v3('entry-cli')
+            assert pub==store.open_v3('entry-cli')
+            if point=='intent-fail-cancel':
+                assert [h['attempt_status'] for h in sorted(pub.manifest['hosts'],key=lambda h:h['target_id'])]==['UNKNOWN','NOT_ATTEMPTED']
+            if point=='checkpoint-fail':
+                assert [h['attempt_status'] for h in sorted(pub.manifest['hosts'],key=lambda h:h['target_id'])]==['ATTEMPTED','NOT_ATTEMPTED']
+    assert (marker.read_bytes() if marker.exists() else None)==before
+
+
+@pytest.mark.parametrize('mode,reason', [
+    ('missing-root','REPORT_ROOT_REQUIRED'), ('both','INVALID_CLI'),
+    ('duplicate','DUPLICATE_OPTION'), ('authority','INVALID_INVENTORY_AUTHORITY'),
+    ('limit','INVALID_CLI'), ('become','INVALID_CLI'), ('extra','CONFLICTING_SCOPE'),
+    ('plan-root','INVALID_CLI'), ('plan-authority','INVALID_CLI'), ('no-mode','LIVE_NOT_AVAILABLE'),
+    ('active','ACTIVE_NOT_AVAILABLE_V2_0')])
+def test_native_transport_entry_cli_invalid_options(native, monkeypatch, tmp_path, capsys, mode, reason):
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path)
+    a = list(f[0])
+    if mode == 'missing-root': del a[-2:]
+    elif mode == 'both': a += ['--plan-only']
+    elif mode == 'duplicate': a += ['--execute']
+    elif mode == 'authority': a += ['--inventory-authority-id','../private']
+    elif mode == 'limit': a += ['--limit',A]
+    elif mode == 'become': a += ['--become']
+    elif mode == 'extra': a += ['-e','untrusted=value']
+    elif mode in ('plan-root','plan-authority','no-mode'):
+        a.remove('--execute')
+        if mode != 'no-mode': a += ['--plan-only']
+        if mode != 'plan-root':
+            i=a.index('--report-root');del a[i:i+2]
+        if mode=='plan-authority':a += ['--inventory-authority-id','fixture-authority']
+    elif mode == 'active':
+        scope=Path(a[a.index('--scope-file')+1]);v=json.loads(scope.read_text())
+        v.update(pqc_scan_profile='active',pqc_active_opt_in=True,
+                 pqc_active_endpoints=[dict(source_host=A,protocol='ssh',address='target.example.invalid',port=22,sni=None)])
+        scope.write_text(json.dumps(v))
+    assert _entry_cli_invoke(f,capsys,argv=a,rc=2)==(2,reason)
+    assert not f[3]() and not f[4] and not f[5] and not list(f[1].iterdir()) and not f[2].exists()
+
+
+@pytest.mark.parametrize('kind,store_code', [('mode','UNSAFE_DIRECTORY'),('link','UNSAFE_DIRECTORY'),
+    ('relative','INVALID_ROOT'),('missing','STORE_IO'),('filesystem','UNSUPPORTED_FILESYSTEM')])
+def test_native_transport_entry_cli_root_denial(native,monkeypatch,tmp_path,capsys,kind,store_code):
+    from tools import run_store as rs
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path);root=f[1];args=list(f[0]);i=args.index('--report-root')+1
+    if kind=='mode':root.chmod(0o755)
+    elif kind=='link':
+        link=tmp_path/'alias';link.symlink_to(root,target_is_directory=True);args[i]=str(link)
+    elif kind=='relative':args[i]='relative-root'
+    elif kind=='missing':args[i]=str(root/'missing')
+    else:monkeypatch.setattr(rs,'_fs_type',lambda fd: -1)
+    code,result=_entry_cli_invoke(f,capsys,argv=args,rc=8)
+    assert result['reason_code']=='ROOT_OPEN_FAILED' and result['stage']=='ROOT_OPEN'
+    assert result['publication_state']=='NOT_STARTED' and result['batch_rc'] is result['run_state'] is None
+    assert result['store_code']==store_code
+    assert not f[3]() and not f[4] and not f[5] and not f[2].exists() and not list(root.iterdir())
+
+
+@pytest.mark.parametrize('mode,rc,reason', [
+    ('extended-nginx',4,'ADAPTER_NOT_AVAILABLE'), ('extended-default',4,'ADAPTER_NOT_AVAILABLE'),
+    ('active-tls',4,'PROFILE_CONFLICT'), ('cap',4,'HOST_LIMIT_EXCEEDED'),
+    ('foreign',4,'UNKNOWN_TARGET'),('unsafe',4,'CONNECTION_POLICY_DENIED'),
+    ('provider',3,'INVENTORY_PROVIDER_ERROR'),('module',4,'NATIVE_MODULE_UNVERIFIED')])
+def test_native_transport_entry_cli_preconnect(native,monkeypatch,tmp_path,capsys,mode,rc,reason):
+    from tools import native_transport as nt, scan_collectors as br
+    def hosts(h):
+        if mode=='extended-nginx':h[B]['pqc_collect_nginx_certs']=True
+        if mode=='extended-default':
+            for v in h.values():del v['pqc_collect_nginx_certs']
+        if mode=='active-tls':h[B]['pqc_collect_tls_services']=True
+        if mode=='unsafe':h[B]['ansible_become']=True
+    raw={'pqc_max_hosts':1} if mode=='cap' else {'pqc_scan_hosts':['foreign.example.invalid']} if mode=='foreign' else None
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,profile='extended' if mode.startswith('extended') else 'baseline',
+                         host_update=hosts,raw_update=raw,behavior='error' if mode=='provider' else 'normal')
+    if mode=='module':
+        from ansible.plugins import loader
+        original=loader.module_loader.find_plugin_with_context
+        def find(name,*args,**kw):
+            value=original(name,*args,**kw)
+            if name==nt._descriptor(br.PLATFORM,a2=True).module:
+                from copy import copy
+                value=copy(value);value.resolved=False
+            return value
+        monkeypatch.setattr(loader.module_loader,'find_plugin_with_context',find)
+    assert _entry_cli_invoke(f,capsys,rc=rc)==(rc,reason)
+    assert f[3]().count(['--list'])==1 and not f[5] and not f[2].exists() and not list(f[1].iterdir())
+
+
+@pytest.mark.parametrize('auto',[False,True])
+def test_native_transport_entry_cli_collision(native,monkeypatch,tmp_path,capsys,auto):
+    import uuid
+    rid='native-'+'a'*32 if auto else 'entry-cli'
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,rid=None if auto else rid)
+    existing=f[1]/rid;existing.mkdir(mode=0o700)
+    marker=existing/'private-sentinel';marker.write_bytes(b'unchanged');marker.chmod(0o600)
+    calls=[]
+    if auto:
+        def allocate():calls.append(True);return uuid.UUID('a'*32)
+        monkeypatch.setattr(uuid,'uuid4',allocate)
+    code,r=_entry_cli_invoke(f,capsys,rc=8)
+    assert r['run_id']==rid and r['stage']=='RESERVATION' and r['reason_code']=='RESERVATION_FAILED'
+    assert r['store_code']=='RUN_ID_COLLISION' and r['publication_state']=='NOT_PUBLISHED'
+    assert r['batch_rc'] is r['run_state'] is None and len(calls)==int(auto)
+    # The original Store retains its root reservation lock file. It is
+    # not a new Run and the failed reservation must release the lock.
+    import fcntl, stat
+    lock=f[1]/'.reservation.lock'
+    assert not f[5] and not f[2].exists() and set(f[1].iterdir())=={existing,lock}
+    assert stat.S_IMODE(lock.stat().st_mode)==0o600
+    fd=os.open(lock,os.O_RDWR|os.O_NOFOLLOW)
+    try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    finally:os.close(fd)
+    assert list(existing.iterdir())==[marker] and marker.read_bytes()==b'unchanged'
+
+
+def test_native_transport_entry_cli_lookup(native,monkeypatch,tmp_path,capsys):
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,kind='disabled',provider_mode='lookup')
+    a=list(f[0]);i=a.index('--scope-file');a[i:i+2]=['-e','@'+a[i+1]];a+=['--forks','1']
+    _,r=_entry_cli_invoke(f,capsys,argv=a,rc=6)
+    assert r['publication_state']=='PUBLISHED' and f[3]().count(['--list'])==1
+    assert sorted(c[1] for c in f[3]() if c[0]=='--host')==sorted((A,B,C))
+    assert not f[2].exists() and len(f[5])==1
+
+
+def test_native_transport_entry_cli_offline_consumers(native,monkeypatch,tmp_path,capsys):
+    from tools import run_store as rs, run_catalog as cat, render_portal as portal, check_portal as checker
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,kind='all',authority='fixture-authority')
+    code,result=_entry_cli_invoke(f,capsys,rc=5)
+    root=f[1];rid=result['run_id'];assert result['publication_state']=='PUBLISHED'
+    before=_b4c_disk(root/rid);trace=f[2].read_bytes()
+    with rs.RunStore(root) as s:p=s.open_v3(rid)
+    assert p.document['assets'] and {a['asset_kind'] for a in p.document['assets']} >= {'public_key','certificate'}
+    _entry_id_assert(p,'fixture-authority')
+    assert not (root/'run_catalog.json').exists()
+    cat.build_catalog(root)
+    row=_b4c_row(root,rid)
+    assert row['publication_status']=='INVALID' and row['portal_status']=='NOT_VERIFIED' and row['href'] is None
+    assert cat.main(['--report-root',str(root),'--with-v3'])==0
+    _entry_id_render_one(root,rid,p)
+    assert cat.main(['--report-root',str(root),'--with-v3'])==0
+    assert checker.main(['--report-root',str(root),'--with-v3'])==0
+    checked=checker.check_portal(root,with_v3=True)
+    assert checked['checked_runs']==1 and checked['checked_links']>0
+    assert _b4c_row(root,rid)['portal_generation']=='portal-v7'
+    final=_b4c_disk(root/rid);catalog=_b4c_catalog_bytes(root)
+    with pytest.raises(rs.StoreError,match='CATALOG_V3_OPT_IN_REQUIRED'):cat.build_catalog(root)
+    with pytest.raises(rs.StoreError,match='CATALOG_V3_OPT_IN_REQUIRED'):checker.check_portal(root)
+    assert all(final[n]==h for n,h in before.items())
+    portal.render_run(root,rid,with_portal_v7=True)
+    assert final==_b4c_disk(root/rid) and catalog==_b4c_catalog_bytes(root)
+    assert f[2].read_bytes()==trace and f[3]()==[['--list']]
+
+
+@pytest.mark.parametrize('point',['first','second','partial','partial-cancel'])
+def test_native_transport_entry_cli_signal_caller_setup(native,monkeypatch,tmp_path,capsys,point):
+    import signal
+    from tools import pqc_scan as cli
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path)
+    seen=[];original=signal.signal
+    def install(sig,handler):
+        is_caller=getattr(handler,'__self__',None)
+        is_caller=type(is_caller) is cli._InvocationSignals
+        if is_caller and sig==signal.SIGTERM and point.startswith('partial'):
+            seen.append(sig)
+            if point.endswith('cancel'):os.kill(os.getpid(),sig)
+            raise RuntimeError('DUMMY_PRIVATE_SENTINEL')
+        old=original(sig,handler)
+        if is_caller and ((point=='first' and sig==signal.SIGINT) or (point=='second' and sig==signal.SIGTERM)):
+            seen.append(sig);os.kill(os.getpid(),sig)
+        return old
+    monkeypatch.setattr(signal,'signal',install)
+    code,result=_entry_cli_invoke(f,capsys,rc=3 if point=='partial' else 7)
+    assert len(seen)==1 and not f[3]() and not f[4] and not f[5] and not list(f[1].iterdir())
+    if code==7:
+        assert result['publication_state']=='NOT_STARTED' and result['batch_rc'] is None and not result['late_interrupted']
+    else:assert result=='NATIVE_CONTEXT_UNVERIFIED'

@@ -1,9 +1,11 @@
-# Execution scope and plan-only preflight (SCOPE-R1)
+# Execution scope, plan-only preflight and native execution (V2.0)
 
 Issue #6 / PQC-M0-05, approved specification R1 and Owner dispatch
 7131072762 / 7131941041, with Issue #7 S3 integration (7133748151 /
-7134089219). V2.0 controller-side scope and profile planning contract, not
-a live scanner, authorization token, or Oracle Linux support assertion.
+7134089219), with Issue #57 ENTRY-CLI (#7454937995 and the approved
+F-ENTRY-CLI-SIGNAL-01 correction). Plan-only is not an authorization token.
+The explicit restricted native entry is a development integration contract,
+not release acceptance or an Oracle Linux support assertion.
 See [scan profiles](scan-profiles.md) for the profile decision contract. No existing Inventory, configuration, Collection, standalone
 mirror or deployment setting is modified.
 
@@ -34,8 +36,10 @@ python3 tools/pqc_scan.py -i /approved/inventory-script \
 `-e` is only the single `@scope-file` compatibility alias, never forwarded
 as Ansible extra-vars. Use a scope file OR CLI selectors. Repeated exact
 `--host` and `--group` select their union. Single-use options cannot repeat.
-`--forks` defaults to 2 and accepts 1 or 2 (planned limits, not actual remote
-execution). `--plan-only` must be explicit; live execution is unavailable.
+`--forks` defaults to 2 and accepts 1 or 2. Exactly one of `--plan-only`
+and `--execute` must be explicit; both are rejected, and neither gives
+RC2 `LIVE_NOT_AVAILABLE`. Single-use options reject duplicates. The execute
+entry has the additional requirements below; no plan is a live token.
 `--help` is informational, not a plan. Unknown/abbreviated options,
 `--limit`/`-l` (including equals forms), arbitrary `-e`/`--extra-vars`, tags,
 start-at-task, check, step, connection, become, SSH overrides and other
@@ -75,7 +79,8 @@ pqc_active_endpoints: []
   one selector, only literal case-preserving names.
 - `pqc_max_hosts`: integer 1..10, default 10; bool is not an integer.
 - `pqc_run_id`: optional ASCII `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`; no storage
-  is reserved or created in #6.
+  is reserved or created in plan-only. Execute allocates `native-` followed
+  by 32 UUID4 hex digits once when omitted; collisions never cause a retry.
 - Eight optional legacy booleans: `pqc_collect_packages`,
   `pqc_collect_openssl`, `pqc_collect_sshd`, `pqc_collect_ssh_host_keys`,
   `pqc_collect_system_certs`, `pqc_collect_crypto_policy`,
@@ -88,12 +93,12 @@ pqc_active_endpoints: []
   default false. `pqc_active_endpoints`: list, default empty, at most 200
   rows. Passive profiles reject true opt-in or a nonempty list. Active
   requires explicit true opt-in and nonempty valid endpoint intent; the
-  launcher still only supports plan-only and never probes. Full validation
+  launcher supports Active only in plan-only and never probes. Full validation
   uses the fixed resolver after the target set is known.
 - Report paths, `pqc_write_*`, probe controls, internal decision fields and
   all other scope keys are unsupported; never silently broaden permissions.
 
-## Native resolution and safety boundary
+## Native resolution and safety boundary (plan-only)
 
 Validate CLI and scope before any Inventory tool. Use installed sibling
 `ansible-config` and `ansible-inventory` executables from trusted PATH, never
@@ -154,7 +159,7 @@ by hostvars using safe aliases. Missing connection is `UNKNOWN`, not an
 assumed SSH connection or live authorization. Unknown, unsafe, zero-target
 or over-cap scope is refused as a whole.
 
-## Controller contract and stdout
+## Plan-only controller contract and stdout
 
 `parse_scope`, `resolve_targets`, `build_plan` are controller helpers.
 `build_plan` consumes the same effective Inventory and normalized request;
@@ -195,6 +200,130 @@ Keep target aliases private to Owner. Do not upload real stdout, logs,
 Inventory, reports or credentials. No report or run directory is generated.
 Plan data is not a public evidence schema.
 
+## Restricted native execute entry (Issue #57)
+
+Use the same trusted Controller, fixed installed product sources and one
+Owner-approved existing Inventory script; authorize the scope separately
+before selecting `--execute`. Do not forward saved plans to execute, run
+other playbooks, or use private Python APIs as alternative entry points.
+
+```sh
+python3 tools/pqc_scan.py -i /approved/inventory-script \
+  --scope-file /private/scope.yml --execute \
+  --report-root /private/reports --inventory-authority-id inventory-a --forks 2
+```
+
+`--report-root` is required for execute and must be an existing absolute,
+Owner-approved private local directory (0700, original RunStore ownership,
+ancestor, no-symlink and filesystem checks). It is never auto-created,
+repaired or taken from Scope/Inventory/environment. `--inventory-authority-id`
+is optional, trusted and explicitly provided by the caller (opaque REF,
+1-128 ASCII letters/digits/underscore/dot/hyphen, starting with alphanumeric).
+Do not derive it from addresses, paths, Inventory variables or untrusted
+labels. Explicit authority produces STABLE host identity; omission produces
+RUN_SCOPED host identity. Native SSH and certificate assets remain
+RUN_SCOPED. Both additional options are invalid in plan-only. The exact
+existing `-e @scope-file`, literal selectors, flags and forks contracts
+remain unchanged.
+
+Execute loads one native `_NativeCollectorA2Context` with the original
+Inventory/VariableManager and original bounded lookup fallback. The fatal
+script-only settings are applied in the execute invocation before loading
+the native runtime; no plan subprocess or second provider load is performed.
+All effective selected-host flags and fixed adapter/module/SSH/connection
+guards are checked before managed dispatch. Baseline is passive; Extended
+is restricted to the existing passive adapters and requires every selected
+host's effective NGINX and TLS collection flags to be false. If either is
+requested, fail the whole batch with RC4 `ADAPTER_NOT_AVAILABLE`; do not
+silently disable a collector. Active execute is RC2
+`ACTIVE_NOT_AVAILABLE_V2_0`, before loading Inventory or opening storage.
+No service probe or privilege escalation is authorized.
+
+The actual B3 workflow owns reservation, durable intent, Worker, checkpoint,
+Finish and Finalize; execute owns only its pinned root handle and invocation
+cancellation disposition. Limits remain max 10 hosts, forks <=2, serial <=2,
+SSH timeout 15s, remote stage 30s, Controller stage 76s (last 2s cleanup),
+original acquisition horizon and cumulative storage budget 1200s. Existing
+safe local read/cleanup/FD isolation rules are unchanged. A collision fails
+closed; execute never reassigns a colliding ID, automatically recovers,
+retries a scan, overwrites history or generates a Portal.
+
+### Execute result and exit codes
+
+Preflight rejection (2, 3, 4) emits only its fixed stderr reason and no
+partial plan or result. Accepted execution, cancellation or storage/workflow
+failure (0, 5, 6, 7, 8) emits one sorted JSON line with exactly these twelve
+fields. The execution-result version is independent of scope-plan version.
+
+| Field | Meaning |
+|---|---|
+| execution_result_version | 1 |
+| run_id | safe explicit or once-allocated ID, or null before allocation |
+| batch_rc | actual Finish 0/5/6/7, or null if no Finish |
+| run_state | actual verified COMPLETE/PARTIAL/ERROR, or null |
+| reason_code | original batch reason or fixed safe failure reason |
+| publication_state | NOT_STARTED / NOT_PUBLISHED / PUBLISHED / UNCONFIRMED |
+| publication_unconfirmed | true exactly for UNCONFIRMED |
+| interrupted | observed cancellation, including an actual interrupted batch |
+| late_interrupted | cancellation observed after the actual Finish freeze |
+| stage | fixed workflow/CLI stage, or null on normal publication |
+| store_code | closed Store code or null |
+| capacity_stage | fixed Store capacity stage or null |
+
+| CLI exit | Meaning |
+|---|---|
+| 0 | actual complete batch, verified publication and owned closes confirmed |
+| 2 / 3 / 4 | original syntax/profile, runtime/config, or scope/guard/adapter rejection |
+| 5 | actual partial batch with confirmed publication |
+| 6 | actual error/no executable collectors batch with confirmed publication |
+| 7 | interruption observed before Terminal Commit; preserves actual batch_rc and all failure disposition |
+| 8 | Storage/Workflow/cleanup/publication failure or output failure without observed interruption |
+
+NOT_STARTED means the workflow was not entered. NOT_PUBLISHED means this
+invocation did not admit Finalize; it is not a claim that a pre-existing
+run does not exist. PUBLISHED requires an actual verified result, original
+Writer Close and invocation-owned Root Close confirmation; a marker alone
+is not proof. UNCONFIRMED preserves uncertainty after Finalize admission or
+when necessary close/verification cannot be confirmed. Neither an RC7 nor an
+RC8 implies absence of durable state. Do not interpret RC0 as PQC readiness.
+
+SIGINT/SIGTERM use one private invocation disposition, with short masked
+ownership transfer only. Cancellation before Reservation Admission creates
+no new run, intent or Worker. After admission, the existing durable
+transition completes and later dispatch stops. Pre-freeze cancellation
+uses actual interrupted Finish. After freeze but before Finalize Admission,
+return RC7, preserve the real batch RC and do not finalize. After admission,
+retain the original single publication and frozen facts, recording late
+cancellation. Storage/cleanup failure still retains its reason, stage and
+certainty even when RC7 takes priority over RC8. Restore owned descriptors,
+Writer, ContextVar, Subreaper, handlers and signal mask before handing the
+result back to the CLI; the caller closes its root before the Terminal
+Result Commit. A subsequent signal does not rewrite committed stdout or
+repeat work. Output failure is not success and must not trigger a retry.
+The original plan-only signal semantics are unchanged.
+
+### Offline reporting and recovery
+
+Inspect the Execute result and the verified Store using the original
+explicit offline tools. If needed, authorize explicit recovery separately;
+never auto-recover or assume that an uncertain run is missing. Generate
+reports only after verifying a published run, using the original opt-in
+sequence (substitute its actual safe ID):
+
+```sh
+python3 -m tools.run_catalog --report-root /private/reports --with-v3
+python3 -m tools.render_portal --report-root /private/reports --run-id native-0123456789abcdef0123456789abcdef --with-portal-v7
+python3 -m tools.run_catalog --report-root /private/reports --with-v3
+python3 -m tools.check_portal --report-root /private/reports --with-v3
+```
+
+Keep all results private. The execute JSON contains no raw exception,
+traceback, paths, hostvars, authority label, targets, SSH argv or credentials.
+Formal Controller, Oracle Linux 9.7/9.8/9.9, actual approved Inventory/SSH,
+namespace, resource/durability/cleanup/load/Before-After, deployment and
+browser acceptance remain #28; development integration does not authorize
+Production execution or claim release acceptance.
+
 ## Downstream handoff and verification
 
 #7 S3 now constructs its request (`profile`, `plan_only`, `run_flags`,
@@ -208,10 +337,11 @@ with exact identities and effective connection context, revalidate scope/
 profile before managed connection and use the expected target manifest
 for COMPLETE/PARTIAL/ERROR/UNREACHABLE/NOT_ATTEMPTED, not just successful
 reports. A saved plan or second drifted provider is not a safe dispatch
-contract. Live remains unavailable until these contracts are implemented
-and reviewed. #9 owns private run_id/storage; #10 stable namespace/target_id
-to host_id (never substitute address/path for literal identity). No reports,
-CBOM, IDs, collectors or actual active service validation here.
+contract. These earlier scope requirements remain prerequisites of the
+explicit ENTRY-CLI path below. #9 owns private run_id/storage; #10 stable
+namespace/target_id to host_id (never substitute address/path for literal
+identity). No report, collector or active service validation is part of the
+plan-only mode.
 
 R4 focused development checks (trusted isolated synthetic source and
 prepared runtime, no production data):
