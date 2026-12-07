@@ -1,8 +1,9 @@
-# Scan profiles: controller-side plan contract V1
+# Scan profiles: plan contract V1 and restricted native execution V2.0
 
 Issue #7 / PQC-M0-06 S1-S3, approved S3 plan 7133748151 and dispatch
-7134089219. This is a preflight plan, not cryptographic evidence, a live
-scan, an authorization token, or a supported production release.
+7134089219, and Issue #57 ENTRY-CLI (#7454937995 and the approved
+signal ownership correction). A preflight plan is not cryptographic
+evidence, a live authorization token, or a supported production release.
 
 ## Supported invocation
 
@@ -19,8 +20,9 @@ unchanged existing configuration. The scope file is local/private. The
 single `-e @/private/scope.yml` alias and literal `--host`/`--group` are
 supported; CLI selectors without a scope file select the default profile.
 Arbitrary extra-vars, limit, tags, start-at-task, check, connection, become
-and other passthrough options are not accepted. No `--plan-only` means
-`LIVE_NOT_AVAILABLE` for every profile. The old playbook paths remain
+and other passthrough options are not accepted. Exactly one of
+`--plan-only` and `--execute` is required; neither gives
+RC2 `LIVE_NOT_AVAILABLE`, both are rejected. The old playbook paths remain
 controller-only rejection stubs, not alternate supported entry points.
 
 The launcher imports the fixed Collection `resolve_scan_profile.py` source
@@ -72,6 +74,46 @@ pqc_collect_openssl: true
 pqc_collect_tls_services: false
 ```
 
+## Restricted execute profile contract
+
+The sole public native scan entry is the explicit trusted invocation:
+
+```sh
+python3 tools/pqc_scan.py -i /approved/inventory-script \
+  --scope-file /private/scope.yml --execute \
+  --report-root /private/reports --inventory-authority-id inventory-a
+```
+
+See [execution scope](execution-scope.md) for the original Store root,
+namespace, protected signal/cancellation disposition, exact twelve-field
+Execute Result JSON, RC0/2/3/4/5/6/7/8 and separate offline reporting flow.
+The caller must provide an existing Owner-approved local private 0700 root;
+namespace is optional trusted opaque REF, never derived from Inventory or
+scope. `--report-root` and `--inventory-authority-id` are execute-only. A
+safe explicit run ID or one newly allocated native UUID is used; collisions
+fail without retry. No plan is an execute grant and no Provider/Inventory
+reload, auto-recovery, re-scan, report generation or new platform is used.
+
+Baseline retains the original passive ceilings and effective flags.
+Extended execute is accepted only if every selected host's effective
+`nginx_certs` and `tls_services` requests are false and all original fixed
+adapter/module/SSH/scope guards pass. The default Extended NGINX request
+must be explicitly or effectively disabled. An unsupported NGINX/TLS
+request on any selected host rejects the whole batch (RC4
+`ADAPTER_NOT_AVAILABLE`) before dispatch; never silently narrow a request.
+For example, the earlier Extended plan becomes eligible for passive execute
+by also setting `pqc_collect_nginx_certs: false`. Active execute always
+fails RC2 `ACTIVE_NOT_AVAILABLE_V2_0`; only Active intent planning remains.
+
+Cancellation before Reservation Admission does not create a new run; after
+admission the original B3 lifecycle preserves durable state, stops later
+new dispatch and records actual Finish/Finalize disposition. Late
+interruption never rewrites frozen batch facts. RC7 has priority over RC8
+while retaining Storage/Workflow/cleanup failures and publication
+uncertainty. PUBLISHED requires verified publication and owned close
+confirmation. Report generation and recovery remain separate explicit
+operations. Actual environment acceptance remains #28.
+
 ## Active intent only in V2.0
 
 Active needs explicit run-level `pqc_active_opt_in: true` and a nonempty
@@ -109,7 +151,7 @@ DEFERRED with `ACTIVE_NOT_AVAILABLE_V2_0`; non-plan execution is rejected.
 The 200-row shape bound is not a service budget or permission. Actual
 endpoint authorization, resolution, binding and probes belong to #36-38.
 
-## Closed JSON and denial contract
+## Closed plan-only JSON and denial contract
 
 Success emits exactly twelve top-level fields, retaining the eight original
 scope fields and adding four profile fields:
@@ -149,12 +191,16 @@ Denials emit no stdout plan and only a fixed stderr reason. Examples:
 
 ## Safety and release handoff
 
-One native effective Inventory load, no managed facts/SSH or service probe,
-no collectors, no privilege escalation, no report write, no remediation.
+Plan-only performs one native effective Inventory load, no managed
+facts/SSH or service probe, no collectors and no report write. Execute uses
+the original private native context and Store workflow through the explicit
+restricted entry only. Neither mode permits privilege escalation or
+remediation.
 Scope, profile and intent are validated in a single controller invocation.
-`VALIDATED`, `DEFERRED`, READY, and exit 0 never authorize live execution.
-#8 must fix the native connection/Variable context and guard/budget/dispatch
-and preserve failure/NOT_ATTEMPTED states; a saved plan or reloaded drifting
-provider cannot grant permission. #9 owns private report publication. Formal
+Plan-only `VALIDATED`, `DEFERRED`, READY, and exit 0 never authorize live
+execution. The original #8 native connection/Variable context and guards,
+limits, failure/NOT_ATTEMPTED semantics and #9 private report publication
+remain the execute prerequisites. A saved plan or reloaded drifting provider
+cannot grant permission. Formal
 Controller, OL9.7/9.8/9.9, actual Inventory/SSH and offline release acceptance
 remain #28. No formal platform support is inferred from synthetic tests.
