@@ -1222,7 +1222,7 @@ def test_native_transport_result_binding(fault, monkeypatch):
         init_plugin_loader()
     for key, value in (('_REMOTE_LATCH', None), ('_REMOTE_POISONED', False)):
         monkeypatch.setattr(native_batch, key, value)
-    slot = nt._ResultSlot('synthetic-run', 'host.example.invalid', 'task-1', 'metadata')
+    slot = nt._ResultSlot('synthetic-run', 'host.example.invalid', 'task-1', 'metadata', family='classic')
     slot.started.value = int(fault != 'never-started')
     slot.packaged.value = 1
     host = 'other.example.invalid' if fault == 'foreign-host' else slot.name

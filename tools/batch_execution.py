@@ -245,11 +245,16 @@ def _inspect_core_capabilities(*, native_transport):
                 (loader.connection_loader.get_with_context, 2, dict(new_stdin=None, task_uuid=None, ansible_playbook_pid=None)),
                 (loader.module_loader.find_plugin_with_context, 1, {})):
             accepts(func, count, **kwargs)
-        if not native_transport:
-            # The retained strict scheduler consumes only the native tagged
-            # wire receipt and native StrategyBase queue ownership contract.
+        if family == 'tagged':
+            # Both tagged consumers call the real wire method. The classic
+            # family must not depend on this tagged-only API.
             from ansible.executor.task_result import _RawTaskResult
-            accepts(_RawTaskResult.as_wire_task_result, 1)
+            wire = _RawTaskResult.as_wire_task_result
+            check(callable(wire))
+            accepts(wire, 1)
+        if not native_transport:
+            # The retained strict scheduler additionally owns native
+            # StrategyBase queues under the tagged-only contract.
             accepts(StrategyBase._queue_task, 5)
             check({'WorkerProcess', '_workers', '_queued_task_cache', 'start', '_pending_results'} <= names(StrategyBase._queue_task))
             accepts(TaskQueueManager, 4, forks=1, run_additional_callbacks=False)
@@ -2658,6 +2663,19 @@ def _deadline(seconds, defer=None):
         signal.signal(signal.SIGALRM, previous)
 
 
+@contextlib.contextmanager
+def _absolute_guard(end):
+    # Sequential initial phases borrow one fixed budget, never a fresh timer
+    # after a completed compatibility check. Check both sides of the alarm.
+    remaining = end - time.monotonic()
+    if remaining <= 0:
+        raise _Deadline()
+    with _deadline(remaining):
+        yield
+    if time.monotonic() >= end:
+        raise _Deadline()
+
+
 class _PlatformLease:
     """Bounded private shared memory, one per staged native worker wave.
 
@@ -3970,7 +3988,13 @@ def _execute_batch(ctx, producer_session=None, *, workflow=None):
             and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
             and not {signal.SIGALRM, signal.SIGINT, signal.SIGTERM}
             & signal.pthread_sigmask(signal.SIG_BLOCK, ()), 3, 'NATIVE_CONTEXT_UNVERIFIED')
-    _check_core_context(ctx, native_transport=False)
+    started = time.monotonic()
+    initial_end = started + _GUARD_SECONDS
+    try:
+        with _absolute_guard(initial_end):
+            _check_core_context(ctx, native_transport=False)
+    except _Deadline:
+        raise Denied(3, 'BATCH_GUARD_TIMEOUT') from None
     if workflow is not None:
         from tools.scan_workflow import _Control
         require(type(workflow) is _Control and workflow.ctx is ctx
@@ -3979,8 +4003,7 @@ def _execute_batch(ctx, producer_session=None, *, workflow=None):
     _prepare_snapshot_latch()
     _prepare_remote_latch()
     ctx._batch_used = True
-    started = time.monotonic()
-    deadline = started + _GUARD_SECONDS
+    deadline = initial_end
     interrupted = phase_active = fork_critical = False
     active_phase_end = None
     controller_pid = os.getpid()
