@@ -1,7 +1,7 @@
 """Private S1 native context. No public entry point or managed dispatch.
 
 This adapter is for an exclusive, trusted, isolated controller worker. The
-private Ansible APIs below are version-gated; an unverified version is denied.
+private Ansible APIs below require a stable minimum and a coherent API contract.
 """
 from collections import namedtuple
 import contextlib
@@ -29,7 +29,7 @@ Denied = _scope.Denied
 require = _scope.require
 REQUEST = frozenset(('hosts', 'groups', 'max_hosts', 'forks', 'run_id', 'profile',
                      'plan_only', 'run_flags', 'active_opt_in', 'active_endpoints'))
-CORE = '2.19.11'
+CORE_MINIMUM = '2.18.3'
 _PROVIDER_SECONDS = 30
 COMMAND = ':'  # fixed synthetic boundary witness, never executed by S1
 
@@ -75,11 +75,259 @@ def _source_identity(path):
         raise Denied(4, 'UNSAFE_INVENTORY_SOURCE') from None
 
 
+_CoreAPI = namedtuple('_CoreAPI', 'version family')
+
+
+def _core_version(value):
+    """Minimum-version eligibility only; never a runtime support verdict."""
+    from packaging.version import InvalidVersion, Version
+    try:
+        if type(value) is not str or not value or len(value) > 128 or value != value.strip():
+            return False
+        version = Version(value)
+        return (version.epoch == 0 and not version.is_prerelease and not version.is_devrelease
+                and version >= Version(CORE_MINIMUM))
+    except InvalidVersion:
+        return False
+
+
+def _core_family(inventory, worker, discovery, packaging, queue, *, native_transport):
+    # No default for a new or partially changed API generation. A coherent
+    # classic (2.18-style) or tagged (2.19-style) contract is necessary.
+    require(inventory in ('classic', 'tagged') and
+            inventory == worker == discovery == packaging == queue and
+            (native_transport or inventory == 'tagged'), 3, 'NATIVE_CONTEXT_UNVERIFIED')
+    return inventory
+
+
+def _core_capabilities(*, native_transport):
+    try:
+        return _inspect_core_capabilities(native_transport=native_transport)
+    except Denied:
+        raise
+    except (Exception, SystemExit):
+        raise Denied(3, 'NATIVE_CONTEXT_UNVERIFIED') from None
+
+
+def _inspect_core_capabilities(*, native_transport):
+    """Recognize the actual API family, not a version-number surrogate.
+
+    Check the hooks the guard depends on before inventory provider execution.
+    The local inventory probe and actual guarded worker execution remain
+    necessary: matching a version, or finding an attribute, proves neither.
+    """
+    import dis
+    import inspect
+    import pkgutil
+    from multiprocessing.process import BaseProcess
+    import ansible
+    require(_core_version(ansible.__version__), 3, 'NATIVE_CONTEXT_UNVERIFIED')
+    from ansible import context
+    from ansible.executor import interpreter_discovery, module_common
+    from ansible.executor.process.worker import WorkerProcess
+    from ansible.executor.task_executor import TaskExecutor
+    from ansible.executor.task_queue_manager import FinalQueue, TaskQueueManager
+    from ansible.inventory.manager import InventoryManager
+    from ansible.parsing.dataloader import DataLoader
+    from ansible.playbook.play import Play
+    from ansible.playbook.play_context import PlayContext
+    from ansible.playbook.task import Task
+    from ansible.plugins import action, loader
+    from ansible.plugins.action import normal
+    from ansible.plugins.inventory import script
+    from ansible.plugins.strategy import StrategyBase
+    from ansible.template import Templar
+    from ansible.utils.multiprocessing import context as mp_context
+    from ansible.vars.manager import VariableManager
+
+    def check(condition):
+        require(condition, 3, 'NATIVE_CONTEXT_UNVERIFIED')
+
+    def accepts(func, count, **kwargs):
+        inspect.signature(func).bind(*([None] * count), **kwargs)
+
+    def names(func):
+        return set(func.__code__.co_names)
+
+    def returns_tuple(func):
+        instructions = list(dis.get_instructions(func))
+        sizes = {instructions[i-1].arg if i and instructions[i-1].opname == 'BUILD_TUPLE' else None
+                 for i, op in enumerate(instructions) if op.opname in ('RETURN_VALUE', 'RETURN_CONST')}
+        return {frozenset({2}): 'tagged', frozenset({4}): 'classic'}.get(frozenset(sizes))
+
+    try:
+        parse, host_vars = script.InventoryModule.parse, script.InventoryModule.get_host_variables
+        accepts(parse, 4, cache=False)
+        hooks = [names(parse), names(host_vars)]
+        if all('run_command' in h and not h & {'Popen', 'subprocess'} for h in hooks):
+            inventory = 'tagged'
+            accepts(script.run_command, 3)
+            accepts(host_vars, 3)
+            origin = script.Origin(description='PQC local capability check')
+            tagged = script.TrustedAsTemplate().tag(origin.tag('pqc'))
+            check(tagged == 'pqc' and script.TrustedAsTemplate.is_tagged_on(tagged)
+                  and script.Origin.get_tag(tagged) == origin)
+        elif all({'subprocess', 'Popen'} <= h and 'run_command' not in h for h in hooks):
+            inventory = 'classic'
+            accepts(host_vars, 3)
+            accepts(script.subprocess.Popen, 1, stdout=None, stderr=None)
+        else:
+            raise Denied(3, 'NATIVE_CONTEXT_UNVERIFIED')
+        # Worker constructor and session/result protocol must agree. A
+        # classic worker is detached by our adapter; a tagged worker must
+        # perform its own native detach, never two setsid calls.
+        args = dict.fromkeys(('final_q', 'task_vars', 'host', 'task', 'play_context',
+                             'loader', 'variable_manager', 'shared_loader_obj', 'worker_id'))
+        params = inspect.signature(WorkerProcess.__init__).parameters
+        run_names, inner_names = names(WorkerProcess.run), names(WorkerProcess._run)
+        check(issubclass(WorkerProcess, BaseProcess) and mp_context.get_start_method() == 'fork'
+              and WorkerProcess._start_method == 'fork'
+              and {'_host', '_task', '_final_q', '_loader', '_variable_manager',
+                   '_shared_loader_obj', 'worker_queue'} <= names(WorkerProcess.__init__)
+              and {'TaskExecutor', 'send_task_result'} <= inner_names and '_run' in run_names)
+        if 'cliargs' in params and '_detach' in run_names and 'setsid' in names(WorkerProcess._detach):
+            worker = 'tagged'
+            accepts(WorkerProcess.__init__, 1, **args, cliargs=context.CLIARGS)
+            accepts(loader.get_plugin_loader_namespace, 0)
+            namespace = loader.get_plugin_loader_namespace()
+            check(namespace.module_loader is loader.module_loader and namespace.action_loader is loader.action_loader
+                  and namespace.connection_loader is loader.connection_loader and '_RawTaskResult' in inner_names)
+        elif 'cliargs' not in params and not run_names & {'_detach', 'setsid'} and 'setsid' not in inner_names:
+            worker = 'classic'
+            accepts(WorkerProcess.__init__, 1, **args)
+            check('_RawTaskResult' not in inner_names)
+        else:
+            raise Denied(3, 'NATIVE_CONTEXT_UNVERIFIED')
+        callback_params = inspect.signature(FinalQueue.send_task_result).parameters
+        queue = 'tagged' if len(callback_params) == 2 and 'as_wire_task_result' in names(FinalQueue.send_task_result) else None
+        if queue == 'tagged':
+            accepts(FinalQueue.send_task_result, 2)
+        if queue is None and len(callback_params) == 5:
+            accepts(FinalQueue.send_task_result, 5)
+            queue = 'classic'
+        check(queue is not None)
+        discovery_func = interpreter_discovery.discover_interpreter
+        accepts(discovery_func, 4)
+        check(action.discover_interpreter is discovery_func and
+              {'_low_level_execute_command', 'foundre', 'match'} <= names(discovery_func))
+        patterns = [x for x in discovery_func.__code__.co_consts if isinstance(x, str) and
+                    'echo FOUND;' in x and 'echo ENDFOUND' in x]
+        check(len(patterns) == 1)
+        if patterns[0] == 'echo FOUND; {0}; echo ENDFOUND':
+            discovery, witness = 'tagged', 'FOUND\n/usr/bin/python3\nENDFOUND'
+        elif patterns[0] == 'echo PLATFORM; uname; echo FOUND; {0}; echo ENDFOUND':
+            discovery, witness = 'classic', 'PLATFORM\nLinux\nFOUND\n/usr/bin/python3\nENDFOUND'
+            check(bool(pkgutil.get_data('ansible.executor.discovery', 'python_target.py')))
+        else:
+            raise Denied(3, 'NATIVE_CONTEXT_UNVERIFIED')
+        match = interpreter_discovery.foundre.match(witness)
+        check(match is not None and match.groups()[-1].strip() == '/usr/bin/python3')
+        packaging = returns_tuple(action.ActionBase._configure_module)
+        check('_configure_module' in names(action.ActionBase._execute_module)
+              and '_execute_module' in names(normal.ActionModule.run))
+        family = _core_family(inventory, worker, discovery, packaging, queue, native_transport=native_transport)
+        # Verify the actual call shapes of shared private APIs, including
+        # loader/variable precedence and every guarded Task/Action hook.
+        for func, count, kwargs in (
+                (DataLoader, 0, {}), (InventoryManager, 0, dict(loader=None, sources=[], parse=False, cache=False)),
+                (VariableManager, 0, dict(loader=None, inventory=None)),
+                (VariableManager.get_vars, 1, dict(play=None, host=None, task=None, include_hostvars=False, use_cache=False)),
+                (Play.load, 1, dict(variable_manager=None, loader=None)),
+                (Task.load, 1, dict(variable_manager=None, loader=None)),
+                (PlayContext.set_task_and_variable_override, 1, dict(task=None, variables=None, templar=None)),
+                (PlayContext.post_validate, 1, dict(templar=None)),
+                (Templar, 0, dict(loader=None, variables=None)),
+                (TaskExecutor._get_connection, 4, {}), (TaskExecutor._set_connection_options, 3, {}),
+                (TaskExecutor._get_action_handler_with_module_context, 2, {}),
+                (action.ActionBase._configure_module, 1, dict(module_name=None, module_args=None, task_vars=None)),
+                (action.ActionBase._make_tmp_path, 1, {}), (action.ActionBase._remote_expand_user, 2, {}),
+                (action.ActionBase._remove_tmp_path, 2, {}), (module_common._get_shebang, 5, {}),
+                (loader.connection_loader.get_with_context, 2, dict(new_stdin=None, task_uuid=None, ansible_playbook_pid=None)),
+                (loader.module_loader.find_plugin_with_context, 1, {})):
+            accepts(func, count, **kwargs)
+        if not native_transport:
+            # The retained strict scheduler consumes only the native tagged
+            # wire receipt and native StrategyBase queue ownership contract.
+            from ansible.executor.task_result import _RawTaskResult
+            accepts(_RawTaskResult.as_wire_task_result, 1)
+            accepts(StrategyBase._queue_task, 5)
+            check({'WorkerProcess', '_workers', '_queued_task_cache', 'start', '_pending_results'} <= names(StrategyBase._queue_task))
+            accepts(TaskQueueManager, 4, forks=1, run_additional_callbacks=False)
+            accepts(TaskQueueManager._initialize_processes, 2)
+        return _CoreAPI(ansible.__version__, family)
+    except (AttributeError, ImportError, TypeError, ValueError, OSError, KeyError):
+        raise Denied(3, 'NATIVE_CONTEXT_UNVERIFIED') from None
+
+
+@contextlib.contextmanager
+def _inventory_api_hook(script, family, provider):
+    # The same bounded hook is used for the local probe and real provider.
+    if family == 'classic':
+        from types import SimpleNamespace
+        original = script.subprocess
+        def popen(argv, *, stdout, stderr):
+            require(type(argv) is list and len(argv) in (2, 3)
+                    and stdout == original.PIPE and stderr == original.PIPE, 3, 'INVENTORY_SOURCE_DRIFT')
+            out = provider(argv[0], argv[1:])
+            return SimpleNamespace(returncode=0, communicate=lambda: (out, b''))
+        script.subprocess = SimpleNamespace(Popen=popen, PIPE=original.PIPE)
+        try:
+            yield
+        finally:
+            script.subprocess = original
+    else:
+        require(family == 'tagged', 3, 'NATIVE_CONTEXT_UNVERIFIED')
+        original = script.run_command
+        def bounded(path, options, origin):
+            out = provider(path, options)
+            return script.TrustedAsTemplate().tag(origin.tag(out.decode('utf-8'))), '', None
+        script.run_command = bounded
+        try:
+            yield
+        finally:
+            script.run_command = original
+
+
+def _probe_core_inventory(api, script, inventory_loader, DataLoader, InventoryManager, VariableManager):
+    # In-memory native parser witness, not a second load of the operator's
+    # inventory. No actual provider or managed host is invoked by this probe.
+    name, path, key = 'pqc-core-probe.invalid', '/dev/null/pqc-core-probe', 'pqc_core_probe_value'
+    calls = []
+    def provider(actual, options):
+        require(actual == path, 3, 'NATIVE_CONTEXT_UNVERIFIED')
+        calls.append(tuple(options))
+        if calls == [('--list',)]:
+            value = {'all': {'vars': {key: 'all'}}, 'pqc_core_probe': {'hosts': [name], 'vars': {key: 'group'}}}
+        else:
+            require(calls == [('--list',), ('--host', name)], 3, 'NATIVE_CONTEXT_UNVERIFIED')
+            value = {key: 'host'}
+        return json.dumps(value).encode('ascii')
+    loader = DataLoader()
+    loader.set_basedir(path)
+    inventory = InventoryManager(loader=loader, sources=[], parse=False, cache=False)
+    plugin = inventory_loader.get('script')
+    require(type(plugin) is script.InventoryModule, 3, 'NATIVE_CONTEXT_UNVERIFIED')
+    with _inventory_api_hook(script, api.family, provider):
+        plugin.parse(inventory._inventory, loader, path, cache=False)
+    inventory._inventory.reconcile_inventory()
+    variables = VariableManager(loader=loader, inventory=inventory)
+    require(calls == [('--list',), ('--host', name)] and set(inventory.hosts) == {name}
+            and not variables.extra_vars and
+            variables.get_vars(host=inventory.hosts[name], include_hostvars=False, use_cache=False).get(key) == 'host',
+            3, 'NATIVE_CONTEXT_UNVERIFIED')
+
+
+def _check_core_context(ctx, *, native_transport):
+    require(ctx._core_api == _core_capabilities(native_transport=native_transport),
+            3, 'NATIVE_CONTEXT_UNVERIFIED')
+    return ctx._core_api
+
+
 def _native(source, *, native_transport=False):
     # Fatal controls must be established before importing Ansible in the worker.
     require(all(os.environ.get(k) == v for k, v in _scope.FATAL_ENV.items()),
             3, 'INVENTORY_CONFIG_UNVERIFIED')
-    import ansible
+    api = _core_capabilities(native_transport=native_transport)
     from ansible import constants as C, context
     from ansible.inventory.manager import InventoryManager
     from ansible.parsing.dataloader import DataLoader
@@ -87,8 +335,7 @@ def _native(source, *, native_transport=False):
     from ansible.vars.manager import VariableManager
     from ansible.plugins.inventory import script
 
-    legacy = native_transport and ansible.__version__ == '2.18.3'
-    require((ansible.__version__ == CORE or legacy) and C.INVENTORY_ENABLED == ['script']
+    require(C.INVENTORY_ENABLED == ['script']
             and C.INVENTORY_ANY_UNPARSED_IS_FAILED is True and C.INVENTORY_UNPARSED_IS_FAILED is True
             and C.CACHE_PLUGIN == 'memory' and not C.DEFAULT_LOG_PATH and not C.DEFAULT_DEBUG
             and not context.CLIARGS.get('extra_vars'), 3, 'NATIVE_CONTEXT_UNVERIFIED')
@@ -98,8 +345,7 @@ def _native(source, *, native_transport=False):
     from ansible.utils.collection_loader import AnsibleCollectionConfig
     if AnsibleCollectionConfig.collection_finder is None:
         init_plugin_loader()
-    plugin = inventory_loader.get('script')
-    require(type(plugin) is script.InventoryModule, 3, 'NATIVE_CONTEXT_UNVERIFIED')
+    _probe_core_inventory(api, script, inventory_loader, DataLoader, InventoryManager, VariableManager)
     loader = DataLoader()
     # Keep native vars-loader precedence; do not synthesize/merge hostvars.
     before = _source_identity(source)
@@ -107,7 +353,6 @@ def _native(source, *, native_transport=False):
     remaining_bytes = _scope.OUT_BYTES
     calls = set()
     failure = []
-    original = script.subprocess if legacy else script.run_command
 
     def provider_bytes(path, options):
         nonlocal remaining_bytes
@@ -140,46 +385,20 @@ def _native(source, *, native_transport=False):
             failure.append(exc)
             raise
 
-    def bounded(path, options, origin):
-        # 2.19 preserves the native origin/trust tags.
-        out = checked_provider(path, options)
-        return script.TrustedAsTemplate().tag(origin.tag(out.decode('utf-8'))), '', None
-
-    def legacy_popen(argv, *, stdout, stderr):
-        # The approved 2.18.3 script plugin calls its module-local Popen
-        # for --list/--host. Keep its real parser and vars precedence;
-        # substitute only that exact bounded subprocess boundary.
-        from types import SimpleNamespace
-        require(type(argv) is list and len(argv) in (2, 3)
-                and stdout == original.PIPE and stderr == original.PIPE,
-                3, 'INVENTORY_SOURCE_DRIFT')
-        out = checked_provider(argv[0], argv[1:])
-        return SimpleNamespace(returncode=0, communicate=lambda: (out, b''))
-
-    try:
-        if legacy:
-            from types import SimpleNamespace
-            script.subprocess = SimpleNamespace(Popen=legacy_popen, PIPE=original.PIPE)
-        else:
-            script.run_command = bounded
+    with _inventory_api_hook(script, api.family, checked_provider):
         try:
             inventory = InventoryManager(loader=loader, sources=[source], cache=False)
         except Exception:
             if failure:
                 raise failure[0] from None
             raise
-    finally:
-        if legacy:
-            script.subprocess = original
-        else:
-            script.run_command = original
     if failure:
         raise failure[0] from None
     require(('--list',) in calls and _source_identity(source) == before,
             3, 'INVENTORY_SOURCE_DRIFT')
     variables = VariableManager(loader=loader, inventory=inventory)
     require(not variables.extra_vars, 2, 'INVALID_EXTRA_VARS')
-    return loader, inventory, variables, before
+    return loader, inventory, variables, before, api
 
 
 def _scalar(value):
@@ -1835,7 +2054,7 @@ def _effective_ssh_proof(binding, closure, options):
 class _Context:
     """Private object graph, never a serialized plan or reusable public grant."""
     __slots__ = ('_loader', '_inventory', '_variables', '_source', '_source_id',
-                 '_request', '_targets', '_flags', '_decisions', '_bound', '_proofs', '_batch_used')
+                 '_request', '_targets', '_flags', '_decisions', '_bound', '_proofs', '_batch_used', '_core_api')
 
     def __init__(self, source, request):
         self._initialize(source, request)
@@ -1845,13 +2064,14 @@ class _Context:
         self._request = _request(request)
         self._source = _scope.inventory_source(source)
         with _quiet():
-            self._loader, self._inventory, self._variables, self._source_id = (
+            self._loader, self._inventory, self._variables, self._source_id, self._core_api = (
                 _native(self._source, native_transport=True) if native_transport else _native(self._source))
             self._targets, self._flags, self._decisions = _project(self._inventory, self._variables, self._request)
         self._bound = {}
         self._proofs = {}
 
     def _preflight(self):
+        _check_core_context(self, native_transport=False)
         require(not _snapshot_poisoned(), 4, 'SSH_CONFIG_SNAPSHOT_CLEANUP_FAILED')
         _require_remote_clean()
         self._bound, self._proofs = {}, {}
@@ -2003,7 +2223,7 @@ def _stop_s1():
     raise Denied(2, 'LIVE_NOT_AVAILABLE')
 
 
-# S2: version-gated native queue execution; product transport remains closed.
+# S2: capability-gated native queue execution; product transport remains closed.
 import json
 import signal
 import sys
@@ -3425,7 +3645,7 @@ def _make_queue(receipt_validator=None):
 
 def _queue_strategy(tqm):
     from ansible.plugins.strategy import StrategyBase
-    # Use the actual core 2.19.11 native _queue_task, WorkerProcess and
+    # Use the capability-checked native _queue_task, WorkerProcess and
     # TaskExecutor. This private fixed-task driver owns waves and bounded
     # result polling; it does not start the general playbook result thread
     # (which can dispatch prompts/callbacks and join without a deadline).
@@ -3750,6 +3970,7 @@ def _execute_batch(ctx, producer_session=None, *, workflow=None):
             and signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0)
             and not {signal.SIGALRM, signal.SIGINT, signal.SIGTERM}
             & signal.pthread_sigmask(signal.SIG_BLOCK, ()), 3, 'NATIVE_CONTEXT_UNVERIFIED')
+    _check_core_context(ctx, native_transport=False)
     if workflow is not None:
         from tools.scan_workflow import _Control
         require(type(workflow) is _Control and workflow.ctx is ctx

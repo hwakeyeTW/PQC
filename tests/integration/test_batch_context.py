@@ -9883,3 +9883,135 @@ def test_native_transport_entry_cli_r6_shared_transfer(native,monkeypatch,tmp_pa
         assert len(finishes)==1
         _r4_assert_published(f,witnessed)
     assert before==[_b4c_disk(f[1]/'entry-cli')]
+
+
+# Core eligibility and capability are independent of the installed patch.
+@pytest.mark.parametrize('version,eligible', [
+    ('2.18.2', False), ('2.18.3', True), ('2.18.10', True), ('2.19.0', True),
+    ('2.19.11', True), ('2.20.0', True), ('3.0.0', True), ('2.9.99', False),
+    ('2.18.3rc1', False), ('2.20.0.dev1', False), ('3.0.0a1', False),
+    ('2.18.3.post1', True), ('2.18.3+vendor.1', True), ('1!2.18.3', False),
+    ('unknown', False), (' 2.19.11', False), ('', False), (None, False), (True, False),
+])
+def test_core_compat_version_eligibility(version, eligible):
+    assert batch._core_version(version) is eligible
+
+
+@pytest.mark.parametrize('family,native,accepted', [
+    ('classic', True, True), ('tagged', True, True), ('tagged', False, True),
+    ('classic', False, False), ('future', True, False), (None, True, False),
+])
+def test_core_compat_api_family(family, native, accepted):
+    # Pure branch-selection tests: not an installed Ansible version witness.
+    args = (family,) * 5
+    if accepted:
+        assert batch._core_family(*args, native_transport=native) == family
+    else:
+        with pytest.raises(batch.Denied, match='NATIVE_CONTEXT_UNVERIFIED'):
+            batch._core_family(*args, native_transport=native)
+    for position in range(5):
+        mixed = list(args)
+        mixed[position] = 'unknown'
+        with pytest.raises(batch.Denied, match='NATIVE_CONTEXT_UNVERIFIED'):
+            batch._core_family(*mixed, native_transport=native)
+
+
+def test_core_compat_classic_bounded_hook():
+    # Exercise only the classic adapter contract; no classic runtime claim.
+    from types import SimpleNamespace
+    calls = []
+    original = SimpleNamespace(PIPE=-1, Popen=lambda *a, **k: pytest.fail('RAW_PROVIDER'))
+    script = SimpleNamespace(subprocess=original)
+    def provider(path, options):
+        calls.append((path, options))
+        return b'{}'
+    with batch._inventory_api_hook(script, 'classic', provider):
+        proc = script.subprocess.Popen(['synthetic', '--host', A], stdout=-1, stderr=-1)
+        assert proc.returncode == 0 and proc.communicate() == (b'{}', b'')
+        with pytest.raises(batch.Denied):
+            script.subprocess.Popen(['synthetic', '--list'], stdout=-2, stderr=-1)
+    assert script.subprocess is original and calls == [('synthetic', ['--host', A])]
+
+
+@pytest.mark.parametrize('fault', ['low', 'pre', 'invalid', 'inventory', 'precedence',
+                                  'loader', 'worker', 'future-mixed', 'fork', 'queue', 'discovery', 'packaging'])
+def test_core_compat_detectable_failure_precedes_provider(native, monkeypatch, fault):
+    import ansible
+    from ansible.executor import interpreter_discovery
+    from ansible.executor.process.worker import WorkerProcess
+    from ansible.executor.task_queue_manager import FinalQueue
+    from ansible.plugins import action, loader
+    from ansible.plugins.inventory import script
+    from ansible.utils.multiprocessing import context as mp_context
+    from ansible.vars.manager import VariableManager
+    from tools import batch_execution as nb, native_transport as nt
+    source, calls, request, _, marker, _ = native
+    api = nb._core_capabilities(native_transport=True)
+    assert api.version == ansible.__version__
+    if fault in ('low', 'pre', 'invalid'):
+        monkeypatch.setattr(ansible, '__version__', {'low': '2.18.2', 'pre': '2.20.0rc1', 'invalid': 'unknown'}[fault])
+    elif fault == 'inventory':
+        # Compatible-looking parse signature, but no proved bounded hook.
+        def parse(self, inventory, loader, path, cache=False):
+            pytest.fail('UNQUALIFIED_PARSE')
+        monkeypatch.setattr(script.InventoryModule, 'parse', parse)
+    elif fault == 'precedence':
+        original = VariableManager.get_vars
+        def get_vars(self, *args, **kwargs):
+            result = original(self, *args, **kwargs)
+            if 'pqc_core_probe_value' in result:
+                result['pqc_core_probe_value'] = 'group'
+            return result
+        monkeypatch.setattr(VariableManager, 'get_vars', get_vars)
+    elif fault == 'loader':
+        monkeypatch.setattr(loader.inventory_loader, 'get', lambda *a, **k: object())
+    elif fault in ('worker', 'future-mixed'):
+        if fault == 'future-mixed':
+            # Negative capability control only, not a future-version PASS.
+            monkeypatch.setattr(ansible, '__version__', '3.0.0')
+        monkeypatch.setattr(WorkerProcess, '__init__', lambda self, unknown: None)
+    elif fault == 'fork':
+        monkeypatch.setattr(mp_context, 'get_start_method', lambda: 'spawn')
+    elif fault == 'queue':
+        monkeypatch.setattr(FinalQueue, 'send_task_result', lambda self, *args: None)
+    elif fault == 'discovery':
+        monkeypatch.setattr(interpreter_discovery, 'discover_interpreter', lambda *a, **k: '/bin/sh')
+    else:
+        def configure(self, module_name, module_args, task_vars):
+            return ('unsupported',)
+        monkeypatch.setattr(action.ActionBase, '_configure_module', configure)
+    monkeypatch.setattr(nt, '_native_io', lambda *a, **k: pytest.fail('FORBIDDEN_IO'))
+    path = source()
+    for cls in (nb._NativePlatformContext, nb._Context):
+        with pytest.raises(nb.Denied) as denied:
+            cls(path, request())
+        assert denied.value.reason == 'NATIVE_CONTEXT_UNVERIFIED'
+    assert calls() == [] and not marker.exists()
+
+
+@pytest.mark.parametrize('strict', [False, True])
+def test_core_compat_runtime_pin_and_drift(native, monkeypatch, strict):
+    import ansible
+    from ansible.executor.process.worker import WorkerProcess
+    from tools import batch_execution as nb, native_transport as nt
+    source, calls, request, _, marker, _ = native
+    api = nb._core_capabilities(native_transport=True)
+    if strict and api.family == 'classic':
+        with pytest.raises(nb.Denied, match='NATIVE_CONTEXT_UNVERIFIED'):
+            nb._Context(source('lookup'), request())
+        assert calls() == []
+        return
+    cls = nb._Context if strict else nb._NativePlatformContext
+    ctx = cls(source('lookup'), request())
+    assert ctx._core_api.version == ansible.__version__
+    assert ctx._core_api.family in ('classic', 'tagged')
+    assert nb._check_core_context(ctx, native_transport=not strict) == ctx._core_api
+    assert calls()[0] == ['--list'] and calls().count(['--list']) == 1
+    assert ['--host', A] in calls() and ['--host', B] in calls()
+    before = calls()
+    monkeypatch.setattr(WorkerProcess, 'run', lambda self: None)
+    monkeypatch.setattr(nt, '_native_io', lambda *a, **k: pytest.fail('FORBIDDEN_IO'))
+    with pytest.raises(nb.Denied) as denied:
+        (nb.execute_batch if strict else nb._execute_native_platform)(ctx)
+    assert denied.value.reason == 'NATIVE_CONTEXT_UNVERIFIED'
+    assert not ctx._batch_used and calls() == before and not marker.exists()

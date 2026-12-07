@@ -1268,3 +1268,54 @@ connection and producer registry remain hard-denied/empty.
   NOT_TESTED until the fixed candidate receives authorized #28 release QA.
   The new engineering tests substitute only isolated synthetic I/O, not
   the native executor. Historical Q2-B NOT_RUN/BLOCKED is not changed to PASS.
+
+### Core Compatibility R1 (V2.0 integrated entry; supersedes exact core gates)
+
+The historical implementation/runtime version statements above describe the
+original engineering witnesses. The integrated V2.0 native scan now has three
+separate qualification levels:
+
+- `MIN_VERSION_ELIGIBLE`: a valid stable ansible-core version at or above
+  2.18.3, compared using the existing packaging version API. Invalid,
+  below-minimum, epoch-changing, prerelease and development versions are
+  rejected. Patch releases are not individually allowlisted.
+- `CAPABILITY_COMPATIBLE`: the installed runtime must exhibit a coherent
+  classic or tagged API contract, including the bounded script inventory
+  hook, native loader and host variable precedence, actual worker constructor
+  and fork/session/result protocol, interpreter discovery and module packaging.
+  Selection is by callable signatures, the native hook/protocol structure and
+  an in-memory real script-plugin list/host/precedence witness, not a version
+  branch or an attribute-existence check. The witness does not load the
+  operator inventory or contact a host. A missing, ambiguous or mixed
+  capability is denied before the actual provider when detectable there.
+  A later mismatch is denied at the guarded execution boundary. The context
+  pins the observed version and API family and rechecks them for execution
+  and native worker admission. No caller or inventory flag grants a family.
+- `ACTUALLY_VERIFIED`: actual named guarded runtime tests and their observed
+  results, distinct from the two preceding eligibility checks. Engineering
+  evidence is specific to the tested bytes and installed runtime. A new
+  compatible-looking patch or future version is not thereby formally supported.
+
+The native integrated path can select either coherent protocol. The retained
+strict synthetic scheduler still requires the tagged native wire result and
+StrategyBase ownership contract; a classic runtime without those APIs is
+rejected on that path rather than supplied a fabricated strict receipt. This
+is not a claim that the original strict final-case oracle can be substituted
+or relaxed. The original Collection legacy load floor is independent and is
+not changed by this integrated entry policy.
+
+The R1 engineering runtime is ansible-core 2.19.11 (tagged), using the existing
+approved isolated runtime and synthetic I/O; the classic branch and version
+eligibility have separate contract tests, not actual 2.18 runtime acceptance.
+Other runtime versions, the Owner's actual Controller and Oracle Linux
+9.7/9.8/9.9, authorized Inventory/SSH/ProxyJump, deployment and full release
+behavior remain NOT_TESTED pending actual #28 qualification. The historical
+strict final case remains subject to the separate approved local QA contract.
+
+The original scope, host-key policy, bounded provider, 10/2/2 resource cap,
+15-second SSH timeout/zero retries, 30-second remote helper and 76-second
+native controller stage including cleanup are unchanged. Strict 15/30/31,
+independent receipts, IPC/result binding, owned FD/fork lifecycle, earlier
+deadline priority, failure isolation and cancellation/cleanup semantics also
+remain unchanged. A capability failure never enables an alternate connection,
+command, provider, privilege, retry or execution authority.

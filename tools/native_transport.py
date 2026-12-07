@@ -458,8 +458,7 @@ def _install_worker_guard(ctx, prepared, stage, snapshot, slot, end, identity):
                      and mode in _AUTO_INTERPRETERS and discovery_mode == mode
                      and cached is None and not discovered)
             execute = action._low_level_execute_command
-            import ansible
-            legacy = ansible.__version__ == '2.18.3'
+            legacy = ctx._core_api.family == 'classic'
             prefix = 'echo PLATFORM; uname; echo FOUND; ' if legacy else 'echo FOUND; '
             bootstrap = prefix + '; '.join("command -v '%s'" % item for item in fallback) + '; echo ENDFOUND'
             found = []
@@ -642,9 +641,10 @@ def _install_worker_guard(ctx, prepared, stage, snapshot, slot, end, identity):
             _require(module_name == desc.module and dict(module_args) == dict(executor._task.args)
                      and not slot.packaged.value, 'NATIVE_MODULE_UNVERIFIED')
             result = configure(module_name=module_name, module_args=module_args, task_vars=task_vars)
-            # 2.18.3 returns (style, shebang, data, path), 2.19.11
-            # returns (built module, path); retain both native APIs.
-            _require(isinstance(result, tuple) and len(result) in (2, 4)
+            # Enforce the selected packaging protocol, not an arbitrary
+            # two/four tuple or a version-number default.
+            arity = 4 if ctx._core_api.family == 'classic' else 2
+            _require(isinstance(result, tuple) and len(result) == arity
                      and Path(result[-1]).resolve() == desc.path and _same_code(identity, a2=_is_a2(ctx)),
                      'NATIVE_MODULE_UNVERIFIED')
             slot.packaged.value = 1
@@ -714,11 +714,11 @@ def _install_worker_guard(ctx, prepared, stage, snapshot, slot, end, identity):
 
 
 def _worker(ctx, prepared, stage, snapshot, slot, end, identity, local_tmp, *, isolation=None):
-    import ansible
     from ansible import constants as C, context
     from ansible.executor.process.worker import WorkerProcess
     from ansible.plugins import loader
-    legacy = ansible.__version__ == '2.18.3'
+    api = batch._check_core_context(ctx, native_transport=True)
+    legacy = api.family == 'classic'
     host, task, values, pc, _ = prepared
 
     class NativeWorker(WorkerProcess):
@@ -736,7 +736,8 @@ def _worker(ctx, prepared, stage, snapshot, slot, end, identity, local_tmp, *, i
                 except BaseException:
                     confirmed.value = -1
                     os._exit(1)
-            # 2.19 detaches in WorkerProcess.run; 2.18 does not.
+            batch._check_core_context(ctx, native_transport=True)
+            # Tagged workers detach natively; classic workers do not.
             if legacy:
                 os.setsid()
                 fd = os.open(os.devnull, os.O_RDWR)
@@ -760,6 +761,8 @@ def _worker(ctx, prepared, stage, snapshot, slot, end, identity, local_tmp, *, i
     if not legacy:
         kwargs['cliargs'] = context.CLIARGS
     worker = NativeWorker(**kwargs)
+    _require(worker._start_method == "fork" and worker._host is host and worker._task is task
+             and worker.pid is None and worker._final_q is slot, "NATIVE_CONTEXT_UNVERIFIED")
     if isolation is not None:
         _B3_CREATED_WORKER.set(worker)
     return worker
@@ -1779,6 +1782,7 @@ def _run(ctx, *, a1, b1=False, workflow=None):
     if a2:
         authority = ctx._identity_authority()
         _require(authority is None or (b1 and workflow is not None), 'INVALID_NATIVE_RESULT')
+    batch._check_core_context(ctx, native_transport=True)
     ctx._batch_used = True
     session = None
     result = None
