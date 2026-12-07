@@ -994,13 +994,30 @@ def test_native_store_b2b_schema_and_caps(native_store_b2b_run):
     assert len(missing)==75 and validator.is_valid(altered)
     altered['missing_artifacts'].append(dict(path=v3.FILES[v2.RULES_KIND][0],reason_code='REQUIRED_ARTIFACT_MISSING'))
     assert not validator.is_valid(altered)
-    # Public/version fallback and catalog header admission remain closed.
+    # Legacy APIs and admission remain closed; V3 header recognition is
+    # only an opt-in/refusal hint, not actual Store admission.
     for action in (s.open,s.recover):
         with pytest.raises(store.StoreError):action(result['run_id'])
     from tools import run_catalog
-    assert not run_catalog._v3_header(published.manifest,result['run_id'],v3,v2)
-    with pytest.raises(store.StoreError):run_catalog._admitted_entries(published.manifest,result['run_id'])
+    assert run_catalog._v3_header(published.manifest,result['run_id'],v3,v2)
+    assert not run_catalog._v3_header(published.manifest,result['run_id']+'-other',v3,v2)
+    with pytest.raises(store.StoreError,match='^UNSUPPORTED_MANIFEST_VERSION$'):
+        run_catalog._admitted_entries(published.manifest,result['run_id'])
     with pytest.raises(store.StoreError):s._begin_native_v3(session=published)
+
+    # Actual Store admission remains explicit, and admitted history cannot
+    # be downgraded by a subsequent default rebuild.
+    rid=result['run_id'];root=run.parent;before=tb._b2b_snapshot(run)
+    run_catalog.build_catalog(root)
+    row=tb._b4c_row(root,rid)
+    assert row['publication_status']=='INVALID' and row['portal_status']=='NOT_VERIFIED' and row['href'] is None
+    run_catalog.build_catalog(root,with_v3=True)
+    row=tb._b4c_row(root,rid)
+    assert row['publication_status']=='PUBLISHED' and row['run_kind']=='NATIVE_SCAN' and row['href'] is None
+    catalog=tb._b4c_catalog_bytes(root)
+    with pytest.raises(store.StoreError,match='^CATALOG_V3_OPT_IN_REQUIRED$'):
+        run_catalog.build_catalog(root)
+    assert tb._b4c_catalog_bytes(root)==catalog and tb._b2b_snapshot(run)==before
 
 
 @pytest.mark.parametrize('mode', ['prepared', 'unprepared'])
