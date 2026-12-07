@@ -9716,3 +9716,170 @@ def test_native_transport_entry_cli_r5_foreign_readback(monkeypatch,capsys,resou
         real_signal(signal.SIGINT,oldint);real_signal(signal.SIGTERM,oldterm)
         real_mask(signal.SIG_SETMASK,oldmask)
     assert _entry_cli_state()==state
+
+
+# ENTRY-CLI R6: record actual exceptions crossing this invocation's own
+# execution/cleanup boundaries, not sys.exception() inherited from a caller.
+@pytest.mark.parametrize('outer,point', [
+    (False,'success'), (True,'success'), (False,'first-seal'),
+    (True,'first-seal'), (False,'last-seal'), (True,'last-seal'),
+    (True,'same-last-seal'), (True,'finish')], ids=[
+    'control-success','ambient-success','local-only','ambient-local',
+    'result-local','ambient-result-local','same-object-rethrow','local-finish'])
+def test_native_transport_entry_cli_r6_private_provenance(native,monkeypatch,tmp_path,outer,point):
+    from tools import batch_execution as nb, native_transport as nt, pqc_scan as cli
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,kind='key')
+    args,request=cli._parse_invocation(f[0]);ctx=nb._NativeCollectorA2Context(args.i,request)
+    ambient=ValueError('unrelated caller handled exception') if outer else None
+    local=(ambient if point=='same-last-seal' else RuntimeError('invocation-local fault'))
+    failure=None if point=='success' else local
+    real_seal,real_finish=nt._B1Session.seal,nt._B1Session.finish
+    sealed,finishes,results,injected=[],[],[],[]
+    def seal(session,name,*a,**kw):
+        answer=real_seal(session,name,*a,**kw)
+        sealed.append(name)
+        if (point=='first-seal' and name==A or point in ('last-seal','same-last-seal') and name==B):
+            assert tuple(session.sealed)==tuple(sealed)
+            injected.append(local)
+            raise local
+        return answer
+    def finish(session,*a,**kw):
+        finishes.append(session)
+        result=real_finish(session,*a,**kw)
+        results.append(result)
+        assert session.finished and result[0]==0
+        if point=='finish':
+            injected.append(local)
+            raise local
+        return result
+    monkeypatch.setattr(nt._B1Session,'seal',seal)
+    monkeypatch.setattr(nt._B1Session,'finish',finish)
+    def invoke():
+        assert sys.exception() is ambient
+        with _r4_caller(monkeypatch,owner='native',point='external') as observed:
+            state=_entry_cli_state()
+            seam=_r5_reverse_seam(monkeypatch,owner='native',caller=observed[0])
+            with seam[0],pytest.raises(KeyboardInterrupt) as caught:
+                nb._execute_native_collectors_b1(ctx)
+            exc=caught.value;observed[4].extend(seam[3])
+            _r4_check_caller(observed,state,exc);_r5_check_reverse(seam)
+            assert sys.exception() is ambient
+            assert exc._pqc_signal_cleanup_failed and not nb._remote_poisoned()
+            assert f[3]()==[['--list']] and not f[4] and not f[5] and not list(f[1].iterdir())
+            first=point=='first-seal'
+            assert sealed==([A] if first else [A,B])
+            assert len(f[2].read_text().splitlines())==(4 if first else 8)
+            assert len(finishes)==len(results)==(0 if first else 1)
+            assert injected==([] if failure is None else [local])
+            if first or point=='finish':
+                assert not hasattr(exc,'_pqc_native_result')
+            else:
+                assert exc._pqc_native_result is results[0]
+                assert results[0][0]==0 and results[0][1]['manifest']['run_state']=='COMPLETE'
+                assert not results[0][1]['run_facts']['interrupted']
+            # This final oracle alone is expected to fail on H4 ambient-success.
+            if failure is None:
+                assert not hasattr(exc,'_pqc_native_failure'), 'ambient exception leaked into Native failure provenance'
+            else:
+                assert exc._pqc_native_failure is failure
+            print('R6_ACTUAL_PRIVATE_PROVENANCE',point,'outer=',outer,
+                  'real_result=',hasattr(exc,'_pqc_native_result'),'local_failure=',failure is not None,flush=True)
+    if outer:
+        try:
+            raise ambient
+        except ValueError as handled:
+            assert handled is ambient and sys.exception() is ambient
+            invoke()
+            assert sys.exception() is ambient
+    else:
+        invoke()
+    assert sys.exception() is None
+
+
+@pytest.mark.parametrize('mode',['published','checkpoint','close'])
+def test_native_transport_entry_cli_r6_shared_transfer(native,monkeypatch,tmp_path,mode):
+    from tools import batch_execution as nb, native_transport as nt, pqc_scan as cli
+    from tools import run_store as rs, run_store_v3 as v3, scan_workflow as sw
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,kind='key')
+    args,request=cli._parse_invocation(f[0]);ctx=nb._NativeCollectorA2Context(args.i,request)
+    witnessed=_r4_finalize_witness(monkeypatch);before=[];local_errors=[];transfers=[];finishes=[]
+    real_finish=nt._B1Session.finish
+    def finish(session,*a,**kw):
+        result=real_finish(session,*a,**kw);finishes.append(result);return result
+    monkeypatch.setattr(nt._B1Session,'finish',finish)
+    if mode=='checkpoint':
+        real=v3.Writer._native_record_host
+        def record(w,name):
+            real(w,name)
+            if name==A:raise rs.StoreError('STORE_IO')
+        monkeypatch.setattr(v3.Writer,'_native_record_host',record)
+    elif mode=='close':
+        real=v3.Writer.close
+        def close(w):
+            real(w)
+            if any(w is x[0] for x in f[5]):raise rs.StoreError('STORE_CLOSE_UNCONFIRMED')
+        monkeypatch.setattr(v3.Writer,'close',close)
+    # Observe original workflow failures at their actual raising boundary;
+    # the existing reject() constructs the real safe Failure Tuple.
+    real_reject=sw._NativeControl.reject
+    def reject(control,stage,reason,exc=None):
+        try:return real_reject(control,stage,reason,exc)
+        except sw._WorkflowError as error:
+            if reason in ('CHECKPOINT_FAILED','STORE_CLOSE_UNCONFIRMED'):local_errors.append(error)
+            raise
+    monkeypatch.setattr(sw._NativeControl,'reject',reject)
+    real_handoff=sw._NativeControl.caller_handoff
+    def handoff(control,exc):
+        if control._caller_transfer is not None:transfers.append(control._caller_transfer)
+        return real_handoff(control,exc)
+    monkeypatch.setattr(sw._NativeControl,'caller_handoff',handoff)
+    ambient=ValueError('unrelated caller handled exception')
+    with rs.RunStore(f[1]) as store:
+        fd=store._fd
+        with _r4_caller(monkeypatch,owner='native',point='external') as observed:
+            state=_entry_cli_state()
+            def snapshot():before.append(_b4c_disk(f[1]/'entry-cli'))
+            seam=_r5_reverse_seam(monkeypatch,owner='native',caller=observed[0],before_signal=snapshot)
+            try:
+                raise ambient
+            except ValueError as handled:
+                with seam[0],pytest.raises(KeyboardInterrupt) as caught:
+                    sw._execute_native_scan_workflow(ctx,store)
+                assert sys.exception() is handled is ambient
+            exc=caught.value;observed[4].extend(seam[3])
+            _r4_check_caller(observed,state,exc);_r5_check_reverse(seam)
+            assert transfers and all(t is transfers[0] for t in transfers)
+            ownership,result,failed,active_error=transfers[0]
+            assert ownership is seam[4][0] and ownership.caller_exception is exc
+            assert active_error is not ambient
+            d=exc._pqc_native_handoff;error=d.caller_failure
+            assert d.caller_exception is exc and not d.interrupted and not d.late_interrupted
+            assert type(error) is sw._WorkflowError and error.signal_cleanup_failed and not error.interrupted
+            assert store._fd==fd and os.fstat(fd) and len(f[5])==1
+            for writer,wfd,lock in f[5]:
+                assert writer._fd is None and writer._lock is None and writer._native_grant.revoked
+                for owned in (wfd,lock):
+                    with pytest.raises(OSError) as closed:os.fstat(owned)
+                    assert closed.value.errno==9
+            if mode=='published':
+                assert active_error is None and not local_errors
+                assert d.finished and d.caller_result is result and result.batch_rc==0 and result.published is witnessed[0]
+                expected=('CLEANUP','CONTROLLER_CLEANUP_UNCONFIRMED',None,None,0,True)
+            elif mode=='checkpoint':
+                assert len(local_errors)==1 and active_error is error is local_errors[0]
+                assert d.caller_result is result is None and not d.finished and not witnessed and not finishes
+                expected=('CHECKPOINT','CHECKPOINT_FAILED','STORE_IO',None,None,False)
+            else:
+                assert len(local_errors)==1 and active_error is error is local_errors[0]
+                assert d.finished and d.caller_result is result and result.batch_rc==0 and result.published is witnessed[0]
+                expected=('CLEANUP','STORE_CLOSE_UNCONFIRMED','STORE_CLOSE_UNCONFIRMED',None,0,True)
+            assert (error.stage,error.reason,error.store_code,error.capacity_stage,error.batch_rc,error.publication_unconfirmed)==expected
+            assert before==[_b4c_disk(f[1]/'entry-cli')]
+            print('R6_ACTUAL_SHARED_TRANSFER',mode,'active_local=',active_error is not None,flush=True)
+    if mode=='checkpoint':
+        assert f[3]()==[['--list']] and len(f[2].read_text().splitlines())==4
+        assert not (f[1]/'entry-cli'/'run_manifest.json').exists()
+    else:
+        assert len(finishes)==1
+        _r4_assert_published(f,witnessed)
+    assert before==[_b4c_disk(f[1]/'entry-cli')]

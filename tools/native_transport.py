@@ -1863,6 +1863,9 @@ def _run(ctx, *, a1, b1=False, workflow=None):
     ownership = batch._scope._SignalOwnership(mask, cancel)
     signals = ownership.signals
     setup_masked = True
+    # Record only failures escaping this invocation's own protected stages.
+    # sys.exception() in a finally can instead be an ambient caller error.
+    active_error = None
     try:
         _require(ownership.block() and not ownership.failed, 'CONTROLLER_CLEANUP_UNCONFIRMED')
         _require(libc.prctl(37, ctypes.byref(old), 0, 0, 0) == 0)
@@ -2006,6 +2009,9 @@ def _run(ctx, *, a1, b1=False, workflow=None):
             elif row['reason_code'] not in batch._HOST_REASONS:
                 row['reason_code'] = 'NO_VALID_RESULT'
         completed = True
+    except BaseException as exc:
+        active_error = exc
+        raise
     finally:
         # The same protected lifetime covers partial setup and cleanup. Never
         # keep the setup mask across storage operations or worker execution.
@@ -2035,10 +2041,16 @@ def _run(ctx, *, a1, b1=False, workflow=None):
                     batch._remote_poisoned() or batch._snapshot_poisoned())
                 if workflow is not None:
                     result = workflow.publish(*result)
+        except BaseException as exc:
+            active_error = exc
+            raise
         finally:
             try:
                 if workflow is not None:
                     workflow.close()
+            except BaseException as exc:
+                active_error = exc
+                raise
             finally:
                 # All owned Store I/O is finished. Independently attempt the
                 # token and signal restorations even after an earlier fault.
@@ -2047,7 +2059,6 @@ def _run(ctx, *, a1, b1=False, workflow=None):
                         _B1_ACTIVE.reset(session_token)
                     except Exception:
                         cleanup_failed = True
-                active_error = sys.exception()
                 if workflow is not None:
                     # Carry actual result and primary error through the
                     # final helper and outer B3 workflow return boundary.
