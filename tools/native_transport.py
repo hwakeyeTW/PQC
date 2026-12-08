@@ -343,11 +343,13 @@ def _checked_receipt(result, stage, producer=bridge.PLATFORM, *, a2=False):
 
 class _ResultSlot:
     """Fixed-size single-writer result; parent reads only after worker join."""
-    def __init__(self, run_id, name, task_id, stage, producer=bridge.PLATFORM, *, a2=False):
+    def __init__(self, run_id, name, task_id, stage, producer=bridge.PLATFORM, *, family, a2=False):
+        _require(type(family) is str and family in ('classic', 'tagged'), 'INVALID_NATIVE_RESULT')
         desc = _descriptor(producer, a2=a2)
         _require(stage in desc.stages)
         self.run_id, self.name, self.task_id, self.stage = run_id, name, task_id, stage
         self.producer, self.module, self.a2 = producer, desc.module, a2
+        self.family = family
         ctx = get_context('fork')
         self.data = ctx.RawArray('B', desc.frame_bytes)
         self.packaged = ctx.RawValue('B', 0)
@@ -359,12 +361,14 @@ class _ResultSlot:
         try:
             _require(self.length.value == 0 and not self.denied.value and self.started.value == 1
                      and self.packaged.value == 1)
-            if len(args) == 1 and not kwargs:
+            if self.family == 'tagged':
+                _require(len(args) == 1 and not kwargs)
                 result = args[0].as_wire_task_result()
                 name, task_id, data = result.host_name, result.task_uuid, result.return_data
                 fields = result.task_fields
             else:
-                # Legacy callback: task_fields must be supplied exactly once.
+                # Classic callback: task_fields must be supplied exactly once.
+                _require(self.family == 'classic')
                 _require((len(args) == 4 and not kwargs)
                          or (len(args) == 3 and kwargs.keys() == {'task_fields'}))
                 name, task_id, data = args[:3]
@@ -458,8 +462,7 @@ def _install_worker_guard(ctx, prepared, stage, snapshot, slot, end, identity):
                      and mode in _AUTO_INTERPRETERS and discovery_mode == mode
                      and cached is None and not discovered)
             execute = action._low_level_execute_command
-            import ansible
-            legacy = ansible.__version__ == '2.18.3'
+            legacy = ctx._core_api.family == 'classic'
             prefix = 'echo PLATFORM; uname; echo FOUND; ' if legacy else 'echo FOUND; '
             bootstrap = prefix + '; '.join("command -v '%s'" % item for item in fallback) + '; echo ENDFOUND'
             found = []
@@ -642,9 +645,10 @@ def _install_worker_guard(ctx, prepared, stage, snapshot, slot, end, identity):
             _require(module_name == desc.module and dict(module_args) == dict(executor._task.args)
                      and not slot.packaged.value, 'NATIVE_MODULE_UNVERIFIED')
             result = configure(module_name=module_name, module_args=module_args, task_vars=task_vars)
-            # 2.18.3 returns (style, shebang, data, path), 2.19.11
-            # returns (built module, path); retain both native APIs.
-            _require(isinstance(result, tuple) and len(result) in (2, 4)
+            # Enforce the selected packaging protocol, not an arbitrary
+            # two/four tuple or a version-number default.
+            arity = 4 if ctx._core_api.family == 'classic' else 2
+            _require(isinstance(result, tuple) and len(result) == arity
                      and Path(result[-1]).resolve() == desc.path and _same_code(identity, a2=_is_a2(ctx)),
                      'NATIVE_MODULE_UNVERIFIED')
             slot.packaged.value = 1
@@ -714,11 +718,11 @@ def _install_worker_guard(ctx, prepared, stage, snapshot, slot, end, identity):
 
 
 def _worker(ctx, prepared, stage, snapshot, slot, end, identity, local_tmp, *, isolation=None):
-    import ansible
     from ansible import constants as C, context
     from ansible.executor.process.worker import WorkerProcess
     from ansible.plugins import loader
-    legacy = ansible.__version__ == '2.18.3'
+    api = batch._check_core_context(ctx, native_transport=True)
+    legacy = api.family == 'classic'
     host, task, values, pc, _ = prepared
 
     class NativeWorker(WorkerProcess):
@@ -736,7 +740,8 @@ def _worker(ctx, prepared, stage, snapshot, slot, end, identity, local_tmp, *, i
                 except BaseException:
                     confirmed.value = -1
                     os._exit(1)
-            # 2.19 detaches in WorkerProcess.run; 2.18 does not.
+            batch._check_core_context(ctx, native_transport=True)
+            # Tagged workers detach natively; classic workers do not.
             if legacy:
                 os.setsid()
                 fd = os.open(os.devnull, os.O_RDWR)
@@ -760,6 +765,8 @@ def _worker(ctx, prepared, stage, snapshot, slot, end, identity, local_tmp, *, i
     if not legacy:
         kwargs['cliargs'] = context.CLIARGS
     worker = NativeWorker(**kwargs)
+    _require(worker._start_method == "fork" and worker._host is host and worker._task is task
+             and worker.pid is None and worker._final_q is slot, "NATIVE_CONTEXT_UNVERIFIED")
     if isolation is not None:
         _B3_CREATED_WORKER.set(worker)
     return worker
@@ -1347,7 +1354,8 @@ def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, 
                 _require(prepared[-1] == expected, 'CONNECTION_CONTEXT_DRIFT')
                 snapshot = stack.enter_context(batch._validated_snapshot(expected[-3], expected[-2], native_transport=True))
                 local_tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix='pqc-native-'))
-                slot = _ResultSlot(run_id, name, prepared[1]._uuid, stage, producer, a2=_is_a2(ctx))
+                slot = _ResultSlot(run_id, name, prepared[1]._uuid, stage, producer,
+                                   family=ctx._core_api.family, a2=_is_a2(ctx))
                 if workflow is not None:
                     isolation = workflow.isolation(name)
                 worker = _worker(ctx, prepared, stage, snapshot, slot, work_end, identity, local_tmp,
@@ -1779,6 +1787,10 @@ def _run(ctx, *, a1, b1=False, workflow=None):
     if a2:
         authority = ctx._identity_authority()
         _require(authority is None or (b1 and workflow is not None), 'INVALID_NATIVE_RESULT')
+    started = time.monotonic()
+    initial_end = started + batch._GUARD_SECONDS
+    with batch._absolute_guard(initial_end):
+        batch._check_core_context(ctx, native_transport=True)
     ctx._batch_used = True
     session = None
     result = None
@@ -1789,8 +1801,7 @@ def _run(ctx, *, a1, b1=False, workflow=None):
              and C.DEFAULT_EXECUTABLE == '/bin/sh' and not os.environ.get('SSH_AUTH_SOCK'))
     batch._prepare_snapshot_latch()
     batch._prepare_remote_latch()
-    started = time.monotonic()
-    with batch._quiet(), batch._deadline(batch._GUARD_SECONDS):
+    with batch._quiet(), batch._absolute_guard(initial_end):
         _require(batch._source_identity(ctx._source) == ctx._source_id)
         if a1:
             _require(not ctx._request['active_opt_in'] and not ctx._request['active_endpoints'],

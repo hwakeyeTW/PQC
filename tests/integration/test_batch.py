@@ -1222,7 +1222,7 @@ def test_native_transport_result_binding(fault, monkeypatch):
         init_plugin_loader()
     for key, value in (('_REMOTE_LATCH', None), ('_REMOTE_POISONED', False)):
         monkeypatch.setattr(native_batch, key, value)
-    slot = nt._ResultSlot('synthetic-run', 'host.example.invalid', 'task-1', 'metadata')
+    slot = nt._ResultSlot('synthetic-run', 'host.example.invalid', 'task-1', 'metadata', family='classic')
     slot.started.value = int(fault != 'never-started')
     slot.packaged.value = 1
     host = 'other.example.invalid' if fault == 'foreign-host' else slot.name
@@ -1238,3 +1238,41 @@ def test_native_transport_result_binding(fault, monkeypatch):
         with pytest.raises(native_batch.Denied):
             slot.read()
         assert native_batch._remote_poisoned() == (fault != 'never-started')
+
+
+@pytest.mark.parametrize('fault', ['none', 'foreign-host', 'failure', 'diagnostic'])
+def test_core_compat_strict_native_wire(fault, monkeypatch):
+    # Exercise the actual tagged Ansible wire protocol, not a hand-built
+    # callback or a synthetic version string. Classic lacks this strict API.
+    from ansible.inventory.host import Host
+    from ansible.parsing.dataloader import DataLoader
+    from ansible.playbook.task import Task
+    import ansible
+    api = batch._core_capabilities(native_transport=True)
+    if api.family == 'classic':
+        with pytest.raises(batch.Denied, match='NATIVE_CONTEXT_UNVERIFIED'):
+            batch._core_capabilities(native_transport=False)
+        pytest.skip('NOT_TESTED: classic runtime has no strict tagged wire API')
+    from ansible.executor.task_result import _RawTaskResult
+    assert batch._core_capabilities(native_transport=False) == api
+    assert api.version == ansible.__version__
+    for key, value in (('_REMOTE_LATCH', None), ('_REMOTE_POISONED', False),
+                       ('_SNAPSHOT_LATCH', None), ('_SNAPSHOT_POISONED', False)):
+        monkeypatch.setattr(batch, key, value)
+    target = 'wire.example.invalid'
+    host = Host('foreign.example.invalid' if fault == 'foreign-host' else target)
+    task = Task.load({'ansible.builtin.raw': ':', 'no_log': True}, loader=DataLoader())
+    row = {'receipt': 'synthetic'}
+    result = _RawTaskResult(host, task, {'rc': 0 if fault != 'failure' else 7,
+        'stdout': json.dumps(row), 'stderr': 'PRIVATE_DIAGNOSTIC' if fault == 'diagnostic' else ''}, {})
+    queue = batch._make_queue(lambda value, name: value == row and name == target)
+    try:
+        queue.send_task_result(result)
+        assert queue._reader.poll(1)
+        raw = queue.get()
+        assert b'PRIVATE_DIAGNOSTIC' not in raw and len(raw) <= batch._QUEUE_BYTES
+        assert json.loads(raw) == {'target_id': host.name, 'task_uuid': task._uuid,
+                                   'row': row if fault == 'none' else None}
+    finally:
+        queue.close()
+    assert queue._reader.closed and queue._writer.closed

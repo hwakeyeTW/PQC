@@ -3064,8 +3064,19 @@ def test_native_transport_normal_task(native, monkeypatch, mode):
         return 0, json.dumps(dict(changed=False, invocation={'module_args': {'stage': stage}}, receipt=value)).encode(), b''
 
     monkeypatch.setattr(nt, '_native_io', io)
+    slots = []
+    if mode == 'normal':
+        original_init = nt._ResultSlot.__init__
+        def observe_slot(slot, *args, **kwargs):
+            original_init(slot, *args, **kwargs)
+            assert kwargs['family'] == slot.family == ctx._core_api.family
+            slots.append(slot)
+        monkeypatch.setattr(nt._ResultSlot, '__init__', observe_slot)
     rc, result = native_batch._execute_native_platform(ctx)
     rows = result['hosts']
+    if mode == 'normal':
+        assert [s.name for s in slots] == [A, B]
+        assert all(s.read() == receipt and s.length.value > 0 for s in slots)
     assert [r['target_id'] for r in rows] == [A, B]
     if mode in ('normal', 'rpm', 'sssd'):
         assert rc == 0, result
@@ -3660,7 +3671,7 @@ def test_native_transport_a1_result_binding(monkeypatch, fault):
         init_plugin_loader()
     monkeypatch.setattr(nb, '_REMOTE_LATCH', None)
     monkeypatch.setattr(nb, '_REMOTE_POISONED', False)
-    slot = nt._ResultSlot('a1-run', A, 'task-1', 'version', br.OPENSSL)
+    slot = nt._ResultSlot('a1-run', A, 'task-1', 'version', br.OPENSSL, family='classic')
     slot.started.value = int(fault != 'never-started')
     slot.packaged.value = int(fault != 'not-packaged')
     slot.denied.value = int(fault == 'denied')
@@ -3699,7 +3710,7 @@ def test_native_transport_a1_result_binding(monkeypatch, fault):
             assert nb._remote_poisoned() == (fault != 'never-started')
 
 
-def _a1_callback_slot(monkeypatch, producer, ordinary=False):
+def _a1_callback_slot(monkeypatch, producer, *, family, ordinary=False):
     from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
     from ansible.plugins.loader import init_plugin_loader
     from ansible.utils.collection_loader import AnsibleCollectionConfig
@@ -3709,7 +3720,7 @@ def _a1_callback_slot(monkeypatch, producer, ordinary=False):
     monkeypatch.setattr(nb, '_REMOTE_POISONED', False)
     selected = br.PLATFORM if producer == 'platform' else br.OPENSSL
     stage = 'metadata' if producer == 'platform' else 'version'
-    slot = nt._ResultSlot('a1-run', A, 'task-1', stage, selected)
+    slot = nt._ResultSlot('a1-run', A, 'task-1', stage, selected, family=family)
     slot.started.value = slot.packaged.value = 1
     receipt = _a1_receipt(nt, selected, stage, failure='ordinary' if ordinary else None)
     data = dict(changed=False, receipt=receipt, invocation={'module_args': {'stage': stage}})
@@ -3730,7 +3741,8 @@ def _a1_wire(slot, data, fields):
                                   'none-action', 'int-action', 'empty-action', 'non-dict-fields',
                                   'dict-subclass', 'none-fields'])
 def test_native_transport_a1_result_binding_callback_fields(monkeypatch, producer, api, fault):
-    nb, nt, slot, data = _a1_callback_slot(monkeypatch, producer, ordinary=fault == 'ordinary')
+    nb, nt, slot, data = _a1_callback_slot(monkeypatch, producer,
+        family='tagged' if api == 'wire' else 'classic', ordinary=fault == 'ordinary')
     fields = {'action': slot.module}
     if fault == 'missing-action':
         fields = {'resolved_action': slot.module}
@@ -3759,8 +3771,11 @@ def test_native_transport_a1_result_binding_callback_fields(monkeypatch, produce
         assert slot.length.value == -1 and nb._remote_poisoned()
         with pytest.raises(nb.Denied):
             slot.read()
-        # A later well-formed result cannot resurrect a rejected slot.
-        slot.send_task_result(*args, task_fields={'action': slot.module})
+        # A later well-formed same-family result cannot resurrect a rejected slot.
+        if api == 'wire':
+            slot.send_task_result(_a1_wire(slot, data, {'action': slot.module}))
+        else:
+            slot.send_task_result(*args, task_fields={'action': slot.module})
         assert slot.length.value == -1 and nb._remote_poisoned()
         with pytest.raises(nb.Denied):
             slot.read()
@@ -3772,7 +3787,8 @@ def test_native_transport_a1_result_binding_callback_fields(monkeypatch, produce
                                   'wire-missing-fields', 'wire-extra-keyword', 'wire-bad-object'])
 def test_native_transport_a1_result_binding_callback_shape(monkeypatch, producer, fault):
     from types import SimpleNamespace
-    nb, nt, slot, data = _a1_callback_slot(monkeypatch, producer)
+    nb, nt, slot, data = _a1_callback_slot(monkeypatch, producer,
+        family='tagged' if fault.startswith('wire-') else 'classic')
     args = (slot.name, slot.task_id, data)
     fields = {'action': slot.module}
     if fault == 'legacy-omitted':
@@ -4169,7 +4185,7 @@ def test_native_transport_a2_binding(monkeypatch,producer_name,stage,fault):
     _a2_reset(monkeypatch,nb)
     producer=getattr(br,producer_name)
     desc=nt._descriptor(producer,a2=True)
-    slot=nt._ResultSlot('a2-run',A,'task-1',stage,producer,a2=True)
+    slot=nt._ResultSlot('a2-run',A,'task-1',stage,producer,family='classic',a2=True)
     slot.started.value=slot.packaged.value=1
     r=_a2_receipt(nt,producer,stage,'large')
     raw=br.wire_bytes(r)
@@ -9883,3 +9899,372 @@ def test_native_transport_entry_cli_r6_shared_transfer(native,monkeypatch,tmp_pa
         assert len(finishes)==1
         _r4_assert_published(f,witnessed)
     assert before==[_b4c_disk(f[1]/'entry-cli')]
+
+
+# Core eligibility and capability are independent of the installed patch.
+@pytest.mark.parametrize('version,eligible', [
+    ('2.18.2', False), ('2.18.3', True), ('2.18.10', True), ('2.19.0', True),
+    ('2.19.11', True), ('2.20.0', True), ('3.0.0', True), ('2.9.99', False),
+    ('2.18.3rc1', False), ('2.20.0.dev1', False), ('3.0.0a1', False),
+    ('2.18.3.post1', True), ('2.18.3+vendor.1', True), ('1!2.18.3', False),
+    ('unknown', False), (' 2.19.11', False), ('', False), (None, False), (True, False),
+])
+def test_core_compat_version_eligibility(version, eligible):
+    assert batch._core_version(version) is eligible
+
+
+@pytest.mark.parametrize('family,native,accepted', [
+    ('classic', True, True), ('tagged', True, True), ('tagged', False, True),
+    ('classic', False, False), ('future', True, False), (None, True, False),
+])
+def test_core_compat_api_family(family, native, accepted):
+    # Pure branch-selection tests: not an installed Ansible version witness.
+    args = (family,) * 5
+    if accepted:
+        assert batch._core_family(*args, native_transport=native) == family
+    else:
+        with pytest.raises(batch.Denied, match='NATIVE_CONTEXT_UNVERIFIED'):
+            batch._core_family(*args, native_transport=native)
+    for position in range(5):
+        mixed = list(args)
+        mixed[position] = 'unknown'
+        with pytest.raises(batch.Denied, match='NATIVE_CONTEXT_UNVERIFIED'):
+            batch._core_family(*mixed, native_transport=native)
+
+
+def test_core_compat_classic_bounded_hook():
+    # Exercise only the classic adapter contract; no classic runtime claim.
+    from types import SimpleNamespace
+    calls = []
+    original = SimpleNamespace(PIPE=-1, Popen=lambda *a, **k: pytest.fail('RAW_PROVIDER'))
+    script = SimpleNamespace(subprocess=original)
+    def provider(path, options):
+        calls.append((path, options))
+        return b'{}'
+    with batch._inventory_api_hook(script, 'classic', provider):
+        proc = script.subprocess.Popen(['synthetic', '--host', A], stdout=-1, stderr=-1)
+        assert proc.returncode == 0 and proc.communicate() == (b'{}', b'')
+        with pytest.raises(batch.Denied):
+            script.subprocess.Popen(['synthetic', '--list'], stdout=-2, stderr=-1)
+    assert script.subprocess is original and calls == [('synthetic', ['--host', A])]
+
+
+@pytest.mark.parametrize('fault', ['low', 'pre', 'invalid', 'inventory', 'precedence',
+                                  'loader', 'worker', 'future-mixed', 'fork', 'queue', 'discovery', 'packaging',
+                                  'wire-missing', 'wire-signature', 'wire-not-callable'])
+def test_core_compat_detectable_failure_precedes_provider(native, monkeypatch, fault):
+    import ansible
+    from ansible.executor import interpreter_discovery
+    from ansible.executor.process.worker import WorkerProcess
+    from ansible.executor.task_queue_manager import FinalQueue
+    from ansible.plugins import action, loader
+    from ansible.plugins.inventory import script
+    from ansible.utils.multiprocessing import context as mp_context
+    from ansible.vars.manager import VariableManager
+    from tools import batch_execution as nb, native_transport as nt
+    source, calls, request, _, marker, _ = native
+    api = nb._core_capabilities(native_transport=True)
+    assert api.version == ansible.__version__
+    if fault in ('low', 'pre', 'invalid'):
+        monkeypatch.setattr(ansible, '__version__', {'low': '2.18.2', 'pre': '2.20.0rc1', 'invalid': 'unknown'}[fault])
+    elif fault == 'inventory':
+        # Compatible-looking parse signature, but no proved bounded hook.
+        def parse(self, inventory, loader, path, cache=False):
+            pytest.fail('UNQUALIFIED_PARSE')
+        monkeypatch.setattr(script.InventoryModule, 'parse', parse)
+    elif fault == 'precedence':
+        original = VariableManager.get_vars
+        def get_vars(self, *args, **kwargs):
+            result = original(self, *args, **kwargs)
+            if 'pqc_core_probe_value' in result:
+                result['pqc_core_probe_value'] = 'group'
+            return result
+        monkeypatch.setattr(VariableManager, 'get_vars', get_vars)
+    elif fault == 'loader':
+        monkeypatch.setattr(loader.inventory_loader, 'get', lambda *a, **k: object())
+    elif fault in ('worker', 'future-mixed'):
+        if fault == 'future-mixed':
+            # Negative capability control only, not a future-version PASS.
+            monkeypatch.setattr(ansible, '__version__', '3.0.0')
+        monkeypatch.setattr(WorkerProcess, '__init__', lambda self, unknown: None)
+    elif fault == 'fork':
+        monkeypatch.setattr(mp_context, 'get_start_method', lambda: 'spawn')
+    elif fault == 'queue':
+        monkeypatch.setattr(FinalQueue, 'send_task_result', lambda self, *args: None)
+    elif fault == 'discovery':
+        monkeypatch.setattr(interpreter_discovery, 'discover_interpreter', lambda *a, **k: '/bin/sh')
+    elif fault.startswith('wire-'):
+        from ansible.executor.task_result import _RawTaskResult
+        if fault == 'wire-missing':
+            monkeypatch.delattr(_RawTaskResult, 'as_wire_task_result')
+        elif fault == 'wire-signature':
+            monkeypatch.setattr(_RawTaskResult, 'as_wire_task_result', lambda self, required: None)
+        else:
+            monkeypatch.setattr(_RawTaskResult, 'as_wire_task_result', None)
+    else:
+        def configure(self, module_name, module_args, task_vars):
+            return ('unsupported',)
+        monkeypatch.setattr(action.ActionBase, '_configure_module', configure)
+    monkeypatch.setattr(nt, '_native_io', lambda *a, **k: pytest.fail('FORBIDDEN_IO'))
+    from multiprocessing.process import BaseProcess
+    monkeypatch.setattr(BaseProcess, 'start', lambda *a, **k: pytest.fail('FORBIDDEN_DISPATCH'))
+    path = source()
+    for cls in (nb._NativePlatformContext, nb._Context):
+        with pytest.raises(nb.Denied) as denied:
+            cls(path, request())
+        assert denied.value.reason == 'NATIVE_CONTEXT_UNVERIFIED'
+    assert calls() == [] and not marker.exists()
+
+
+@pytest.mark.parametrize('strict', [False, True])
+def test_core_compat_runtime_pin_and_drift(native, monkeypatch, strict):
+    import ansible
+    from ansible.executor.process.worker import WorkerProcess
+    from tools import batch_execution as nb, native_transport as nt
+    source, calls, request, _, marker, _ = native
+    api = nb._core_capabilities(native_transport=True)
+    if strict and api.family == 'classic':
+        with pytest.raises(nb.Denied, match='NATIVE_CONTEXT_UNVERIFIED'):
+            nb._Context(source('lookup'), request())
+        assert calls() == []
+        return
+    cls = nb._Context if strict else nb._NativePlatformContext
+    ctx = cls(source('lookup'), request())
+    assert ctx._core_api.version == ansible.__version__
+    assert ctx._core_api.family in ('classic', 'tagged')
+    assert nb._check_core_context(ctx, native_transport=not strict) == ctx._core_api
+    assert calls()[0] == ['--list'] and calls().count(['--list']) == 1
+    assert ['--host', A] in calls() and ['--host', B] in calls()
+    before = calls()
+    monkeypatch.setattr(WorkerProcess, 'run', lambda self: None)
+    monkeypatch.setattr(nt, '_native_io', lambda *a, **k: pytest.fail('FORBIDDEN_IO'))
+    with pytest.raises(nb.Denied) as denied:
+        (nb.execute_batch if strict else nb._execute_native_platform)(ctx)
+    assert denied.value.reason == 'NATIVE_CONTEXT_UNVERIFIED'
+    assert not ctx._batch_used and calls() == before and not marker.exists()
+
+
+def test_core_compat_classic_does_not_require_tagged_wire(monkeypatch):
+    # Control only the coherent-family selection seam on the real tagged
+    # runtime. This does not assert that an installed classic core was tested.
+    from tools import batch_execution as nb
+    from ansible.executor.task_result import _RawTaskResult
+    original = nb._core_family
+    def select_classic(*args, **kwargs):
+        assert original(*args, **kwargs) == 'tagged'
+        return original(*(['classic'] * 5), **kwargs)
+    monkeypatch.setattr(nb, '_core_family', select_classic)
+    monkeypatch.delattr(_RawTaskResult, 'as_wire_task_result')
+    assert nb._core_capabilities(native_transport=True).family == 'classic'
+    with pytest.raises(nb.Denied, match='NATIVE_CONTEXT_UNVERIFIED'):
+        nb._core_capabilities(native_transport=False)
+
+
+@pytest.mark.parametrize('family', ['tagged', 'classic'])
+@pytest.mark.parametrize('started', [False, True])
+def test_core_compat_result_slot_cross_family_sticky(monkeypatch, family, started):
+    nb, nt, slot, data = _a1_callback_slot(monkeypatch, 'platform', family=family)
+    slot.started.value = int(started)
+    fields = {'action': slot.module}
+    args = (slot.name, slot.task_id, data)
+    def classic(target):
+        target.send_task_result(*args, task_fields=fields)
+    def tagged(target):
+        target.send_task_result(_a1_wire(target, data, fields))
+    same, other = (tagged, classic) if family == 'tagged' else (classic, tagged)
+    # Positive control: both callback payloads really are admissible under
+    # their own protocol, with the identical target/task/action/receipt.
+    control = nt._ResultSlot(slot.run_id, slot.name, slot.task_id, slot.stage,
+                            slot.producer, family='classic' if family == 'tagged' else 'tagged')
+    control.started.value = control.packaged.value = 1
+    other(control)
+    assert control.read() == data['receipt'] and not nb._remote_poisoned()
+    other(slot)
+    assert slot.length.value == -1 and nb._remote_poisoned() is started
+    with pytest.raises(nb.Denied):
+        slot.read()
+    # Even after a real start and a valid pinned-family callback, rejection
+    # cannot be reversed; only the existing started latch semantics apply.
+    slot.started.value = 1
+    same(slot)
+    assert slot.length.value == -1 and nb._remote_poisoned()
+    with pytest.raises(nb.Denied):
+        slot.read()
+
+
+@pytest.mark.parametrize('family', [None, 'future', True])
+def test_core_compat_result_slot_unqualified_family(monkeypatch, family):
+    from tools import batch_execution as nb, native_transport as nt
+    with pytest.raises(nb.Denied, match='INVALID_NATIVE_RESULT'):
+        nt._ResultSlot('a1-run', A, 'task-1', 'metadata', family=family)
+
+
+@pytest.mark.parametrize('strict', [False, True], ids=['native', 'strict'])
+@pytest.mark.parametrize('point', ['recheck', 'projection'])
+def test_core_compat_initial_guard_real_timer(native, monkeypatch, tmp_path, strict, point):
+    import signal
+    from multiprocessing.process import BaseProcess
+    from tools import batch_execution as nb, native_transport as nt, scan_workflow as sw, run_store as rs
+    source, calls, request, _, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True, **_a1_flags())
+    cls = nb._Context if strict else nb._NativeCollectorA2Context
+    ctx = cls(source(overrides={A: common, B: common}), request(pqc_run_id='core-guard'))
+    before, state = calls(), _entry_cli_state()
+    root = tmp_path / 'private-store'; root.mkdir(mode=0o700)
+    rules = (ROOT / 'config/assessment_rules.yml').read_bytes()
+    original = nb._check_core_context
+    seen = []
+    budget = .8
+    def recheck(c, **kwargs):
+        assert c is ctx and kwargs == {'native_transport': not strict}
+        timer = signal.getitimer(signal.ITIMER_REAL)[0]
+        assert 0 < timer <= budget
+        seen.append(('recheck', time.monotonic() + timer))
+        if point == 'recheck':
+            time.sleep(2)
+            pytest.fail('RECHECK_NOT_INTERRUPTED')
+        answer = original(c, **kwargs)
+        time.sleep(.25)
+        return answer
+    def projection(*args, **kwargs):
+        timer = signal.getitimer(signal.ITIMER_REAL)[0]
+        assert 0 < timer <= budget - .20
+        end = time.monotonic() + timer
+        assert abs(end - seen[0][1]) < .05
+        seen.append(('projection', end))
+        time.sleep(2)
+        pytest.fail('PROJECTION_NOT_INTERRUPTED')
+    def forbidden(*args, **kwargs):
+        pytest.fail('FORBIDDEN_RESERVATION_OR_DISPATCH')
+    with monkeypatch.context() as m:
+        m.setattr(nb, '_GUARD_SECONDS', budget)
+        m.setattr(nb, '_check_core_context', recheck)
+        m.setattr(nb, '_project', projection)
+        m.setattr(sw._Control, 'reserve', forbidden)
+        m.setattr(sw._NativeControl, 'reserve', forbidden)
+        m.setattr(BaseProcess, 'start', forbidden)
+        m.setattr(nt, '_native_io', forbidden)
+        with rs.RunStore(root) as store:
+            start = time.monotonic()
+            if strict:
+                with pytest.raises(nb.Denied, match='BATCH_GUARD_TIMEOUT'):
+                    sw._execute_scan_workflow(ctx, store, rules)
+            else:
+                with pytest.raises(nb._Deadline):
+                    sw._execute_native_scan_workflow(ctx, store)
+            assert time.monotonic() - start < 1.8
+    assert [x[0] for x in seen] == (['recheck'] if point == 'recheck' else ['recheck', 'projection'])
+    assert ctx._batch_used is (point == 'projection')
+    assert _entry_cli_state() == state and calls() == before
+    assert not marker.exists() and not list(root.iterdir()) and not nb._remote_poisoned()
+    if point == 'recheck':
+        # The same unconsumed context can re-enter the actual native path;
+        # disabled collectors ensure no managed I/O on recovery.
+        answer = nb.execute_batch(ctx) if strict else nb._execute_native_collectors_a2(ctx)
+        assert answer[0] == 6 and ctx._batch_used
+        assert _entry_cli_state() == state and calls() == before and not marker.exists()
+
+
+@pytest.mark.parametrize('strict', [False, True], ids=['native', 'strict'])
+def test_core_compat_initial_guard_remaining_and_horizon(native, monkeypatch, tmp_path, strict):
+    import signal
+    from tools import batch_execution as nb, native_transport as nt, scan_workflow as sw, run_store as rs
+    source, calls, request, _, marker, _ = native
+    _a2_reset(monkeypatch, nb)
+    common = dict(ansible_python_interpreter='/usr/bin/python3', ansible_pipelining=True, **_a1_flags())
+    cls = nb._Context if strict else nb._NativeCollectorA2Context
+    ctx = cls(source(overrides={A: common, B: common}), request(pqc_run_id='core-guard-ok'))
+    before, state = calls(), _entry_cli_state()
+    root = tmp_path / 'private-store'; root.mkdir(mode=0o700)
+    rules = (ROOT / 'config/assessment_rules.yml').read_bytes()
+    recheck, project = nb._check_core_context, nb._project
+    ends, projected, reserved = [], [], []
+    def deadline():
+        timer = signal.getitimer(signal.ITIMER_REAL)[0]
+        assert timer > 0
+        return time.monotonic() + timer
+    def check(c, **kwargs):
+        ends.append(deadline())
+        answer = recheck(c, **kwargs)
+        time.sleep(.10)
+        return answer
+    def projection(*args, **kwargs):
+        end = deadline()
+        assert abs(end - ends[0]) < .05
+        assert end - time.monotonic() < nb._GUARD_SECONDS - .08
+        projected.append(end)
+        return project(*args, **kwargs)
+    if strict:
+        reserve = sw._Control.reserve
+        def observe(control, ledger):
+            assert abs(deadline() - ends[0]) < .05
+            reserved.append(True)
+            return reserve(control, ledger)
+        monkeypatch.setattr(sw._Control, 'reserve', observe)
+    else:
+        reserve = sw._NativeControl.reserve
+        def observe(control, session, horizon):
+            # No eligible hosts: the unchanged absolute run budget is
+            # started + 2 * GUARD + 5, not restarted after recheck.
+            assert abs(horizon - (ends[0] + nb._GUARD_SECONDS + 5)) < .05
+            reserved.append(True)
+            return reserve(control, session, horizon)
+        monkeypatch.setattr(sw._NativeControl, 'reserve', observe)
+    monkeypatch.setattr(nb, '_check_core_context', check)
+    monkeypatch.setattr(nb, '_project', projection)
+    monkeypatch.setattr(nt, '_native_io', lambda *a, **k: pytest.fail('FORBIDDEN_IO'))
+    with rs.RunStore(root) as store:
+        answer = (sw._execute_scan_workflow(ctx, store, rules) if strict else
+                  sw._execute_native_scan_workflow(ctx, store))
+    assert answer.batch_rc == 6 and ctx._batch_used and ends and projected and reserved == [True]
+    assert _entry_cli_state() == state and calls() == before and not marker.exists()
+
+
+def test_core_compat_entry_cli_recheck_timeout(native, monkeypatch, tmp_path, capsys):
+    import signal
+    from multiprocessing.process import BaseProcess
+    from tools import batch_execution as nb
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path)
+    seen = []
+    def recheck(ctx, **kwargs):
+        assert kwargs == {'native_transport': True}
+        assert 0 < signal.getitimer(signal.ITIMER_REAL)[0] <= .6
+        seen.append(ctx)
+        time.sleep(2)
+        pytest.fail('RECHECK_NOT_INTERRUPTED')
+    monkeypatch.setattr(nb, '_GUARD_SECONDS', .6)
+    monkeypatch.setattr(nb, '_check_core_context', recheck)
+    monkeypatch.setattr(BaseProcess, 'start', lambda *a, **k: pytest.fail('FORBIDDEN_DISPATCH'))
+    assert _entry_cli_invoke(f, capsys, rc=3) == (3, 'CONTROLLER_TIMEOUT')
+    assert len(seen) == 1 and not seen[0]._batch_used
+    assert f[3]() == [['--list']] and not f[5] and not f[2].exists() and not list(f[1].iterdir())
+
+
+@pytest.mark.parametrize('strict', [False, True], ids=['native', 'strict'])
+def test_core_compat_initial_guard_caller_interrupt(native, monkeypatch, strict):
+    import signal
+    from tools import batch_execution as nb, native_transport as nt
+    source, calls, request, _, marker, _ = native
+    cls = nb._Context if strict else nb._NativePlatformContext
+    ctx = cls(source(), request())
+    before = calls()
+    caller_error = KeyboardInterrupt('caller-owned interruption')
+    def caller(*args):
+        raise caller_error
+    def recheck(c, **kwargs):
+        assert c is ctx and signal.getitimer(signal.ITIMER_REAL)[0] > 0
+        os.kill(os.getpid(), signal.SIGINT)
+        pytest.fail('CALLER_INTERRUPT_NOT_DELIVERED')
+    previous = signal.signal(signal.SIGINT, caller)
+    try:
+        state = _entry_cli_state()
+        monkeypatch.setattr(nb, '_check_core_context', recheck)
+        monkeypatch.setattr(nt, '_native_io', lambda *a, **k: pytest.fail('FORBIDDEN_IO'))
+        with pytest.raises(KeyboardInterrupt) as caught:
+            (nb.execute_batch if strict else nb._execute_native_platform)(ctx)
+        assert caught.value is caller_error
+        assert _entry_cli_state() == state and not ctx._batch_used
+        assert calls() == before and not marker.exists()
+    finally:
+        signal.signal(signal.SIGINT, previous)
