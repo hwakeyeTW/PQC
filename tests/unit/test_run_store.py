@@ -1049,3 +1049,235 @@ if __name__ == '__main__' and len(sys.argv) >= 4 and sys.argv[1] == '__child__':
         w.finalize(d, batch_raw=raw(batch(s, d, rows, 0)), batch_rc=0)
         sys.exit(92)
     sys.exit(93)
+
+
+_C1_ENV = 'PQC_STORE_TRUSTED_ANCESTORS'
+
+
+def _c1_entry(path, **overrides):
+    s = path.stat()
+    return dict(path=str(path), uid=s.st_uid, gid=s.st_gid) | overrides
+
+
+def _c1_policy(monkeypatch, *entries):
+    monkeypatch.setenv(_C1_ENV, json.dumps(entries))
+
+
+def _c1_metadata(*paths):
+    return tuple((s.st_dev, s.st_ino, s.st_mode, s.st_uid, s.st_gid, s.st_ctime_ns)
+                 for s in (p.lstat() for p in paths))
+
+
+def _c1_fd_count():
+    return len(os.listdir('/proc/self/fd'))
+
+
+@pytest.fixture
+def c1_tree(root, monkeypatch):
+    monkeypatch.delenv(_C1_ENV, raising=False)
+    outer = root.parent / 'enterprise'; outer.mkdir(mode=0o700)
+    inner = outer / 'project'; inner.mkdir(mode=0o700)
+    reports = inner / 'reports'; reports.mkdir(mode=0o700)
+    outer.chmod(0o775); inner.chmod(0o2770)
+    return outer, inner, reports
+
+
+def test_store_path_c1_actual_group_setgid(c1_tree, monkeypatch):
+    outer, inner, reports = c1_tree
+    assert os.geteuid() != 0 and all(p.stat().st_uid == os.geteuid() for p in c1_tree)
+    assert stat.S_IMODE(outer.stat().st_mode) == 0o775
+    assert stat.S_IMODE(inner.stat().st_mode) == 0o2770
+    baseline = _c1_metadata(*c1_tree); count = _c1_fd_count()
+    error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    monkeypatch.setenv(_C1_ENV, '[]')
+    error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    _c1_policy(monkeypatch, _c1_entry(outer))
+    error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    actual = os.getxattr; checked = []
+    def getxattr(fd, attr):
+        assert type(fd) is int and attr == 'system.posix_acl_access'
+        s = os.fstat(fd)
+        checked.append((s.st_dev, s.st_ino))
+        return actual(fd, attr)
+    monkeypatch.setattr(os, 'getxattr', getxattr)
+    _c1_policy(monkeypatch, _c1_entry(outer), _c1_entry(inner))
+    with m.RunStore(reports) as store:
+        assert store._v3_root_identity == (reports.stat().st_dev, reports.stat().st_ino)
+    assert checked == [(p.stat().st_dev, p.stat().st_ino) for p in (outer, inner)]
+    assert baseline == _c1_metadata(*c1_tree) and count == _c1_fd_count()
+    # No caching, implicit group trust or leaked admission across invocations.
+    monkeypatch.delenv(_C1_ENV)
+    error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    assert count == _c1_fd_count() and baseline == _c1_metadata(*c1_tree)
+
+
+@pytest.mark.parametrize('defect', ['empty', 'object', 'null', 'malformed', 'duplicate-key',
+    'duplicate-path', 'missing-key', 'extra-key', 'not-object', 'bool-uid', 'bool-gid',
+    'float', 'string-id', 'negative', 'uid-sentinel', 'gid-sentinel', 'foreign-uid',
+    'nan', 'infinity', 'path-type', 'relative', 'trailing', 'double-slash', 'dot', 'dotdot',
+    'wildcard', 'glob', 'braces', 'nul', 'control', 'surrogate', 'root-slash', 'root-self',
+    'descendant', 'prefix', 'too-long', 'too-many', 'too-large', 'utf8-too-large', 'deep'])
+def test_store_path_c1_invalid_policy(c1_tree, monkeypatch, defect):
+    outer, inner, reports = c1_tree
+    # A strict tree must still reject malformed or unrelated explicit policy.
+    outer.chmod(0o700); inner.chmod(0o700)
+    entry = _c1_entry(outer); p = str(outer)
+    replacements = {'bool-uid': {'uid': True}, 'bool-gid': {'gid': False},
+        'float': {'uid': 1.0}, 'string-id': {'gid': '1'}, 'negative': {'gid': -1},
+        'uid-sentinel': {'uid': 4294967295}, 'gid-sentinel': {'gid': 4294967295},
+        'foreign-uid': {'uid': 4294967294 if os.geteuid() != 4294967294 else 4294967293},
+        'nan': {'uid': float('nan')}, 'infinity': {'gid': float('inf')}, 'path-type': {'path': 1},
+        'relative': {'path': p[1:]}, 'trailing': {'path': p+'/'}, 'double-slash': {'path': '/'+p},
+        'dot': {'path': p+'/.'}, 'dotdot': {'path': p+'/..'}, 'wildcard': {'path': p+'*'},
+        'glob': {'path': p+'[a]'}, 'braces': {'path': p+'{a,b}'}, 'nul': {'path': p+'\x00'},
+        'control': {'path': p+'\x7f'}, 'surrogate': {'path': p+'\ud800'}, 'root-slash': {'path': '/'},
+        'root-self': {'path': str(reports)}, 'descendant': {'path': str(reports/'child')},
+        'prefix': {'path': p[:-1]}, 'too-long': {'path': '/'+('x'*4096)},
+        'extra-key': {'other': 'synthetic-policy-sentinel'}}
+    if defect in replacements:
+        policy = json.dumps([entry | replacements[defect]])
+    elif defect == 'missing-key': policy = json.dumps([{'path': p, 'uid': entry['uid']}])
+    elif defect == 'duplicate-key': policy = json.dumps([entry])[:-2]+',"uid":0}]'
+    elif defect == 'duplicate-path': policy = json.dumps([entry, entry])
+    elif defect == 'too-many': policy = json.dumps([entry]*17)
+    elif defect == 'too-large': policy = '[]'+' '*16383
+    elif defect == 'utf8-too-large': policy = '["'+('\u00e9'*8192)+'"]'
+    elif defect == 'deep': policy = '['*1500+']'*1500
+    else: policy = {'empty': '', 'object': '{}', 'null': 'null', 'malformed': '[synthetic-policy-sentinel',
+                    'not-object': '[0]'}[defect]
+    before = _c1_metadata(*c1_tree); count = _c1_fd_count()
+    monkeypatch.setenv(_C1_ENV, policy)
+    # Bad policy is rejected even before the first filesystem open.
+    def unexpected(*args, **kwargs): pytest.fail('invalid policy opened a directory')
+    with monkeypatch.context() as mp:
+        mp.setattr(os, 'open', unexpected)
+        error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    assert before == _c1_metadata(*c1_tree) and count == _c1_fd_count()
+
+
+@pytest.mark.parametrize('defect', ['uid', 'gid', 'other-write', 'sticky-other-write',
+                                   'strict-mismatch', 'missing-api', 'acl-present', 'acl-empty',
+                                   'eacces', 'eio', 'enotsup', 'readback-drift'])
+def test_store_path_c1_fd_denials(c1_tree, monkeypatch, defect):
+    outer, inner, reports = c1_tree
+    outer_entry = _c1_entry(outer)
+    if defect == 'uid': outer_entry['uid'] = 0
+    if defect in ('gid', 'strict-mismatch'): outer_entry['gid'] ^= 1
+    if defect == 'strict-mismatch': outer.chmod(0o700)
+    if defect == 'other-write': outer.chmod(0o777)
+    if defect == 'sticky-other-write': outer.chmod(0o1777)
+    _c1_policy(monkeypatch, outer_entry, _c1_entry(inner))
+    original = os.getxattr; target = outer.stat().st_ino; seen = []
+    def lookup(fd, name):
+        assert type(fd) is int and name == 'system.posix_acl_access'
+        if os.fstat(fd).st_ino != target: return original(fd, name)
+        seen.append(fd)
+        if defect == 'acl-present': return b'synthetic-acl'
+        if defect == 'acl-empty': return b''
+        if defect == 'readback-drift':
+            outer.chmod(0o755)
+            raise OSError(errno.ENODATA, 'fixture')
+        raise OSError({'eacces': errno.EACCES, 'eio': errno.EIO, 'enotsup': errno.ENOTSUP}[defect],
+                      'synthetic-policy-sentinel')
+    if defect == 'missing-api': monkeypatch.delattr(os, 'getxattr')
+    if defect in ('acl-present','acl-empty','eacces','eio','enotsup','readback-drift'):
+        monkeypatch.setattr(os, 'getxattr', lookup)
+    before = _c1_metadata(*c1_tree); count = _c1_fd_count()
+    error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    if defect == 'readback-drift':
+        assert stat.S_IMODE(outer.stat().st_mode) == 0o755  # test-injected change only
+    else: assert before == _c1_metadata(*c1_tree)
+    assert count == _c1_fd_count()
+    if defect in ('acl-present','acl-empty','eacces','eio','enotsup','readback-drift'):
+        assert len(seen) == 1
+        with pytest.raises(OSError) as exc: os.fstat(seen[0])
+        assert exc.value.errno == errno.EBADF
+
+
+def test_store_path_c1_actual_access_acl(c1_tree, monkeypatch):
+    # Linux kernel POSIX ACL, not a path-based product check or setfacl dependency.
+    import struct
+    outer, inner, reports = c1_tree
+    named_uid = 65534 if os.geteuid() != 65534 else 65533
+    acl = struct.pack('<I', 2) + b''.join(struct.pack('<HHI', *row) for row in (
+        (1,7,0xffffffff),(2,4,named_uid),(4,7,0xffffffff),(16,7,0xffffffff),(32,5,0xffffffff)))
+    fd = os.open(outer, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.setxattr(fd, 'system.posix_acl_access', acl)
+        assert os.getxattr(fd, 'system.posix_acl_access')
+    finally: os.close(fd)
+    _c1_policy(monkeypatch, _c1_entry(outer), _c1_entry(inner))
+    before = _c1_metadata(*c1_tree); count = _c1_fd_count()
+    error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    assert _c1_metadata(*c1_tree) == before and _c1_fd_count() == count
+
+
+@pytest.mark.parametrize('owner,mode,accepted', [(0,0o775,True),(0,0o2775,True),
+    (0,0o1777,False),(4294967294,0o775,False)])
+def test_store_path_c1_owner_metadata_control(c1_tree, monkeypatch, owner, mode, accepted):
+    from types import SimpleNamespace
+    outer, inner, reports = c1_tree
+    outer.chmod(mode); target = outer.stat(); actual = os.fstat
+    def fstat(fd):
+        s = actual(fd)
+        if (s.st_dev,s.st_ino) != (target.st_dev,target.st_ino): return s
+        fields = {name:getattr(s,name) for name in ('st_dev','st_ino','st_mode','st_gid','st_ctime_ns')}
+        return SimpleNamespace(**fields, st_uid=owner)
+    # Metadata-only root/foreign owner control; actual nonroot directories/FDs/ACL.
+    monkeypatch.setattr(os, 'fstat', fstat)
+    _c1_policy(monkeypatch, _c1_entry(outer, uid=0), _c1_entry(inner))
+    count = _c1_fd_count()
+    if accepted:
+        with m.RunStore(reports): pass
+    else: error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    assert count == _c1_fd_count()
+
+
+@pytest.mark.parametrize('fault,reason', [('root-mode','UNSAFE_DIRECTORY'),('root-link','UNSAFE_DIRECTORY'),
+    ('ancestor-link','UNSAFE_DIRECTORY'),('filesystem','UNSUPPORTED_FILESYSTEM')])
+def test_store_path_c1_root_boundaries(c1_tree, monkeypatch, fault, reason):
+    outer, inner, reports = c1_tree
+    _c1_policy(monkeypatch, _c1_entry(outer), _c1_entry(inner))
+    if fault == 'root-mode': reports.chmod(0o770)
+    elif fault == 'root-link':
+        link = inner/'alias'; link.symlink_to(reports, target_is_directory=True); reports = link
+    elif fault == 'ancestor-link':
+        moved = outer/'moved'; inner.rename(moved); inner.symlink_to(moved, target_is_directory=True)
+    else: monkeypatch.setattr(m, '_fs_type', lambda fd: -1)
+    count = _c1_fd_count(); error(reason, m.RunStore, reports); assert _c1_fd_count() == count
+
+
+@pytest.mark.parametrize('defect', ['mode','hardlink'])
+def test_store_path_c1_internal_file_strict(c1_tree, monkeypatch, defect):
+    outer, inner, reports = c1_tree
+    _c1_policy(monkeypatch, _c1_entry(outer), _c1_entry(inner))
+    with m.RunStore(reports) as store:
+        complete(store)
+        p = reports/RID/'evidence.json'
+        if defect == 'mode': p.chmod(0o640)
+        else: os.link(p, reports/RID/'alias')
+        before = _c1_metadata(p)
+        error('UNSAFE_FILE', store.open, RID)
+        assert _c1_metadata(p) == before
+
+
+def test_store_path_c1_exact_limits_and_strict_acl_unchanged(root, monkeypatch):
+    # Sixteen distinct proper ancestors; bounded bytes including JSON whitespace.
+    parent = root; entries = []
+    for i in range(16):
+        parent = parent / ('layer'+str(i)); parent.mkdir(mode=0o700)
+        entries.append(_c1_entry(parent)); parent.chmod(0o770)
+    reports = parent/'reports'; reports.mkdir(mode=0o700)
+    policy = json.dumps(entries); assert len(policy) < 16384
+    monkeypatch.setenv(_C1_ENV, policy+' '*(16384-len(policy)))
+    with m.RunStore(reports): pass
+    monkeypatch.setenv(_C1_ENV, policy+' '*(16385-len(policy)))
+    error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    reports.chmod(0o770)
+    deeper = reports/'new-root'; deeper.mkdir(mode=0o700)
+    monkeypatch.setenv(_C1_ENV, json.dumps(entries+[_c1_entry(reports)]))
+    error('UNSAFE_ANCESTOR', m.RunStore, deeper)
+    monkeypatch.delenv(_C1_ENV)
+    # Unlisted strict ancestors do not require ACL xattr support.
+    monkeypatch.delattr(os, 'getxattr')
+    with m.RunStore(root): pass

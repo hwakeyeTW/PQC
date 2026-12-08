@@ -407,3 +407,49 @@ The existing offline B4 consumer chain retains history opt-in and immutable
 publication. No public execute mode, new source grant or new schema version
 is introduced. Namespace administration and real Controller/OL, Inventory,
 SSH, capacity, durability and browser qualification remain release QA (#28).
+
+## C1: explicit trusted Controller ancestors (opt-in)
+
+The existing strict root admission is the default. On a trusted local
+Controller invocation only, `PQC_STORE_TRUSTED_ANCESTORS` can explicitly admit
+specific group-writable **proper ancestors** of the existing private report
+root. It is not a CLI, Inventory, Host Vars, remote, or report-data authority.
+Unset or `[]` retains the previous strict/sticky rule without new ACL checks.
+For example (synthetic identities and paths only; do not derive trust from stat):
+
+```sh
+export PQC_STORE_TRUSTED_ANCESTORS='[{"path":"/example","uid":0,"gid":0},{"path":"/example/pqc","uid":1000,"gid":1000}]'
+```
+
+Use a trusted local environment for each invocation (including Catalog,
+Renderer, Checker and Legacy Import); keep the policy stable for the operation.
+A UTF-8 JSON array is bounded to 16 KiB and 16 entries. Each object has exactly
+`path`, `uid`, `gid`, no duplicate keys or paths. Paths are exact canonical
+absolute lexical proper ancestors, at most 4096 characters; no glob, traversal,
+root `/`, report-root itself, descendant or unrelated prefix. UID and GID are
+integers (not booleans) from 0 to 4294967294; UID must be root or effective UID.
+All explicit entries are checked, even if the directory is already strict.
+
+Each actual opened ancestor FD must match UID/GID, have no other-write bit,
+and have no POSIX access ACL: only `os.getxattr(fd, 'system.posix_acl_access')`
+returning ENODATA proves absence. Access ACL presence, unknown support or errors
+fail closed. Group-write and setgid are allowed only for the explicitly
+admitted ancestor; no group membership inference. Unlisted ancestors retain
+the original rule, including the original root-owned sticky exception.
+Invalid or mismatched policy/ACL is `UNSAFE_ANCESTOR`, with no policy value,
+path or identity in the error. The native CLI rejects before provider or
+managed dispatch/reservation at ROOT_OPEN (RC8, NOT_STARTED).
+
+An operator must independently verify trusted group membership and directory
+management, including that there are no untrusted writers. This admits the
+specified namespace administrators (rename/replacement and availability risk);
+it is an admission snapshot, not monitoring, an expected-inode guarantee before
+open, or protection against malicious trusted groups, root or the same UID.
+No chmod/chown/ACL repair, filesystem expansion or symlink following. The report
+root and internal directories remain effective-UID-owned 0700; files remain
+0600, same-device and single-link with existing identity, lock, deadline,
+no-replace, fsync, immutable publication and recovery rules. Existing pinned
+root authority is not reopened merely because the lexical path is renamed;
+Catalog/Portal reopens and identity rechecks remain unchanged. NFS live Store
+remains unsupported. No policy data is recorded in artifacts or forwarded to
+managed hosts; the local trusted provider may inherit normal process environment.

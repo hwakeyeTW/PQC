@@ -323,21 +323,95 @@ def _fs_type(fd):
     return buf[0] & 0xffffffff
 
 
-def _check_dir(fd, device=None, *, ancestor=False):
-    s = os.fstat(fd)
+def _trusted_ancestors(parts):
+    """One bounded Controller-local admission policy; no path resolution."""
+    raw = os.environ.get('PQC_STORE_TRUSTED_ANCESTORS')
+    if raw is None:
+        return {}
+
+    def unique(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError
+            obj[key] = value
+        return obj
+
+    def nonfinite(_):
+        raise ValueError
+
+    try:
+        require(len(raw) <= 16384 and len(raw.encode('utf-8')) <= 16384,
+                'UNSAFE_ANCESTOR')
+        entries = json.loads(raw, object_pairs_hook=unique, parse_constant=nonfinite)
+        require(type(entries) is list and len(entries) <= 16, 'UNSAFE_ANCESTOR')
+        allowed = {}
+        for entry in entries:
+            require(type(entry) is dict and entry.keys() == {'path', 'uid', 'gid'},
+                    'UNSAFE_ANCESTOR')
+            path, uid, gid = entry['path'], entry['uid'], entry['gid']
+            require(type(uid) is int and type(gid) is int and
+                    0 <= uid <= 4294967294 and 0 <= gid <= 4294967294 and
+                    uid in (0, os.geteuid()), 'UNSAFE_ANCESTOR')
+            require(type(path) is str and 0 < len(path) <= 4096 and path.startswith('/') and
+                    not any(c in '*?[]{}' or ord(c) < 32 or 127 <= ord(c) <= 159 or
+                            0xd800 <= ord(c) <= 0xdfff for c in path), 'UNSAFE_ANCESTOR')
+            components = path[1:].split('/')
+            require(all(c not in ('', '.', '..') for c in components) and
+                    len(components) < len(parts) and parts[:len(components)] == components and
+                    path not in allowed, 'UNSAFE_ANCESTOR')
+            allowed[path] = (uid, gid)
+        return allowed
+    except (ValueError, UnicodeError, RecursionError):
+        raise StoreError('UNSAFE_ANCESTOR') from None
+
+
+def _check_trusted_ancestor(fd, s, expected):
+    require((s.st_uid, s.st_gid) == expected and s.st_uid in (0, os.geteuid()) and
+            not s.st_mode & stat.S_IWOTH, 'UNSAFE_ANCESTOR')
+    # Only a negative FD-based Linux access-ACL lookup proves absence.
+    # A successful lookup (even empty bytes) or unknown status is not trusted.
+    try:
+        os.getxattr(fd, 'system.posix_acl_access')
+    except OSError as exc:
+        if exc.errno != errno.ENODATA:
+            raise StoreError('UNSAFE_ANCESTOR') from None
+    except (AttributeError, NotImplementedError, TypeError, ValueError):
+        raise StoreError('UNSAFE_ANCESTOR') from None
+    else:
+        raise StoreError('UNSAFE_ANCESTOR')
+    try:
+        after = os.fstat(fd)
+    except OSError:
+        raise StoreError('UNSAFE_ANCESTOR') from None
+    fields = ('st_dev', 'st_ino', 'st_mode', 'st_uid', 'st_gid', 'st_ctime_ns')
+    require(all(getattr(after, name) == getattr(s, name) for name in fields),
+            'UNSAFE_ANCESTOR')
+
+
+def _check_dir(fd, device=None, *, ancestor=False, trusted_ancestor=None):
+    try:
+        s = os.fstat(fd)
+    except OSError:
+        if trusted_ancestor is not None:
+            raise StoreError('UNSAFE_ANCESTOR') from None
+        raise
     require(stat.S_ISDIR(s.st_mode) and (device is None or s.st_dev == device),
             'UNSAFE_DIRECTORY')
     mode = stat.S_IMODE(s.st_mode)
     if ancestor:
-        require(s.st_uid in (0, os.geteuid()) and
-                (not mode & 0o022 or (s.st_uid == 0 and bool(mode & stat.S_ISVTX))),
-                'UNSAFE_ANCESTOR')
+        if trusted_ancestor is not None:
+            _check_trusted_ancestor(fd, s, trusted_ancestor)
+        else:
+            require(s.st_uid in (0, os.geteuid()) and
+                    (not mode & 0o022 or (s.st_uid == 0 and bool(mode & stat.S_ISVTX))),
+                    'UNSAFE_ANCESTOR')
     else:
         require(s.st_uid == os.geteuid() and mode == 0o700, 'UNSAFE_DIRECTORY')
     return s
 
 
-def _open_dir(parent, name, device, *, ancestor=False):
+def _open_dir(parent, name, device, *, ancestor=False, trusted_ancestor=None):
     _storage_point()
     try:
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -347,7 +421,7 @@ def _open_dir(parent, name, device, *, ancestor=False):
     except OSError:
         raise StoreError('UNSAFE_DIRECTORY') from None
     try:
-        _check_dir(fd, device, ancestor=ancestor)
+        _check_dir(fd, device, ancestor=ancestor, trusted_ancestor=trusted_ancestor)
         _storage_point()
         return fd
     except BaseException:
@@ -363,11 +437,15 @@ def _root(path):
             '\x00' not in path, 'INVALID_ROOT')
     parts = path[1:].split('/')
     require(all(p not in ('', '.', '..') for p in parts), 'INVALID_ROOT')
+    allowed = _trusted_ancestors(parts)
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         _check_dir(fd, ancestor=True)
+        prefix = ''
         for i, name in enumerate(parts):
-            nxt = _open_dir(fd, name, None, ancestor=i < len(parts)-1)
+            prefix += '/' + name
+            nxt = _open_dir(fd, name, None, ancestor=i < len(parts)-1,
+                            trusted_ancestor=allowed.get(prefix))
             os.close(fd)
             fd = nxt
         require(_fs_type(fd) in LOCAL_FS, 'UNSUPPORTED_FILESYSTEM')
