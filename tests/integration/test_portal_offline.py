@@ -533,3 +533,69 @@ def test_catalog_generation_case_alias_late(tmp_path, monkeypatch, fault):
     assert len(injected) == 1 and first_pass == [True]
     assert exc.value.code == ('PORTAL_PATH_COLLISION' if fault == 'alias' else 'ARTIFACT_CHANGED')
     assert snapshot(root) == injected[0]
+
+
+def test_store_path_c1_legacy_import_subprocess(tmp_path, monkeypatch, capsys):
+    env = 'PQC_STORE_TRUSTED_ANCESTORS'; root = tmp_path/'reports'; root.mkdir(mode=0o700)
+    tmp_path.chmod(0o775); s = tmp_path.stat()
+    policy = [dict(path=str(tmp_path), uid=s.st_uid, gid=s.st_gid)]
+    monkeypatch.setenv(env, json.dumps(policy))
+    with offline(monkeypatch):
+        pub = legacy(root, tmp_path, 'c1-legacy')
+        portal.render_run(root, 'c1-legacy')
+        cat.build_catalog(root, with_v3=True)
+        with rs.RunStore(root) as store: assert store.open('c1-legacy') == pub
+    before = snapshot(root)
+    # A real offline CLI subprocess inherits the trusted Controller env. It
+    # cannot open the store without it. Kernel offline guard is inherited.
+    import jsonschema
+    cmd = [sys.executable, '-B', '-m', 'tools.check_portal', '--report-root', str(root), '--with-v3']
+    child_env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+        (str(ROOT), str(Path(jsonschema.__file__).resolve().parents[1]))))
+    good = subprocess.run(cmd, cwd=tmp_path, env=child_env, capture_output=True, timeout=30)
+    assert good.returncode == 0, (good.stdout, good.stderr)
+    strict = dict(child_env); strict.pop(env)
+    bad = subprocess.run(cmd, cwd=tmp_path, env=strict, capture_output=True, timeout=30)
+    assert bad.returncode != 0 and b'UNSAFE_ANCESTOR' in bad.stderr+bad.stdout
+    wrong = dict(child_env); wrong[env] = json.dumps([policy[0] | {'gid':s.st_gid ^ 1}])
+    rejected = subprocess.run(cmd, cwd=tmp_path, env=wrong, capture_output=True, timeout=30)
+    assert rejected.returncode != 0 and b'UNSAFE_ANCESTOR' in rejected.stderr+rejected.stdout
+    assert all(str(tmp_path).encode() not in p.stdout+p.stderr for p in (good,bad,rejected))
+    capsys.readouterr()
+    monkeypatch.setenv(env, wrong[env])
+    source = tmp_path/'legacy-input.json'; source_before = source.read_bytes()
+    with offline(monkeypatch):
+        assert import_reports.main(['--input', str(source), '--format', 'legacy-per-host',
+            '--run-id', 'c1-refused', '--recorded-at', overview.END, '--origin-ref',
+            'anonymous-fixture', '--report-root', str(root)]) == 3
+    assert json.loads(capsys.readouterr().err) == {'reason_code': 'UNSAFE_ANCESTOR'}
+    assert source.read_bytes() == source_before and snapshot(root) == before
+    now = tmp_path.stat(); assert (now.st_uid,now.st_gid,now.st_mode) == (s.st_uid,s.st_gid,s.st_mode)
+
+
+def test_store_path_c1_v3_recovery(tmp_path, monkeypatch):
+    tmp_path.chmod(0o775); s = tmp_path.stat()
+    monkeypatch.setenv('PQC_STORE_TRUSTED_ANCESTORS', json.dumps([
+        dict(path=str(tmp_path),uid=s.st_uid,gid=s.st_gid)]))
+    # Original real unprepared recovery and UNKNOWN/NOT_ATTEMPTED oracle.
+    test_actual_recovery_and_unknown(tmp_path, monkeypatch)
+    root = tmp_path/'reports'; before = snapshot(root)
+    monkeypatch.setenv('PQC_STORE_TRUSTED_ANCESTORS', '[]')
+    with offline(monkeypatch):
+        for call in (lambda: rs.RunStore(root), lambda: cat.build_catalog(root,with_v3=True),
+                     lambda: portal.render_run(root,native.RID,with_portal_v7=True),
+                     lambda: checker.check_portal(root,with_v3=True)):
+            with pytest.raises(rs.StoreError,match='^UNSAFE_ANCESTOR$'): call()
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize('operation', ['pinned', 'store-identity', 'portal-identity'])
+def test_store_path_c1_retains_root_identity(tmp_path, monkeypatch, operation):
+    root = tmp_path/'reports'; root.mkdir(mode=0o700)
+    tmp_path.chmod(0o775); s = tmp_path.stat()
+    monkeypatch.setenv('PQC_STORE_TRUSTED_ANCESTORS', json.dumps([
+        dict(path=str(tmp_path),uid=s.st_uid,gid=s.st_gid)]))
+    with offline(monkeypatch):
+        if operation == 'pinned': native.test_c4a_pinned_root_not_reopened(root, monkeypatch)
+        elif operation == 'store-identity': native.test_c4a_identity_after_lock(root, monkeypatch, 'open', 'root')
+        else: history_fixture.test_history_v3_identity_drift_before_output(root, monkeypatch, 'root')

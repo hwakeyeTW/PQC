@@ -7852,7 +7852,7 @@ def _entry_cli_state():
 
 def _entry_cli_fixture(native, monkeypatch, tmp_path, *, kind='key', rid='entry-cli',
                        profile='baseline', authority=None, raw_update=None, host_update=None,
-                       provider_mode='inline', behavior='normal'):
+                       provider_mode='inline', behavior='normal', report_parent=None):
     from tools import batch_execution as nb, native_transport as nt, scan_collectors as br
     from tools import run_store as rs, run_store_v3 as v3
     source, calls, request, cfg, marker, _ = native
@@ -7868,7 +7868,7 @@ def _entry_cli_fixture(native, monkeypatch, tmp_path, *, kind='key', rid='entry-
     if rid is not None: raw['pqc_run_id'] = rid
     if raw_update: raw.update(raw_update)
     scope = tmp_path/'scope.json'; scope.write_text(json.dumps(raw))
-    root = tmp_path/'private-store'; root.mkdir(mode=0o700)
+    root = (tmp_path if report_parent is None else report_parent)/'private-store'; root.mkdir(mode=0o700)
     argv = ['-i', path, '--scope-file', str(scope), '--execute', '--report-root', str(root)]
     if authority is not None: argv += ['--inventory-authority-id', authority]
     def io(original, argv, in_data, *args, **kw):
@@ -8336,9 +8336,10 @@ def test_native_transport_entry_cli_lookup(native,monkeypatch,tmp_path,capsys):
     assert not f[2].exists() and len(f[5])==1
 
 
-def test_native_transport_entry_cli_offline_consumers(native,monkeypatch,tmp_path,capsys):
+def test_native_transport_entry_cli_offline_consumers(native,monkeypatch,tmp_path,capsys,*,report_parent=None):
     from tools import run_store as rs, run_catalog as cat, render_portal as portal, check_portal as checker
-    f=_entry_cli_fixture(native,monkeypatch,tmp_path,kind='all',authority='fixture-authority')
+    f=_entry_cli_fixture(native,monkeypatch,tmp_path,kind='all',authority='fixture-authority',
+                         report_parent=report_parent)
     code,result=_entry_cli_invoke(f,capsys,rc=5)
     root=f[1];rid=result['run_id'];assert result['publication_state']=='PUBLISHED'
     before=_b4c_disk(root/rid);trace=f[2].read_bytes()
@@ -10268,3 +10269,60 @@ def test_core_compat_initial_guard_caller_interrupt(native, monkeypatch, strict)
         assert calls() == before and not marker.exists()
     finally:
         signal.signal(signal.SIGINT, previous)
+
+
+@pytest.mark.parametrize('kind', ['missing', 'empty', 'uid', 'gid', 'invalid', 'acl'])
+def test_store_path_c1_native_root_denial(native, monkeypatch, tmp_path, capsys, kind):
+    import errno
+    import stat
+    from tools import run_store as rs
+    env = 'PQC_STORE_TRUSTED_ANCESTORS'
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path)
+    root = f[1]; parent = root.parent
+    parent.chmod(0o775)
+    entry = dict(path=str(parent), uid=parent.stat().st_uid, gid=parent.stat().st_gid)
+    monkeypatch.delenv(env, raising=False)
+    if kind == 'empty': monkeypatch.setenv(env, '[]')
+    elif kind == 'invalid': monkeypatch.setenv(env, '[synthetic-policy-sentinel')
+    elif kind != 'missing':
+        if kind == 'uid': entry['uid'] = 0
+        elif kind == 'gid': entry['gid'] ^= 1
+        elif kind == 'acl':
+            actual = os.getxattr; target = parent.stat().st_ino
+            def lookup(fd, attr):
+                assert type(fd) is int
+                if os.fstat(fd).st_ino == target: raise OSError(errno.EIO, 'synthetic-policy-sentinel')
+                return actual(fd, attr)
+            monkeypatch.setattr(os, 'getxattr', lookup)
+        monkeypatch.setenv(env, json.dumps([entry]))
+    count = len(os.listdir('/proc/self/fd')); before = parent.stat()
+    code, result = _entry_cli_invoke(f, capsys, rc=8)
+    assert result['reason_code'] == 'ROOT_OPEN_FAILED' and result['stage'] == 'ROOT_OPEN'
+    assert result['publication_state'] == 'NOT_STARTED' and result['batch_rc'] is result['run_state'] is None
+    assert result['store_code'] == 'UNSAFE_ANCESTOR'
+    assert 'synthetic-policy-sentinel' not in json.dumps(result) and str(parent) not in json.dumps(result)
+    assert not f[3]() and not f[4] and not f[5] and not f[2].exists() and not list(root.iterdir())
+    after = parent.stat()
+    assert (before.st_mode,before.st_uid,before.st_gid,before.st_ino,before.st_ctime_ns) == (
+            after.st_mode,after.st_uid,after.st_gid,after.st_ino,after.st_ctime_ns)
+    assert stat.S_IMODE(after.st_mode) == 0o775 and len(os.listdir('/proc/self/fd')) == count
+
+
+def test_store_path_c1_native_offline_consumers(native, monkeypatch, tmp_path, capsys):
+    # Reuse all original real CLI/V3/Catalog/Portal/Checker/no-op assertions.
+    from tools import run_store as rs
+    import stat
+    # Report policy must not relax the independent SSH configuration proof.
+    parent = tmp_path/'store-parent'; parent.mkdir(mode=0o700); parent.chmod(0o775)
+    s = parent.stat()
+    assert s.st_uid == os.geteuid() != 0 and stat.S_IMODE(s.st_mode) == 0o775
+    monkeypatch.setenv('PQC_STORE_TRUSTED_ANCESTORS', json.dumps([
+        dict(path=str(parent),uid=s.st_uid,gid=s.st_gid)]))
+    test_native_transport_entry_cli_offline_consumers(native, monkeypatch, tmp_path, capsys, report_parent=parent)
+    now = parent.stat()
+    assert (now.st_mode,now.st_uid,now.st_gid,now.st_ino) == (s.st_mode,s.st_uid,s.st_gid,s.st_ino)
+    # The same bytes remain protected if the next invocation opts out.
+    root = parent/'private-store'; before = _b4c_disk(root/'entry-cli')
+    monkeypatch.delenv('PQC_STORE_TRUSTED_ANCESTORS')
+    with pytest.raises(rs.StoreError, match='^UNSAFE_ANCESTOR$'): rs.RunStore(root)
+    assert _b4c_disk(root/'entry-cli') == before
