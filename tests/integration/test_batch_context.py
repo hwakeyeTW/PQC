@@ -10326,3 +10326,62 @@ def test_store_path_c1_native_offline_consumers(native, monkeypatch, tmp_path, c
     monkeypatch.delenv('PQC_STORE_TRUSTED_ANCESTORS')
     with pytest.raises(rs.StoreError, match='^UNSAFE_ANCESTOR$'): rs.RunStore(root)
     assert _b4c_disk(root/'entry-cli') == before
+
+
+def _c2_report_acl(parent):
+    """Install a real access ACL on the synthetic report ancestor only."""
+    import struct
+    writer = 42421
+    raw = struct.pack('<I', 2) + b''.join(struct.pack('<HHI', *row) for row in (
+        (1,7,0xffffffff),(4,7,0xffffffff),(8,7,writer),(16,7,0xffffffff),(32,5,0xffffffff)))
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.setxattr(fd, 'system.posix_acl_access', raw)
+        assert os.getxattr(fd, 'system.posix_acl_access') == raw
+    finally: os.close(fd)
+    s = parent.stat()
+    assert s.st_uid == os.geteuid() != 0
+    return dict(path=str(parent),uid=s.st_uid,gid=s.st_gid,
+                acl_writers=dict(uids=[],gids=[writer])), raw
+
+
+def test_store_path_c2_native_acl_writer_denial(native, monkeypatch, tmp_path, capsys):
+    parent = tmp_path/'store-parent'; parent.mkdir(mode=0o700)
+    entry, acl = _c2_report_acl(parent)
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path, report_parent=parent)
+    # Explicit ACL opt-in but omit the actual effective group writer.
+    entry['acl_writers']['gids'] = []
+    monkeypatch.setenv('PQC_STORE_TRUSTED_ANCESTORS', json.dumps([entry]))
+    before = parent.stat(); root_before = f[1].stat(); count = len(os.listdir('/proc/self/fd'))
+    code, result = _entry_cli_invoke(f, capsys, rc=8)
+    assert result['reason_code'] == 'ROOT_OPEN_FAILED' and result['stage'] == 'ROOT_OPEN'
+    assert result['store_code'] == 'UNSAFE_ANCESTOR' and result['publication_state'] == 'NOT_STARTED'
+    assert result['batch_rc'] is result['run_state'] is None
+    assert not f[3]() and not f[4] and not f[5] and not f[2].exists() and not list(f[1].iterdir())
+    assert str(parent) not in json.dumps(result) and '42421' not in json.dumps(result)
+    def identity(s): return (s.st_dev,s.st_ino,s.st_mode,s.st_uid,s.st_gid,s.st_ctime_ns)
+    assert identity(parent.stat()) == identity(before) and identity(f[1].stat()) == identity(root_before)
+    assert os.getxattr(parent, 'system.posix_acl_access') == acl
+    assert len(os.listdir('/proc/self/fd')) == count
+
+
+def test_store_path_c2_native_acl_offline_consumers(native, monkeypatch, tmp_path, capsys):
+    from tools import run_store as rs, run_catalog as cat, render_portal as portal, check_portal as checker
+    parent = tmp_path/'store-parent'; parent.mkdir(mode=0o700)
+    entry, acl = _c2_report_acl(parent)
+    monkeypatch.setenv('PQC_STORE_TRUSTED_ANCESTORS', json.dumps([entry]))
+    s = parent.stat()
+    # Keep every original real native consumer assertion, including opt-in,
+    # core immutability, the V7 checker, no-op and single provider load.
+    test_native_transport_entry_cli_offline_consumers(native, monkeypatch, tmp_path, capsys, report_parent=parent)
+    now = parent.stat()
+    assert (now.st_mode,now.st_uid,now.st_gid,now.st_ino) == (s.st_mode,s.st_uid,s.st_gid,s.st_ino)
+    assert os.getxattr(parent, 'system.posix_acl_access') == acl
+    root = parent/'private-store'; before = _b4c_disk(root/'entry-cli'); catalog = _b4c_catalog_bytes(root)
+    entry['acl_writers']['gids'] = []
+    monkeypatch.setenv('PQC_STORE_TRUSTED_ANCESTORS', json.dumps([entry]))
+    for call in (lambda: rs.RunStore(root), lambda: cat.build_catalog(root,with_v3=True),
+                 lambda: portal.render_run(root,'entry-cli',with_portal_v7=True),
+                 lambda: checker.check_portal(root,with_v3=True)):
+        with pytest.raises(rs.StoreError, match='^UNSAFE_ANCESTOR$'): call()
+    assert before == _b4c_disk(root/'entry-cli') and catalog == _b4c_catalog_bytes(root)

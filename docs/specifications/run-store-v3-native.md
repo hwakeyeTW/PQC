@@ -453,3 +453,54 @@ root authority is not reopened merely because the lexical path is renamed;
 Catalog/Portal reopens and identity rechecks remain unchanged. NFS live Store
 remains unsupported. No policy data is recorded in artifacts or forwarded to
 managed hosts; the local trusted provider may inherit normal process environment.
+
+## C2: explicit POSIX access ACL writer compatibility (opt-in)
+
+The C1 policy and strict default above remain unchanged for three-field
+entries. An explicit proper ancestor can instead use exactly four fields,
+adding `acl_writers` (an object with exactly `uids` and `gids`, each a list
+of distinct integer IDs in 0..4294967294; no booleans or names). UID and GID
+are separate namespaces. For example (synthetic IDs and paths):
+
+```sh
+export PQC_STORE_TRUSTED_ANCESTORS='[{"path":"/example","uid":0,"gid":1000,"acl_writers":{"uids":[],"gids":[2000,2001]}}]'
+```
+
+The original JSON size/count, path, identity and trusted-local-invocation
+limits apply. The operator must explicitly authorize the identities; no
+policy is inferred from the ACL, stat, directory-service membership or
+Inventory. Empty lists allow a valid ACL with no effective named writer.
+Unused grants are permitted, not an exact ACL fingerprint. Omission of the
+fourth field still rejects any access ACL, even empty successful lookup;
+`ENODATA` is accepted in either mode. Unset or `[]` still uses strict rules.
+
+For a four-field entry, the same opened directory FD must match the expected
+UID/GID, root or effective UID ownership and no other-write. The Linux access
+ACL xattr must either be absent (`ENODATA`) or be a valid, bounded (64 KiB)
+version-2 little-endian ACL with canonical tag order, correct qualifier and
+permission fields, required unique base entries, and a mask whenever there
+are named entries. Owner and other permissions must match stat mode, and
+stat's group class must match the mask (or owning group without a mask).
+Malformed, unreadable, unsupported or inconsistent ACLs fail closed; the
+same FD metadata stability recheck still applies. No ACL data, IDs, path or
+raw policy appears in the fixed `UNSAFE_ANCESTOR` error.
+
+The owning user/group are trusted under the original C1 identity contract.
+A named user or group has effective write permission if its write bit survives
+the ACL mask (even without search permission). Every such named identity,
+including a named entry with the same number as the owning user/group,
+must be explicitly listed in its corresponding UID/GID list. Read/search
+only and masked-out write need no additional grant. The mask is not a
+principal, and other-write is never admitted. Default ACLs do not establish
+current access writers; inherited permissions still must satisfy the original
+report root, inner directory and file checks. No ACL repair or name resolution
+is performed. The policy assumes the ordinary Controller numeric ID namespace;
+no new idmapped mount or special namespace support is introduced.
+
+The owner, owning group and explicitly authorized named writers and their
+administrators are trusted namespace managers. This remains a point-in-time
+admission check, not ongoing ACL monitoring or protection against malicious
+trusted writers, root or the same UID. The original strict/sticky, NOFOLLOW,
+0700/0600, same-device, local filesystem, identity, pinning, lock, cleanup,
+publication and recovery contracts and CLI error vocabulary remain unchanged.
+Actual Controller/XFS/ACL/group trust and release QA remain subject to #28.

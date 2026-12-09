@@ -1281,3 +1281,288 @@ def test_store_path_c1_exact_limits_and_strict_acl_unchanged(root, monkeypatch):
     # Unlisted strict ancestors do not require ACL xattr support.
     monkeypatch.delattr(os, 'getxattr')
     with m.RunStore(root): pass
+
+
+# C2: use actual kernel access ACLs on private synthetic directories, and
+# bounded FD observation controls only for malformed data/faults the kernel
+# will not permit us to install.
+def _c2_acl_bytes(rows, version=2):
+    import struct
+    return struct.pack('<I', version) + b''.join(struct.pack('<HHI', *row) for row in rows)
+
+
+_C2_UNDEF = 0xffffffff
+_C2_UID = 42420
+_C2_GID = 42421
+
+
+def _c2_rows(*, users=(), groups=(), owner=7, owning_group=7, mask=7, other=5):
+    return [(1, owner, _C2_UNDEF), *[(2, perm, uid) for uid, perm in users],
+            (4, owning_group, _C2_UNDEF), *[(8, perm, gid) for gid, perm in groups],
+            *([] if mask is None else [(16, mask, _C2_UNDEF)]), (32, other, _C2_UNDEF)]
+
+
+def _c2_kernel_acl(path, rows, attr='system.posix_acl_access'):
+    raw = _c2_acl_bytes(rows)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.setxattr(fd, attr, raw)
+        # The real kernel must retain the ACL for the positive test.
+        assert os.getxattr(fd, attr) == raw
+    finally:
+        os.close(fd)
+    return raw
+
+
+def _c2_entry(path, uids=(), gids=(), **overrides):
+    return _c1_entry(path, **({'acl_writers': {'uids': list(uids), 'gids': list(gids)}} | overrides))
+
+
+@pytest.mark.parametrize('users,groups,mask,uids,gids,accepted', [
+    (((_C2_UID, 5),), ((_C2_GID, 4),), 7, (), (), True),
+    (((_C2_UID, 7),), ((_C2_GID, 7),), 5, (), (), True),
+    (((_C2_UID, 7),), (), 7, (_C2_UID,), (), True),
+    ((), ((_C2_GID, 7),), 7, (), (_C2_GID,), True),
+    (((_C2_UID, 7),), ((_C2_GID, 7),), 7, (_C2_UID,), (_C2_GID,), True),
+    (((_C2_UID, 7),), (), 7, (), (), False),
+    ((), ((_C2_GID, 7),), 7, (), (), False),
+    (((_C2_UID, 2),), (), 7, (), (_C2_UID,), False),
+    ((), ((_C2_GID, 2),), 7, (_C2_GID,), (), False),
+    (((_C2_UID, 2),), (), 7, (_C2_UID, 4294967294), (), True),
+    ((), ((_C2_GID, 2),), 7, (), (_C2_GID, 4294967294), True),
+], ids=['readonly', 'masked-write', 'named-user', 'named-group', 'both',
+        'deny-user', 'deny-group', 'deny-uid-in-gids', 'deny-gid-in-uids',
+        'write-without-search-user', 'write-without-search-group'])
+def test_store_path_c2_kernel_effective_writers(c1_tree, monkeypatch, users, groups,
+                                                mask, uids, gids, accepted):
+    outer, inner, reports = c1_tree
+    assert os.geteuid() != 0
+    raw = _c2_kernel_acl(outer, _c2_rows(users=users, groups=groups, mask=mask))
+    before = _c1_metadata(*c1_tree); count = _c1_fd_count()
+    # The legacy three-field policy still rejects every actual ACL.
+    _c1_policy(monkeypatch, _c1_entry(outer), _c1_entry(inner))
+    error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    _c1_policy(monkeypatch, _c2_entry(outer, uids, gids), _c2_entry(inner))
+    actual = os.getxattr; seen = []
+    def lookup(fd, attr):
+        assert type(fd) is int and attr == 'system.posix_acl_access'
+        if os.fstat(fd).st_ino == outer.stat().st_ino:
+            seen.append(fd)
+        return actual(fd, attr)
+    with monkeypatch.context() as mp:
+        mp.setattr(os, 'getxattr', lookup)
+        if accepted:
+            with m.RunStore(reports) as store:
+                assert store._v3_root_identity == (reports.stat().st_dev, reports.stat().st_ino)
+        else:
+            error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    assert len(seen) == 1 and _c1_fd_count() == count
+    with pytest.raises(OSError) as exc:
+        os.fstat(seen[0])
+    assert exc.value.errno == errno.EBADF
+    assert _c1_metadata(*c1_tree) == before
+    assert os.getxattr(outer, 'system.posix_acl_access') == raw
+    assert not list(reports.iterdir())
+
+
+@pytest.mark.parametrize('principal', ['user', 'group'])
+def test_store_path_c2_mask_restore_and_base_id(c1_tree, monkeypatch, principal):
+    outer, inner, reports = c1_tree
+    # A named entry with the same ID as the base owner/group is still named.
+    s = outer.stat(); target = s.st_uid if principal == 'user' else s.st_gid
+    fields = {'users': ((target, 7),)} if principal == 'user' else {'groups': ((target, 7),)}
+    _c2_kernel_acl(outer, _c2_rows(**fields, mask=5))
+    _c1_policy(monkeypatch, _c2_entry(outer), _c2_entry(inner))
+    with m.RunStore(reports): pass
+    # The actual kernel ACL mask is widened only in this private fixture.
+    restored = _c2_kernel_acl(outer, _c2_rows(**fields, mask=7))
+    before = _c1_metadata(*c1_tree); count = _c1_fd_count()
+    error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    _c1_policy(monkeypatch, _c2_entry(outer, (target,) if principal == 'user' else (),
+                                    (target,) if principal == 'group' else ()), _c2_entry(inner))
+    with m.RunStore(reports): pass
+    assert before == _c1_metadata(*c1_tree) and count == _c1_fd_count()
+    assert os.getxattr(outer, 'system.posix_acl_access') == restored
+
+
+def test_store_path_c2_default_acl_and_absent_access(c1_tree, monkeypatch):
+    outer, inner, reports = c1_tree
+    default = _c2_kernel_acl(outer, _c2_rows(users=((_C2_UID, 7),)), 'system.posix_acl_default')
+    with pytest.raises(OSError) as exc: os.getxattr(outer, 'system.posix_acl_access')
+    assert exc.value.errno == errno.ENODATA
+    before = _c1_metadata(*c1_tree)
+    for entry in (_c1_entry(outer), _c2_entry(outer)):
+        _c1_policy(monkeypatch, entry, _c2_entry(inner))
+        with m.RunStore(reports): pass
+    assert before == _c1_metadata(*c1_tree)
+    assert os.getxattr(outer, 'system.posix_acl_default') == default
+
+
+@pytest.mark.parametrize('acl', [None, [], 'all', True, {}, {'uids': []}, {'gids': []},
+    {'uids': [], 'gids': [], 'allow_all': True}, {'uids': None, 'gids': []},
+    {'uids': [], 'gids': '42421'}, {'uids': [True], 'gids': []}, {'uids': [], 'gids': [False]},
+    {'uids': [1.0], 'gids': []}, {'uids': ['1'], 'gids': []}, {'uids': [-1], 'gids': []},
+    {'uids': [], 'gids': [4294967295]}, {'uids': [4294967296], 'gids': []},
+    {'uids': [1, 1], 'gids': []}, {'uids': [], 'gids': [2, 2]},
+    {'uids': [float('nan')], 'gids': []}, {'uids': [], 'gids': [float('inf')]},
+    {'uids': [[1]], 'gids': []}, {'uids': [{'x': 1}], 'gids': []}],
+    ids=['null','array','all','bool','empty-object','missing-gids','missing-uids','extra',
+         'null-list','string-list','bool-uid','bool-gid','fraction','string-id','negative',
+         'sentinel','overflow','duplicate-uid','duplicate-gid','nan','infinity','nested-list','nested-object'])
+def test_store_path_c2_invalid_writers(c1_tree, monkeypatch, acl):
+    outer, inner, reports = c1_tree
+    # Even if strict permission checks would otherwise pass, parse before open.
+    outer.chmod(0o700); inner.chmod(0o700)
+    _c1_policy(monkeypatch, _c1_entry(outer, acl_writers=acl))
+    before = _c1_metadata(*c1_tree); count = _c1_fd_count()
+    with monkeypatch.context() as mp:
+        mp.setattr(os, 'open', lambda *a, **k: pytest.fail('invalid policy opened a directory'))
+        error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    assert before == _c1_metadata(*c1_tree) and count == _c1_fd_count()
+
+
+@pytest.mark.parametrize('defect', ['duplicate-key', 'wrong-path', 'duplicate-path', 'size'])
+def test_store_path_c2_invalid_policy(c1_tree, monkeypatch, defect):
+    outer, inner, reports = c1_tree
+    entry = _c2_entry(outer)
+    policy = json.dumps([entry])
+    if defect == 'duplicate-key':
+        policy = policy.replace('"uids": []', '"uids": [], "uids": []')
+    elif defect == 'wrong-path': policy = json.dumps([entry | {'path': str(outer)+'x'}])
+    elif defect == 'duplicate-path': policy = json.dumps([entry, entry])
+    else: policy += ' '*(16385-len(policy))
+    monkeypatch.setenv(_C1_ENV, policy)
+    with monkeypatch.context() as mp:
+        mp.setattr(os, 'open', lambda *a, **k: pytest.fail('invalid policy opened a directory'))
+        error('UNSAFE_ANCESTOR', m.RunStore, reports)
+
+
+@pytest.mark.parametrize('defect', ['empty', 'header-only', 'version', 'length', 'oversize',
+    'unknown-tag', 'bad-perm', 'missing-owner', 'missing-group', 'missing-other', 'missing-mask',
+    'duplicate-owner', 'duplicate-group', 'duplicate-other', 'duplicate-mask',
+    'duplicate-user', 'duplicate-named-group', 'order', 'named-user-sentinel', 'named-group-sentinel',
+    'base-qualifier', 'mask-qualifier', 'mode-owner', 'mode-mask', 'mode-other', 'other-write',
+    'mode-group-no-mask'])
+def test_store_path_c2_malformed_acl_fd(c1_tree, monkeypatch, defect):
+    outer, inner, reports = c1_tree
+    rows = _c2_rows(users=((_C2_UID, 4),), groups=((_C2_GID, 4),))
+    # Fault seam only: real kernel would reject/normalize these bytes.
+    if defect == 'unknown-tag': rows[1] = (64, 4, _C2_UID)
+    elif defect == 'bad-perm': rows[1] = (2, 8, _C2_UID)
+    elif defect.startswith('missing-'): rows.pop({'missing-owner':0,'missing-group':2,'missing-other':5,'missing-mask':4}[defect])
+    elif defect.startswith('duplicate-'):
+        i = {'duplicate-owner':0,'duplicate-group':2,'duplicate-other':5,'duplicate-mask':4,
+             'duplicate-user':1,'duplicate-named-group':3}[defect]; rows.insert(i, rows[i])
+    elif defect == 'order': rows[1], rows[2] = rows[2], rows[1]
+    elif defect == 'named-user-sentinel': rows[1] = (2, 4, _C2_UNDEF)
+    elif defect == 'named-group-sentinel': rows[3] = (8, 4, _C2_UNDEF)
+    elif defect == 'base-qualifier': rows[0] = (1, 7, 0)
+    elif defect == 'mask-qualifier': rows[4] = (16, 7, 0)
+    elif defect == 'mode-owner': rows[0] = (1, 5, _C2_UNDEF)
+    elif defect == 'mode-mask': rows[4] = (16, 5, _C2_UNDEF)
+    elif defect == 'mode-other': rows[5] = (32, 4, _C2_UNDEF)
+    elif defect == 'other-write': rows[5] = (32, 7, _C2_UNDEF)
+    elif defect == 'mode-group-no-mask': rows = _c2_rows(owning_group=5, mask=None)
+    raw = _c2_acl_bytes(rows)
+    if defect == 'empty': raw = b''
+    elif defect == 'header-only': raw = _c2_acl_bytes([])
+    elif defect == 'version': raw = _c2_acl_bytes(rows, version=3)
+    elif defect == 'length': raw += b'x'
+    elif defect == 'oversize': raw = _c2_acl_bytes(_c2_rows(users=tuple((i, 4) for i in range(8192))))
+    _c1_policy(monkeypatch, _c2_entry(outer), _c2_entry(inner))
+    actual = os.getxattr; target = outer.stat(); seen = []
+    def lookup(fd, attr):
+        assert type(fd) is int and attr == 'system.posix_acl_access'
+        if (os.fstat(fd).st_dev, os.fstat(fd).st_ino) == (target.st_dev,target.st_ino):
+            seen.append(fd); return raw
+        return actual(fd, attr)
+    before = _c1_metadata(*c1_tree); count = _c1_fd_count()
+    monkeypatch.setattr(os, 'getxattr', lookup)
+    error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    assert len(seen) == 1 and before == _c1_metadata(*c1_tree) and count == _c1_fd_count()
+    with pytest.raises(OSError) as exc: os.fstat(seen[0])
+    assert exc.value.errno == errno.EBADF
+
+
+@pytest.mark.parametrize('rows', [_c2_rows(mask=None), _c2_rows(mask=7, owning_group=5),
+    _c2_rows(users=((42423, 4),(42422, 4)), groups=((42425, 5),(42424, 5)))],
+    ids=['base-only','mask-only','unsorted-named-id-blocks'])
+def test_store_path_c2_valid_acl_format_control(c1_tree, monkeypatch, rows):
+    # Format-only control: kernel may normalize base ACL/remove xattr or sort
+    # IDs. Actual named writer kernel acceptance is tested separately above.
+    outer, inner, reports = c1_tree
+    _c1_policy(monkeypatch, _c2_entry(outer), _c2_entry(inner))
+    actual = os.getxattr; target = outer.stat(); raw = _c2_acl_bytes(rows)
+    def lookup(fd, attr):
+        assert type(fd) is int and attr == 'system.posix_acl_access'
+        return raw if os.fstat(fd).st_ino == target.st_ino else actual(fd, attr)
+    monkeypatch.setattr(os, 'getxattr', lookup)
+    before = _c1_metadata(*c1_tree); count = _c1_fd_count()
+    with m.RunStore(reports): pass
+    assert before == _c1_metadata(*c1_tree) and count == _c1_fd_count()
+
+
+@pytest.mark.parametrize('defect', ['eacces','eio','enotsup','erange','missing-api',
+                                    'metadata-drift','uid','gid','other-write'])
+def test_store_path_c2_fd_failure(c1_tree, monkeypatch, defect):
+    outer, inner, reports = c1_tree
+    raw = _c2_kernel_acl(outer, _c2_rows(users=((_C2_UID, 7),)))
+    entry = _c2_entry(outer, (_C2_UID,))
+    if defect == 'uid': entry['uid'] = 0
+    elif defect == 'gid': entry['gid'] ^= 1
+    elif defect == 'other-write': outer.chmod(0o777)
+    _c1_policy(monkeypatch, entry, _c2_entry(inner))
+    target = outer.stat(); actual = os.getxattr; seen = []
+    def lookup(fd, attr):
+        assert type(fd) is int and attr == 'system.posix_acl_access'
+        if os.fstat(fd).st_ino != target.st_ino: return actual(fd, attr)
+        seen.append(fd)
+        if defect == 'metadata-drift':
+            assert actual(fd, attr) == raw
+            outer.chmod(0o755)  # actual change by the fault fixture, not product
+            return raw
+        raise OSError({'eacces':errno.EACCES,'eio':errno.EIO,'enotsup':errno.ENOTSUP,
+                       'erange':errno.ERANGE}[defect], 'synthetic-policy-sentinel')
+    if defect == 'missing-api': monkeypatch.delattr(os, 'getxattr')
+    elif defect not in ('uid','gid','other-write'): monkeypatch.setattr(os, 'getxattr', lookup)
+    before = _c1_metadata(*c1_tree); count = _c1_fd_count()
+    error('UNSAFE_ANCESTOR', m.RunStore, reports)
+    assert count == _c1_fd_count() and not list(reports.iterdir())
+    if defect == 'metadata-drift': assert stat.S_IMODE(outer.stat().st_mode) == 0o755
+    else: assert before == _c1_metadata(*c1_tree)
+    for fd in seen:
+        with pytest.raises(OSError) as exc: os.fstat(fd)
+        assert exc.value.errno == errno.EBADF
+
+
+@pytest.mark.parametrize('defect,reason', [('root-mode','UNSAFE_DIRECTORY'),
+    ('root-link','UNSAFE_DIRECTORY'), ('ancestor-link','UNSAFE_DIRECTORY'),
+    ('filesystem','UNSUPPORTED_FILESYSTEM'), ('inner-mode','UNSAFE_DIRECTORY'),
+    ('file-mode','UNSAFE_FILE'), ('hardlink','UNSAFE_FILE')])
+def test_store_path_c2_preserves_store_boundaries(c1_tree, monkeypatch, defect, reason):
+    outer, inner, reports = c1_tree
+    acl = _c2_kernel_acl(outer, _c2_rows(groups=((_C2_GID, 7),)))
+    _c1_policy(monkeypatch, _c2_entry(outer, gids=(_C2_GID,)), _c2_entry(inner))
+    count = _c1_fd_count()
+    if defect in ('inner-mode','file-mode','hardlink'):
+        with m.RunStore(reports) as store:
+            complete(store)
+            p = reports/RID if defect == 'inner-mode' else reports/RID/'evidence.json'
+            if defect == 'inner-mode': p.chmod(0o750)
+            elif defect == 'file-mode': p.chmod(0o640)
+            else: os.link(p, reports/RID/'alias')
+            before = _c1_metadata(p)
+            error(reason, store.open, RID)
+            assert before == _c1_metadata(p)
+    else:
+        if defect == 'root-mode': reports.chmod(0o770)
+        elif defect == 'root-link':
+            link = inner/'alias'; link.symlink_to(reports, target_is_directory=True); reports = link
+        elif defect == 'ancestor-link':
+            moved = outer/'moved'; inner.rename(moved); inner.symlink_to(moved, target_is_directory=True)
+        else: monkeypatch.setattr(m, '_fs_type', lambda fd: -1)
+        before = _c1_metadata(outer, inner, reports)
+        error(reason, m.RunStore, reports)
+        assert before == _c1_metadata(outer, inner, reports)
+    assert count == _c1_fd_count()
+    assert os.getxattr(outer, 'system.posix_acl_access') == acl
