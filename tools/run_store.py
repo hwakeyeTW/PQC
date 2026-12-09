@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import stat
+import struct
 import sys
 import time
 from typing import NamedTuple
@@ -347,7 +348,8 @@ def _trusted_ancestors(parts):
         require(type(entries) is list and len(entries) <= 16, 'UNSAFE_ANCESTOR')
         allowed = {}
         for entry in entries:
-            require(type(entry) is dict and entry.keys() == {'path', 'uid', 'gid'},
+            require(type(entry) is dict and entry.keys() in (
+                {'path', 'uid', 'gid'}, {'path', 'uid', 'gid', 'acl_writers'}),
                     'UNSAFE_ANCESTOR')
             path, uid, gid = entry['path'], entry['uid'], entry['gid']
             require(type(uid) is int and type(gid) is int and
@@ -360,26 +362,84 @@ def _trusted_ancestors(parts):
             require(all(c not in ('', '.', '..') for c in components) and
                     len(components) < len(parts) and parts[:len(components)] == components and
                     path not in allowed, 'UNSAFE_ANCESTOR')
-            allowed[path] = (uid, gid)
+            writers = None
+            if 'acl_writers' in entry:
+                acl = entry['acl_writers']
+                require(type(acl) is dict and acl.keys() == {'uids', 'gids'},
+                        'UNSAFE_ANCESTOR')
+                ids = []
+                for field in ('uids', 'gids'):
+                    values = acl[field]
+                    require(type(values) is list and
+                            all(type(v) is int and 0 <= v <= 4294967294 for v in values),
+                            'UNSAFE_ANCESTOR')
+                    distinct = frozenset(values)
+                    require(len(distinct) == len(values), 'UNSAFE_ANCESTOR')
+                    ids.append(distinct)
+                writers = tuple(ids)
+            allowed[path] = (uid, gid, writers)
         return allowed
     except (ValueError, UnicodeError, RecursionError):
         raise StoreError('UNSAFE_ANCESTOR') from None
 
 
+def _check_access_acl(raw, mode, writers):
+    """Validate Linux VFS access ACL and authorize effective named writers.
+
+    Only called for an explicit four-field trusted ancestor.  The mode and
+    ACL are observations of the same opened directory FD, not path lookups.
+    """
+    # linux/posix_acl_xattr.h: LE version then fixed-size tag/perm/id entries.
+    require(type(raw) is bytes and 4 < len(raw) <= 65536 and
+            (len(raw)-4) % 8 == 0 and struct.unpack_from('<I', raw)[0] == 2,
+            'UNSAFE_ANCESTOR')
+    user_obj, user, group_obj, group, mask, other = 1, 2, 4, 8, 16, 32
+    undefined = 0xffffffff
+    base = {}
+    named = {user: {}, group: {}}
+    last = 0
+    for tag, perm, qualifier in struct.iter_unpack('<HHI', raw[4:]):
+        # Increasing tag blocks, duplicate tags allowed only for named IDs.
+        require(tag in (user_obj, user, group_obj, group, mask, other) and
+                tag >= last and perm <= 7, 'UNSAFE_ANCESTOR')
+        last = tag
+        if tag in named:
+            require(qualifier != undefined and qualifier not in named[tag],
+                    'UNSAFE_ANCESTOR')
+            named[tag][qualifier] = perm
+        else:
+            require(qualifier == undefined and tag not in base, 'UNSAFE_ANCESTOR')
+            base[tag] = perm
+    require(all(t in base for t in (user_obj, group_obj, other)) and
+            (mask in base or not any(named.values())), 'UNSAFE_ANCESTOR')
+    # The mode group class represents MASK, not GROUP_OBJ, for extended ACLs.
+    require(base[user_obj] == ((mode >> 6) & 7) and
+            base[other] == (mode & 7) and not base[other] & 2 and
+            base.get(mask, base[group_obj]) == ((mode >> 3) & 7),
+            'UNSAFE_ANCESTOR')
+    # Base owner and owning group are already trusted by C1. MASK is not a
+    # principal. Named IDs remain separate even when equal to owner/group IDs.
+    for tag, allowed in ((user, writers[0]), (group, writers[1])):
+        require(all(not (perm & base.get(mask, 7) & 2) or qualifier in allowed
+                    for qualifier, perm in named[tag].items()), 'UNSAFE_ANCESTOR')
+
+
 def _check_trusted_ancestor(fd, s, expected):
-    require((s.st_uid, s.st_gid) == expected and s.st_uid in (0, os.geteuid()) and
+    uid, gid, writers = expected
+    require((s.st_uid, s.st_gid) == (uid, gid) and s.st_uid in (0, os.geteuid()) and
             not s.st_mode & stat.S_IWOTH, 'UNSAFE_ANCESTOR')
-    # Only a negative FD-based Linux access-ACL lookup proves absence.
-    # A successful lookup (even empty bytes) or unknown status is not trusted.
+    # Only ENODATA proves absence. A successful lookup in C1's three-field
+    # mode is still rejected; C2 explicitly opts in to validated ACL writers.
     try:
-        os.getxattr(fd, 'system.posix_acl_access')
+        raw = os.getxattr(fd, 'system.posix_acl_access')
     except OSError as exc:
         if exc.errno != errno.ENODATA:
             raise StoreError('UNSAFE_ANCESTOR') from None
     except (AttributeError, NotImplementedError, TypeError, ValueError):
         raise StoreError('UNSAFE_ANCESTOR') from None
     else:
-        raise StoreError('UNSAFE_ANCESTOR')
+        require(writers is not None, 'UNSAFE_ANCESTOR')
+        _check_access_acl(raw, s.st_mode, writers)
     try:
         after = os.fstat(fd)
     except OSError:

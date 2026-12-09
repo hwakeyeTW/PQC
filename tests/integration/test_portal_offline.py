@@ -599,3 +599,53 @@ def test_store_path_c1_retains_root_identity(tmp_path, monkeypatch, operation):
         if operation == 'pinned': native.test_c4a_pinned_root_not_reopened(root, monkeypatch)
         elif operation == 'store-identity': native.test_c4a_identity_after_lock(root, monkeypatch, 'open', 'root')
         else: history_fixture.test_history_v3_identity_drift_before_output(root, monkeypatch, 'root')
+
+
+def test_store_path_c2_legacy_acl_consumer(tmp_path, monkeypatch, capsys):
+    import struct
+    env = 'PQC_STORE_TRUSTED_ANCESTORS'
+    root = tmp_path/'reports'; root.mkdir(mode=0o700)
+    writer = 42420
+    acl = struct.pack('<I', 2) + b''.join(struct.pack('<HHI', *row) for row in (
+        (1,7,0xffffffff),(2,7,writer),(4,5,0xffffffff),(16,7,0xffffffff),(32,5,0xffffffff)))
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.setxattr(fd, 'system.posix_acl_access', acl)
+        assert os.getxattr(fd, 'system.posix_acl_access') == acl
+    finally: os.close(fd)
+    s = tmp_path.stat(); assert s.st_uid == os.geteuid() != 0
+    policy = dict(path=str(tmp_path),uid=s.st_uid,gid=s.st_gid,acl_writers=dict(uids=[writer],gids=[]))
+    monkeypatch.setenv(env, json.dumps([policy]))
+    with offline(monkeypatch):
+        pub = legacy(root, tmp_path, 'c2-legacy')
+        portal.render_run(root, 'c2-legacy')
+        cat.build_catalog(root, with_v3=True)
+        with rs.RunStore(root) as store: assert store.open('c2-legacy') == pub
+        result = checker.check_portal(root,with_v3=True)
+        assert result['checked_runs'] == 1 and result['checked_links'] > 0
+    before = snapshot(root)
+    # Actual offline child inherits the approved policy and syscall guard.
+    import jsonschema
+    cmd = [sys.executable, '-B', '-m', 'tools.check_portal', '--report-root', str(root), '--with-v3']
+    child_env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+        (str(ROOT), str(Path(jsonschema.__file__).resolve().parents[1]))))
+    good = subprocess.run(cmd, cwd=tmp_path, env=child_env, capture_output=True, timeout=30)
+    assert good.returncode == 0, (good.stdout, good.stderr)
+    wrong = policy | {'acl_writers': {'uids': [], 'gids': [writer]}}
+    denied = subprocess.run(cmd, cwd=tmp_path, env=child_env | {env:json.dumps([wrong])},
+                            capture_output=True, timeout=30)
+    assert denied.returncode != 0 and b'UNSAFE_ANCESTOR' in denied.stdout+denied.stderr
+    assert str(tmp_path).encode() not in good.stdout+good.stderr+denied.stdout+denied.stderr
+    monkeypatch.setenv(env, json.dumps([wrong])); capsys.readouterr()
+    source = tmp_path/'legacy-input.json'; source_before = source.read_bytes()
+    with offline(monkeypatch):
+        assert import_reports.main(['--input', str(source), '--format', 'legacy-per-host',
+            '--run-id', 'c2-refused', '--recorded-at', overview.END, '--origin-ref',
+            'anonymous-fixture', '--report-root', str(root)]) == 3
+        for call in (lambda: rs.RunStore(root), lambda: cat.build_catalog(root,with_v3=True),
+                     lambda: portal.render_run(root,'c2-legacy'), lambda: checker.check_portal(root,with_v3=True)):
+            with pytest.raises(rs.StoreError,match='^UNSAFE_ANCESTOR$'): call()
+    assert json.loads(capsys.readouterr().err) == {'reason_code': 'UNSAFE_ANCESTOR'}
+    assert source.read_bytes() == source_before and snapshot(root) == before
+    now = tmp_path.stat(); assert (now.st_uid,now.st_gid,now.st_mode,now.st_ino) == (s.st_uid,s.st_gid,s.st_mode,s.st_ino)
+    assert os.getxattr(tmp_path, 'system.posix_acl_access') == acl
