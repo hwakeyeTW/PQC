@@ -46,7 +46,6 @@ INTERNAL_FIELDS = frozenset({
     'inventory_flags_source', 'connection_status',
 })
 HOST = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,254}\Z')
-GROUP = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}\Z')
 RUN_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z')
 SCOPE_BYTES = 256 * 1024
 OUT_BYTES = 32 * 1024 * 1024
@@ -188,17 +187,24 @@ def flag(value, code=2):
     raise Denied(code, 'INVALID_COLLECTOR_FLAG')
 
 
-def names(value, pattern, code, reason):
-    require(type(value) is list and all(type(x) is str and pattern.fullmatch(x)
-                                        for x in value), code, reason)
+def inventory_name(value):
+    # Native Inventory owns names. Only validate the data boundary here:
+    # nonempty UTF-8 text, without control characters or unpaired surrogates.
+    # Never normalize, interpret a pattern or construct a path from a name.
+    return (type(value) is str and bool(value)
+            and re.search(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff]', value) is None)
+
+
+def names(value, code, reason):
+    require(type(value) is list and all(inventory_name(x) for x in value), code, reason)
     return value
 
 
 def parse_scope(raw, forks=2):
     require(type(raw) is dict and all(type(k) is str for k in raw), 2, 'INVALID_SCOPE')
     require(raw.keys() <= RUN_FIELDS | FLAGS, 2, 'UNSUPPORTED_SCOPE_FIELD')
-    hosts = names(raw.get('pqc_scan_hosts', []), HOST, 4, 'UNSAFE_TARGET_NAME')
-    groups = names(raw.get('pqc_scan_groups', []), GROUP, 4, 'UNSAFE_TARGET_NAME')
+    hosts = names(raw.get('pqc_scan_hosts', []), 4, 'UNSAFE_TARGET_NAME')
+    groups = names(raw.get('pqc_scan_groups', []), 4, 'UNSAFE_TARGET_NAME')
     require(hosts or groups, 4, 'EMPTY_SCOPE')
     require(not any(x.lower() in RESERVED for x in hosts + groups), 4, 'RESERVED_TARGET')
     require(not any(loopback(x) for x in hosts + groups), 4, 'LOCAL_TARGET')
@@ -281,16 +287,16 @@ def resolve_targets(inventory, request):
     hostvars = meta.get('hostvars')
     require(type(hostvars) is dict and all(type(v) is dict for v in hostvars.values()),
             3, 'INVALID_INVENTORY_STRUCTURE')
-    require(all(HOST.fullmatch(h) for h in hostvars), 4, 'UNSAFE_TARGET_NAME')
+    require(all(inventory_name(h) for h in hostvars), 3, 'INVALID_INVENTORY_STRUCTURE')
     graph, members = {}, {}
     for group, value in inventory.items():
         if group == '_meta':
             continue
-        require(GROUP.fullmatch(group) is not None, 4, 'UNSAFE_TARGET_NAME')
+        require(inventory_name(group), 3, 'INVALID_INVENTORY_STRUCTURE')
         require(type(value) is dict and value.keys() <= {'hosts', 'children', 'vars'}
                 and type(value.get('vars', {})) is dict, 3, 'INVALID_INVENTORY_STRUCTURE')
-        children = names(value.get('children', []), GROUP, 3, 'INVALID_INVENTORY_STRUCTURE')
-        hosts = names(value.get('hosts', []), HOST, 3, 'INVALID_INVENTORY_STRUCTURE')
+        children = names(value.get('children', []), 3, 'INVALID_INVENTORY_STRUCTURE')
+        hosts = names(value.get('hosts', []), 3, 'INVALID_INVENTORY_STRUCTURE')
         require(len(set(children)) == len(children) and len(set(hosts)) == len(hosts),
                 3, 'INVALID_INVENTORY_STRUCTURE')
         graph[group], members[group] = children, hosts
@@ -336,6 +342,9 @@ def resolve_targets(inventory, request):
     targets, inventory_flags, connection_status = sorted(selected), {}, {}
     for host in targets:
         require(host.lower() not in RESERVED and not loopback(host), 4, 'LOCAL_TARGET')
+        # The selected target ID is consumed by execution/IPC/Store, unlike
+        # an unselected native alias or an opaque group lookup key.
+        require(HOST.fullmatch(host) is not None, 4, 'UNSAFE_TARGET_NAME')
         values = hostvars.get(host, {})
         for key in ('ansible_connection', 'ansible_host', 'ansible_ssh_host'):
             if key in values:
@@ -616,9 +625,21 @@ def bounded_command(argv, env, timeout=30, out_cap=OUT_BYTES, err_cap=ERR_BYTES)
             require(libc.prctl(36, old.value, 0, 0, 0) == 0, 3, 'INVENTORY_PROCESS_CONTROL')
 
 
+# Exact startup warning: cryptography 51.0.1 dsa.py and ansible-core
+# v2.20.12 _ssh_agent.py:18. Python's standard warning formatter emits
+# the import source line. Do not accept arbitrary Python warnings or provider
+# stderr, or consume arbitrary indented continuations.
+_DSA_STARTUP_WARNING = re.compile(
+    r'/[^\x00-\x1f\x7f]*?/ansible/_internal/_ssh/_ssh_agent\.py:18: '
+    r'CryptographyDeprecationWarning: DSA is deprecated and support will be '
+    r'removed in a future release\. Use a more modern signature algorithm\.\n'
+    r'  from cryptography\.hazmat\.primitives\.asymmetric\.dsa import \(\n')
+
+
 def check_diagnostics(stderr):
     try:
-        text = ' '.join(stderr.decode('utf-8', errors='strict').lower().split())
+        raw = stderr.decode('utf-8', errors='strict')
+        text = ' '.join(raw.lower().split())
     except UnicodeError:
         raise Denied(3, 'INVALID_INVENTORY_DIAGNOSTIC') from None
     # Match diagnostic families rather than exact versions' punctuation or paths.
@@ -632,6 +653,20 @@ def check_diagnostics(stderr):
         r'declined parsing|not a valid inventory|skipping.{0,100}inventory source|'
         r'value could not be parsed as json|unable to get json decoder|completely failed to parse', text)
     require(not failure, 3, 'INVENTORY_PARSE_FAILURE')
+    # Only remove complete leading startup records after the failure check
+    # over the entire original diagnostic. The remaining native diagnostics
+    # must independently satisfy the existing contract.
+    pos = 0
+    while (match := _DSA_STARTUP_WARNING.match(raw, pos)) is not None:
+        pos = match.end()
+    remaining = raw[pos:]
+    # A different Python warning must not become a continuation of a native
+    # warning merely because the known startup record was consumed.
+    if pos:
+        require(not re.search(r'(?m)^[^\r\n]+:[0-9]+:[ \t]+(?:[A-Za-z_][A-Za-z0-9_.]*)?Warning:',
+                              remaining), 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
+    text = ' '.join(remaining.lower().split())
+    require('cryptographydeprecationwarning:' not in text, 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
     # Native stderr is normally empty, or consists of warning/deprecation records.
     # Unclassified diagnostics cannot authorize a plan.
     prefix = r'(?:\[(?:deprecation )?warning\]:?|warning:)'

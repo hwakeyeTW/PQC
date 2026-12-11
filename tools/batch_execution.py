@@ -364,7 +364,8 @@ def _native(source, *, native_transport=False):
         key = tuple(options)
         require(path == source and _source_identity(source) == before
                 and (key == ('--list',) or len(key) == 2 and key[0] == '--host'
-                     and _scope.HOST.fullmatch(key[1])) and key not in calls
+                     and isinstance(key[1], str)
+                     and _scope.inventory_name(str(key[1]))) and key not in calls
                 and (not calls or ('--list',) in calls), 3, 'INVENTORY_SOURCE_DRIFT')
         calls.add(key)
         left = deadline - time.monotonic()

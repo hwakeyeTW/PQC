@@ -133,7 +133,13 @@ Only rc 0 with acceptable diagnostics and strict effective UTF-8 JSON can
 proceed. Duplicate JSON keys, nonfinite numbers, malformed/unknown
 structure and identifiable parser/plugin failures are refused. Ordinary
 unrelated warnings and the known lookup deprecation are not failures;
-ambiguous Inventory-related warnings fail closed. The native parser may
+ambiguous Inventory-related warnings fail closed. The exact leading Python
+CryptographyDeprecationWarning emitted by the DSA import at
+`ansible/_internal/_ssh/_ssh_agent.py:18` (core 2.20.12, cryptography 51.0.1)
+with its confirmed message and import continuation is also nonfatal. The
+entire original diagnostic is checked for failures before consuming that
+record; unclassified remaining records and nonzero exit codes still fail.
+Direct native provider stderr rejection is unchanged. The native parser may
 normalize provider output; strict JSON checking applies to the effective
 result, not a second raw-provider parse. Provider integrity is a trusted
 input prerequisite.
@@ -145,10 +151,20 @@ hostvars entries for hosts with no variables. These represent empty groups
 or empty mappings, not invented hosts. Unknown selector is rejected; a
 selected empty group alone is `EMPTY_SCOPE`.
 
-Host aliases match ASCII `[A-Za-z0-9][A-Za-z0-9_.-]{0,254}`; group names
-may also start with underscore. Case is preserved. No pattern, glob,
-range, intersection, negation, unsafe name or untyped fallback. Select
-literal existing members, recursively union children, deduplicate and sort.
+Ansible owns effective Inventory names and variables, including its configured
+name transformation and native vars precedence. Group names and unselected
+host aliases are opaque, nonempty UTF-8 keys without control characters or
+unpaired surrogates; no additional naming alphabet or per-name length cap
+is imposed. Preserve exact codepoints and case. Select by typed literal lookup,
+not pattern, glob, range, intersection, negation or untyped fallback; even a
+pattern-like spelling denotes only an exact existing name. Recursively union
+children, deduplicate and sort. Native script `--host` fallback passes only
+its native name as the fixed argument, without a second provider load.
+The selected host ID must still match the existing product identity contract
+`[A-Za-z0-9][A-Za-z0-9_.-]{0,254}` for execution, IPC, Evidence and Store.
+Otherwise refuse `UNSAFE_TARGET_NAME` before any managed dispatch or Run
+creation; this is a selected product identity limit, not an Inventory naming
+policy. A plan does not promise arbitrary host-alias execution support.
 A host and group of the same name are separate typed selectors. `all`,
 `ungrouped` and `pqc_runtime_targets` cannot be selected (including as
 selected-group descendants). Reject local/loopback identities, explicit

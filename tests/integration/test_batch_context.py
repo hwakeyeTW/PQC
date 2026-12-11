@@ -10385,3 +10385,40 @@ def test_store_path_c2_native_acl_offline_consumers(native, monkeypatch, tmp_pat
                  lambda: checker.check_portal(root,with_v3=True)):
         with pytest.raises(rs.StoreError, match='^UNSAFE_ANCESTOR$'): call()
     assert before == _b4c_disk(root/'entry-cli') and catalog == _b4c_catalog_bytes(root)
+
+
+@pytest.mark.parametrize('mode', ['inline', 'lookup'])
+@pytest.mark.parametrize('native_transport', [False, True])
+def test_inventory_g_native_context_names(native, tmp_path, mode, native_transport):
+    from ansible.inventory.group import to_safe_group_name
+    source, calls, _, _, marker, _ = native
+    path = Path(source(mode))
+    group, odd = '\u7ba1\u7406/Zone:*', '\u672a\u9078/alias'
+    text = path.read_text().replace(repr('pqc_targets'), repr(group)).replace(repr(C), repr(odd))
+    path.write_text(text)
+    group_vars = tmp_path / 'group_vars'; group_vars.mkdir()
+    (group_vars / 'nested.yml').write_text('pqc_collect_openssl: false\n')
+    host_vars = tmp_path / 'host_vars'; host_vars.mkdir()
+    (host_vars / (B + '.yml')).write_text('pqc_collect_openssl: true\n')
+    actual = str(to_safe_group_name(group))
+    req = batch._scope.parse_scope({'pqc_scan_groups': [actual], 'pqc_scan_hosts': [A]})
+    cls = batch._NativePlatformContext if native_transport else batch._Context
+    ctx = cls(str(path), req)
+    assert actual in ctx._inventory.groups and odd in ctx._inventory.hosts
+    assert ctx._targets == (A, B)
+    assert ctx._flags[A][PKG] is False and ctx._flags[B][PKG] is True
+    assert ctx._flags[A]['pqc_collect_openssl'] is False and ctx._flags[B]['pqc_collect_openssl'] is True
+    assert ctx._variables._inventory is ctx._inventory
+    assert calls().count(['--list']) == 1
+    assert sorted(c[1] for c in calls() if c[0] == '--host') == (sorted((A, B, odd)) if mode == 'lookup' else [])
+    assert not marker.exists() and path.read_text() == text
+
+
+@pytest.mark.parametrize('mode', ['inline', 'lookup'])
+def test_inventory_g_selected_alias_entry_denied(native, monkeypatch, tmp_path, capsys, mode):
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path, provider_mode=mode)
+    path = Path(f[0][1]); odd = '\u9078\u5b9a/alias'
+    path.write_text(path.read_text().replace(repr(A), repr(odd)))
+    assert _entry_cli_invoke(f, capsys, rc=4) == (4, 'UNSAFE_TARGET_NAME')
+    assert f[3]().count(['--list']) == 1
+    assert not f[5] and not f[2].exists() and not list(f[1].iterdir())
