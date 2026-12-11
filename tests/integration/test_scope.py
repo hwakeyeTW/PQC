@@ -289,7 +289,7 @@ def test_native_rc_zero_with_parse_warning(native):
     (['--group', 'all'], 4, 'RESERVED_TARGET'), (['--group', 'ungrouped'], 4, 'RESERVED_TARGET'),
     (['--group', 'pqc_runtime_targets'], 4, 'RESERVED_TARGET'),
     (['--host', 'localhost'], 4, 'LOCAL_TARGET'), (['--host', '127.1'], 4, 'LOCAL_TARGET'),
-    (['--group', 'g:*'], 4, 'UNSAFE_TARGET_NAME'), (['--host', 'a,b'], 4, 'UNSAFE_TARGET_NAME'),
+    (['--group', 'g\nname'], 4, 'UNSAFE_TARGET_NAME'), (['--host', ''], 4, 'UNSAFE_TARGET_NAME'),
 ])
 def test_invalid_cli_before_inventory(native, args, rc, reason):
     assert_denied(native['launch']('--host', A, '--plan-only', *args), rc, reason)
@@ -771,3 +771,177 @@ def test_s3_later_host_failure_never_publishes_partial_plan(monkeypatch, capsys)
     assert capsys.readouterr() == ('', 'PROFILE_RESOLVER_ERROR\n')
     assert [r['inventory_flags'] for r in observed] == [{}, {}, {PKG: False}]
     assert all(r['target_ids'] == [A, B] for r in observed)
+
+
+# G R2: names are native lookup keys, not PQC patterns or naming policy.
+@pytest.mark.parametrize('selector', [['--group', 'g:*'], ['--host', 'a,b']])
+def test_inventory_g_unknown_literal_union_denied(native, selector):
+    assert_denied(native['launch']('--host', A, '--plan-only', *selector), 4, 'UNKNOWN_TARGET')
+    assert_one_inventory(native)
+
+
+@pytest.mark.parametrize('bad', ['', 'bad\x00name', 'bad\nname', '\ud800', 1, None])
+def test_inventory_g_invalid_name_data(bad):
+    reject(lambda: request(groups=[bad]), 4, 'UNSAFE_TARGET_NAME')
+    reject(lambda: request(hosts=[bad]), 4, 'UNSAFE_TARGET_NAME')
+    data = basic_inventory()
+    data['g']['children'] = [bad]
+    reject(lambda: scan.build_plan(data, request([A])), 3, 'INVALID_INVENTORY_STRUCTURE')
+    data = basic_inventory()
+    data['outside']['hosts'] = [bad]
+    reject(lambda: scan.build_plan(data, request([A])), 3, 'INVALID_INVENTORY_STRUCTURE')
+
+
+def test_inventory_g_exact_keys_and_selected_identity():
+    outer = '\u7ba1\u7406/Zone:*'
+    child = 'G' * 300
+    odd = '\u672a\u9078/alias'
+    data = {'all': {'children': [outer, 'outside']},
+            outer: {'hosts': [A], 'children': [child]}, child: {'hosts': [A, B]},
+            'outside': {'hosts': [odd]}, '_meta': {'hostvars': {odd: {'ansible_connection': 'local'}}}}
+    assert scan.build_plan(data, request([A], [outer]))['target_ids'] == [A, B]
+    assert scan.build_plan(data, request(groups=[child]))['target_ids'] == [A, B]
+    assert scan.build_plan(data, request([A]))['target_ids'] == [A]
+    reject(lambda: scan.build_plan(data, request(groups=[outer.lower()])), 4, 'UNKNOWN_TARGET')
+    reject(lambda: scan.build_plan(data, request([odd])), 4, 'UNSAFE_TARGET_NAME')
+    reject(lambda: scan.build_plan(data, request(groups=['outside'])), 4, 'UNSAFE_TARGET_NAME')
+    # Preserve topology and whole-scope guards after relaxing name syntax.
+    data[child]['children'] = [outer]
+    reject(lambda: scan.build_plan(data, request([A])), 3, 'INVENTORY_CYCLE')
+
+
+@pytest.mark.parametrize('mode', ['inline', 'lookup'])
+@pytest.mark.parametrize('transform', ['never', 'always'])
+def test_inventory_g_native_literal_names(native, tmp_path, mode, transform):
+    group, nested, odd = '\u7ba1\u7406/Zone:*', 'nested', '\u672a\u9078/alias'
+    raw = {'all': {'children': [group, 'unused:group']},
+           group: {'hosts': [A], 'children': [nested]},
+           nested: {'hosts': [A, B], 'vars': {PKG: True}},
+           'unused:group': {'hosts': [odd]}}
+    hv = {A: {PKG: False}, B: {}, odd: {'ansible_connection': 'local'}}
+    if mode == 'inline':
+        raw['_meta'] = {'hostvars': hv}
+    trace = tmp_path / 'name-provider.trace'
+    body = f'''
+        import json, sys
+        if sys.argv[1:] == ['--list']:
+            value = {raw!r}
+        elif len(sys.argv) == 3 and sys.argv[1] == '--host':
+            value = {hv!r}[sys.argv[2]]
+        else:
+            raise SystemExit(7)
+        print(json.dumps(value))
+    '''
+    witness = script(tmp_path / 'native-witness.py', body)
+    env = dict(native['env'], **scan.FATAL_ENV, ANSIBLE_TRANSFORM_INVALID_GROUP_CHARS=transform)
+    # A distinct synthetic witness obtains the effective name from Ansible,
+    # not a duplicated PQC transform. The product invocation still loads once.
+    result = subprocess.run([native['real']['ansible-inventory'], '-i', str(witness), '--list'],
+                            env=env, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr.decode(errors='replace')
+    effective = json.loads(result.stdout)
+    actual, = [k for k, v in effective.items() if 'nested' in v.get('children', [])]
+    assert (actual == group) is (transform == 'never')
+    assert odd in effective['_meta']['hostvars']
+    provider = script(tmp_path / 'name-provider.py', textwrap.dedent(f'''
+        import json, sys
+        with open({str(trace)!r}, 'a') as log:
+            log.write(json.dumps(sys.argv[1:]) + '\\n')
+    ''') + textwrap.dedent(body))
+    before = snapshot(provider)
+    extra_env = {'ANSIBLE_TRANSFORM_INVALID_GROUP_CHARS': transform}
+    plan = assert_ready(native['launch']('--group', actual, '--host', A, '--plan-only',
+                                        source=provider, extra_env=extra_env), [A, B])
+    assert plan['profile_decisions'][A]['requested_flags'][PKG] is False
+    assert plan['profile_decisions'][B]['requested_flags'][PKG] is True
+    calls = [json.loads(x) for x in trace.read_text().splitlines()]
+    assert calls.count(['--list']) == 1
+    assert sorted(c[1] for c in calls if c[0] == '--host') == (sorted(hv) if mode == 'lookup' else [])
+    trace.unlink()
+    scope = tmp_path / 'name-scope.json'
+    scope.write_text(json.dumps({'pqc_scan_groups': [actual]}))
+    assert_ready(native['launch']('--scope-file', str(scope), '--plan-only', source=provider,
+                                  extra_env=extra_env), [A, B])
+    assert [json.loads(x) for x in trace.read_text().splitlines()].count(['--list']) == 1
+    trace.unlink()
+    assert_ready(native['launch']('--host', A, '--plan-only', source=provider,
+                                  extra_env=extra_env), [A])
+    assert [json.loads(x) for x in trace.read_text().splitlines()].count(['--list']) == 1
+    assert snapshot(provider) == before
+
+
+# Exact synthetic Python formatting of the confirmed upstream record. This is
+# not a claim that the local test runtime is cryptography 51.0.1/core 2.20.12.
+def _inventory_g_dsa_warning():
+    import warnings
+    from cryptography.utils import CryptographyDeprecationWarning
+    return warnings.formatwarning(
+        'DSA is deprecated and support will be removed in a future release. '
+        'Use a more modern signature algorithm.', CryptographyDeprecationWarning,
+        '/synthetic/site-packages/ansible/_internal/_ssh/_ssh_agent.py', 18,
+        line='from cryptography.hazmat.primitives.asymmetric.dsa import (').encode('utf-8')
+
+
+def test_inventory_g_dsa_exact_record():
+    warning = _inventory_g_dsa_warning()
+    scan.check_diagnostics(warning)
+    scan.check_diagnostics(warning + b'[WARNING]: An unrelated deprecation notice.\n')
+
+
+@pytest.mark.parametrize('kind,reason', [
+    ('fatal', 'INVENTORY_PARSE_FAILURE'), ('unknown', 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
+    ('unknown-native', 'UNKNOWN_INVENTORY_DIAGNOSTIC'), ('invalid-utf8', 'INVALID_INVENTORY_DIAGNOSTIC'),
+    ('message', 'UNKNOWN_INVENTORY_DIAGNOSTIC'), ('category', 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
+    ('path', 'UNKNOWN_INVENTORY_DIAGNOSTIC'), ('line-number', 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
+    ('continuation', 'UNKNOWN_INVENTORY_DIAGNOSTIC'), ('truncated', 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
+    ('extra-line', 'UNKNOWN_INVENTORY_DIAGNOSTIC'), ('mixed-python', 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
+    ('mixed-other-python', 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
+])
+def test_inventory_g_dsa_rejects_other_diagnostics(kind, reason):
+    warning = _inventory_g_dsa_warning()
+    if kind == 'fatal': raw = warning + b'[WARNING]: Failed to parse inventory with script plugin\n'
+    elif kind == 'unknown': raw = warning + b'unclassified raw diagnostic\n'
+    elif kind == 'unknown-native': raw = warning + b'[WARNING]: inventory parser emitted an unfamiliar diagnostic\n'
+    elif kind == 'invalid-utf8': raw = warning + b'\xff'
+    elif kind == 'message': raw = warning.replace(b'DSA is deprecated', b'Other API is deprecated')
+    elif kind == 'category': raw = warning.replace(b'CryptographyDeprecationWarning', b'DeprecationWarning')
+    elif kind == 'path': raw = warning.replace(b'_ssh_agent.py', b'unknown.py')
+    elif kind == 'line-number': raw = warning.replace(b'.py:18:', b'.py:19:')
+    elif kind == 'continuation': raw = warning.replace(b'  from cryptography.', b'  other cryptography.')
+    elif kind == 'truncated': raw = warning.splitlines(keepends=True)[0]
+    elif kind == 'extra-line': raw = warning + b'  unexpected continuation\n'
+    elif kind == 'mixed-python':
+        raw = warning + b'[WARNING]: An unrelated deprecation notice.\n' + warning.replace(b'DSA is deprecated', b'Other API is deprecated')
+    else:
+        raw = warning + b'[WARNING]: An unrelated deprecation notice.\n/synthetic/other.py:1: RuntimeWarning: unclassified\n'
+    reject(lambda: scan.check_diagnostics(raw), 3, reason)
+
+
+@pytest.mark.parametrize('tool,tail,exit_code,reason', [
+    ('ansible-config', b'', 0, None), ('ansible-inventory', b'', 0, None),
+    ('ansible-config', b'', 7, 'INVENTORY_CONFIG_ERROR'),
+    ('ansible-inventory', b'', 7, 'INVENTORY_PROVIDER_ERROR'),
+    ('ansible-config', b'unclassified raw diagnostic\n', 0, 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
+    ('ansible-inventory', b'[WARNING]: Failed to parse inventory with script plugin\n', 0, 'INVENTORY_PARSE_FAILURE'),
+])
+def test_inventory_g_dsa_native_cli(native, tool, tail, exit_code, reason):
+    # Preserve real config/inventory execution and its output. Only the
+    # diagnostic record (and negative RC when specified) is synthetic.
+    warning = _inventory_g_dsa_warning() + tail
+    script(native['bin'] / tool, f'''
+        import json, os, subprocess, sys
+        with open({str(native['trace'])!r}, 'a') as log:
+            log.write(json.dumps([{tool!r}, sys.argv[1:], {{k: os.environ.get(k) for k in {list(scan.FATAL_ENV)!r}}}]) + '\\n')
+        result = subprocess.run([{native['real'][tool]!r}] + sys.argv[1:], capture_output=True)
+        assert result.returncode == 0
+        sys.stdout.buffer.write(result.stdout)
+        sys.stderr.buffer.write({warning!r} + result.stderr)
+        raise SystemExit({exit_code!r})
+    ''')
+    result = native['launch']('--host', A, '--plan-only')
+    if reason:
+        assert_denied(result, 3, reason)
+        assert native['provider_records']().count(['--list']) == int(tool == 'ansible-inventory')
+    else:
+        assert_ready(result, [A])
+        assert_one_inventory(native)
