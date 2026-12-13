@@ -139,6 +139,13 @@ CryptographyDeprecationWarning emitted by the DSA import at
 with its confirmed message and import continuation is also nonfatal. The
 entire original diagnostic is checked for failures before consuming that
 record; unclassified remaining records and nonzero exit codes still fail.
+After a complete DSA startup record is consumed, each remaining nonblank
+line must start a native warning record, except the exact lookup deprecation
+may include its immediately following, source-confirmed quoted `Origin:`
+context line. Blank lines separate records; arbitrary indentation or other
+continuation text cannot authorize an unknown diagnostic. The original
+warning semantics and failure checks still apply. Without DSA consumption,
+the historical diagnostic parser is unchanged.
 Direct native provider stderr rejection is unchanged. The native parser may
 normalize provider output; strict JSON checking applies to the effective
 result, not a second raw-provider parse. Provider integrity is a trusted

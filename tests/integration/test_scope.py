@@ -882,6 +882,56 @@ def _inventory_g_dsa_warning():
         line='from cryptography.hazmat.primitives.asymmetric.dsa import (').encode('utf-8')
 
 
+# Independent fixture of the actual native multiline lookup shape. See the
+# core script plugin, display formatter and SourceContext/Origin rendering.
+def _inventory_g_dsa_lookup_record(path='/synthetic/provider with space.py'):
+    return ("[DEPRECATION WARNING]: Inventory scripts should always provide 'meta.hostvars'. "
+            "Host variables will be collected by running the inventory script with the '--host' option for each host. "
+            "This feature will be removed from inventory plugin 'script' in ansible-core version 2.23.\n"
+            f"Origin: <inventory script output from {path!r}>\n\n").encode('utf-8')
+
+
+_INVENTORY_G_DSA_NOTICE = b'[WARNING]: An unrelated deprecation notice.\n'
+_INVENTORY_G_DSA_UNKNOWN = b'unclassified raw diagnostic\n'
+
+
+@pytest.mark.parametrize('tail', [
+    b'', _INVENTORY_G_DSA_NOTICE, _INVENTORY_G_DSA_NOTICE * 2,
+    _inventory_g_dsa_lookup_record(),
+    _INVENTORY_G_DSA_NOTICE + _inventory_g_dsa_lookup_record() + _INVENTORY_G_DSA_NOTICE,
+    _inventory_g_dsa_lookup_record('/synthetic/provider with \' and " quotes.py'),
+])
+def test_inventory_g_dsa_complete_records(tail):
+    warning = _inventory_g_dsa_warning()
+    scan.check_diagnostics(warning + warning + tail)
+
+
+@pytest.mark.parametrize('tail', [
+    _INVENTORY_G_DSA_NOTICE + _INVENTORY_G_DSA_UNKNOWN,
+    _INVENTORY_G_DSA_NOTICE * 2 + _INVENTORY_G_DSA_UNKNOWN,
+    _INVENTORY_G_DSA_NOTICE + b'  ' + _INVENTORY_G_DSA_UNKNOWN,
+    _INVENTORY_G_DSA_NOTICE + b'\n\t' + _INVENTORY_G_DSA_UNKNOWN,
+    _INVENTORY_G_DSA_NOTICE + b'\r' + _INVENTORY_G_DSA_UNKNOWN,
+    _inventory_g_dsa_lookup_record() + _INVENTORY_G_DSA_UNKNOWN,
+    _inventory_g_dsa_lookup_record() + b'  ' + _INVENTORY_G_DSA_UNKNOWN + _INVENTORY_G_DSA_NOTICE,
+    _inventory_g_dsa_lookup_record().replace(b'\nOrigin:', b'\n\nOrigin:'),
+    _inventory_g_dsa_lookup_record().replace(b'\nOrigin:', b'\n  Origin:'),
+    _inventory_g_dsa_lookup_record().replace(b'2.23.', b'2.23. unexpected text'),
+    _inventory_g_dsa_lookup_record().replace(b".py'>", b".py'> unexpected text"),
+    _inventory_g_dsa_lookup_record().replace(b"'/synthetic/", b"'relative/"),
+    _INVENTORY_G_DSA_NOTICE + _inventory_g_dsa_lookup_record().split(b'\n', 1)[1],
+    _inventory_g_dsa_lookup_record() + _inventory_g_dsa_lookup_record().split(b'\n', 1)[1],
+])
+def test_inventory_g_dsa_mixed_record_boundary(tail):
+    reject(lambda: scan.check_diagnostics(_inventory_g_dsa_warning() + tail),
+           3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
+
+
+def test_inventory_g_dsa_legacy_only_boundary_unchanged():
+    # R2 does not change the historical no-DSA parser's continuation behavior.
+    scan.check_diagnostics(_INVENTORY_G_DSA_NOTICE + _INVENTORY_G_DSA_UNKNOWN)
+
+
 def test_inventory_g_dsa_exact_record():
     warning = _inventory_g_dsa_warning()
     scan.check_diagnostics(warning)
@@ -923,8 +973,32 @@ def test_inventory_g_dsa_rejects_other_diagnostics(kind, reason):
     ('ansible-inventory', b'', 7, 'INVENTORY_PROVIDER_ERROR'),
     ('ansible-config', b'unclassified raw diagnostic\n', 0, 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
     ('ansible-inventory', b'[WARNING]: Failed to parse inventory with script plugin\n', 0, 'INVENTORY_PARSE_FAILURE'),
+    *[(tool, tail, 0, reason)
+      for tool in ('ansible-config', 'ansible-inventory')
+      for tail, reason in (
+          (_INVENTORY_G_DSA_NOTICE, None),
+          (_inventory_g_dsa_lookup_record(), None),
+          (_INVENTORY_G_DSA_NOTICE + _INVENTORY_G_DSA_UNKNOWN, 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
+          (_inventory_g_dsa_lookup_record() + b'  ' + _INVENTORY_G_DSA_UNKNOWN,
+           'UNKNOWN_INVENTORY_DIAGNOSTIC'),
+      )],
 ])
 def test_inventory_g_dsa_native_cli(native, tool, tail, exit_code, reason):
+    _inventory_g_dsa_cli_shim(native, tool, tail, exit_code)
+    result = native['launch']('--host', A, '--plan-only')
+    if reason:
+        assert_denied(result, 3, reason)
+        assert native['provider_records']().count(['--list']) == int(tool == 'ansible-inventory')
+        assert native['records']() == (
+            [['ansible-config', ['dump', '--format', 'json'], scan.FATAL_ENV]]
+            + ([['ansible-inventory', ['-i', str(native['provider']), '--list'], scan.FATAL_ENV]]
+               if tool == 'ansible-inventory' else []))
+    else:
+        assert_ready(result, [A])
+        assert_one_inventory(native)
+
+
+def _inventory_g_dsa_cli_shim(native, tool, tail, exit_code, *, native_records=(), after=b''):
     # Preserve real config/inventory execution and its output. Only the
     # diagnostic record (and negative RC when specified) is synthetic.
     warning = _inventory_g_dsa_warning() + tail
@@ -934,14 +1008,43 @@ def test_inventory_g_dsa_native_cli(native, tool, tail, exit_code, reason):
             log.write(json.dumps([{tool!r}, sys.argv[1:], {{k: os.environ.get(k) for k in {list(scan.FATAL_ENV)!r}}}]) + '\\n')
         result = subprocess.run([{native['real'][tool]!r}] + sys.argv[1:], capture_output=True)
         assert result.returncode == 0
+        assert all(record in result.stderr for record in {native_records!r}), result.stderr
         sys.stdout.buffer.write(result.stdout)
-        sys.stderr.buffer.write({warning!r} + result.stderr)
+        sys.stderr.buffer.write({warning!r} + result.stderr + {after!r})
         raise SystemExit({exit_code!r})
     ''')
-    result = native['launch']('--host', A, '--plan-only')
-    if reason:
-        assert_denied(result, 3, reason)
-        assert native['provider_records']().count(['--list']) == int(tool == 'ansible-inventory')
+
+
+@pytest.mark.parametrize('transform', ['never', 'always'])
+@pytest.mark.parametrize('after', [b'', _INVENTORY_G_DSA_UNKNOWN])
+def test_inventory_g_dsa_actual_native_lookup_and_name(native, tmp_path, transform, after):
+    # Reuse the trusted synthetic provider and original call trace, with a
+    # literal slash group to obtain real native name and lookup diagnostics.
+    body = native['provider'].read_text().split('\n', 1)[1]
+    needle = 'print(json.dumps(data))'
+    assert body.count(needle) == 1
+    body = body.replace(needle, "if sys.argv[1:] == ['--list']:\n"
+                        "    data['pqc/group'] = data.pop('fixture_outside')\n"
+                        "    data['all']['children'] = ['pqc/group' if g == 'fixture_outside' else g "
+                        "for g in data['all']['children']]\n" + needle)
+    source = script(tmp_path / 'diagnostic provider.py', body)
+    before = snapshot(source)
+    name = (b'Invalid characters were found in group names '
+            + (b'but not replaced' if transform == 'never' else b'and automatically replaced')
+            + b', use -vvvv to see details')
+    _inventory_g_dsa_cli_shim(native, 'ansible-inventory', b'', 0,
+                             native_records=(b'[WARNING]: ' + name + b'\n',
+                                             _inventory_g_dsa_lookup_record(str(source))), after=after)
+    result = native['launch']('--host', A, '--plan-only', source=source, mode='lookup',
+                              extra_env={'ANSIBLE_TRANSFORM_INVALID_GROUP_CHARS': transform})
+    if after:
+        assert_denied(result, 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
     else:
         assert_ready(result, [A])
-        assert_one_inventory(native)
+    assert native['records']() == [
+        ['ansible-config', ['dump', '--format', 'json'], scan.FATAL_ENV],
+        ['ansible-inventory', ['-i', str(source), '--list'], scan.FATAL_ENV]]
+    calls = native['provider_records']()
+    assert calls.count(['--list']) == 1
+    assert sorted(c[1] for c in calls if c[0] == '--host') == sorted((A, B, C, D))
+    assert len(calls) == 5 and snapshot(source) == before

@@ -636,6 +636,33 @@ _DSA_STARTUP_WARNING = re.compile(
     r'  from cryptography\.hazmat\.primitives\.asymmetric\.dsa import \(\n')
 
 
+# The script plugin's lookup deprecation has exactly one source-context
+# line (2.19.11 actual output; 2.20.12 script.py / SourceContext / Origin).
+# Match the complete message before allowing that line. The path is only a
+# quoted absolute-path diagnostic field, never opened or interpreted.
+_LOOKUP_DEPRECATION = (
+    "[DEPRECATION WARNING]: Inventory scripts should always provide 'meta.hostvars'. "
+    "Host variables will be collected by running the inventory script with the '--host' option for each host. "
+    "This feature will be removed from inventory plugin 'script' in ansible-core version 2.23.")
+_LOOKUP_ORIGIN = re.compile(
+    r"""Origin: <inventory script output from (?P<quote>['"])/"""
+    r"""(?:(?!(?P=quote))[^\\<>\x00-\x1f\x7f]|\\(?:['"\\]|x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8}))+"""
+    r"""(?P=quote)>""")
+
+
+def _check_dsa_native_records(raw, prefix):
+    # Blank lines separate records; indentation does not prove continuation.
+    # Only the exact lookup header can own its immediately following Origin.
+    previous = None
+    for line in raw.splitlines():
+        if previous == _LOOKUP_DEPRECATION and _LOOKUP_ORIGIN.fullmatch(line):
+            previous = None
+            continue
+        require(not line.strip() or re.match(prefix, line.lstrip().lower()),
+                3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
+        previous = line
+
+
 def check_diagnostics(stderr):
     try:
         raw = stderr.decode('utf-8', errors='strict')
@@ -660,16 +687,17 @@ def check_diagnostics(stderr):
     while (match := _DSA_STARTUP_WARNING.match(raw, pos)) is not None:
         pos = match.end()
     remaining = raw[pos:]
+    prefix = r'(?:\[(?:deprecation )?warning\]:?|warning:)'
     # A different Python warning must not become a continuation of a native
     # warning merely because the known startup record was consumed.
     if pos:
         require(not re.search(r'(?m)^[^\r\n]+:[0-9]+:[ \t]+(?:[A-Za-z_][A-Za-z0-9_.]*)?Warning:',
                               remaining), 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
+        _check_dsa_native_records(remaining, prefix)
     text = ' '.join(remaining.lower().split())
     require('cryptographydeprecationwarning:' not in text, 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
     # Native stderr is normally empty, or consists of warning/deprecation records.
     # Unclassified diagnostics cannot authorize a plan.
-    prefix = r'(?:\[(?:deprecation )?warning\]:?|warning:)'
     require(not text or re.match(r'^' + prefix, text), 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
     for record in re.split(prefix, text)[1:]:
         if re.search(r'\b(?:inventory|parser|plugin|script|source)\b', record):
