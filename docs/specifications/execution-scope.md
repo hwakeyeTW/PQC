@@ -131,21 +131,26 @@ No raw command output is printed or saved by the launcher.
 
 Only rc 0 with acceptable diagnostics and strict effective UTF-8 JSON can
 proceed. Duplicate JSON keys, nonfinite numbers, malformed/unknown
-structure and identifiable parser/plugin failures are refused. Ordinary
-unrelated warnings and the known lookup deprecation are not failures;
-ambiguous Inventory-related warnings fail closed. The exact leading Python
-CryptographyDeprecationWarning emitted by the DSA import at
-`ansible/_internal/_ssh/_ssh_agent.py:18` (core 2.20.12, cryptography 51.0.1)
-with its confirmed message and import continuation is also nonfatal. The
-entire original diagnostic is checked for failures before consuming that
-record; unclassified remaining records and nonzero exit codes still fail.
-After a complete DSA startup record is consumed, each remaining nonblank
-line must start a native warning record, except the exact lookup deprecation
-may include its immediately following, source-confirmed quoted `Origin:`
-context line. Blank lines separate records; arbitrary indentation or other
-continuation text cannot authorize an unknown diagnostic. The original
-warning semantics and failure checks still apply. Without DSA consumption,
-the historical diagnostic parser is unchanged.
+structure and identifiable parser/plugin failures are refused.
+Ansible Native Error First (NEF) supersedes the earlier DSA startup and
+lookup-deprecation content allowlists, including the historical no-DSA
+arbitrary continuation exception. Ansible owns warning messages, categories
+and origin data; PQC checks the complete original strict UTF-8 stderr for
+explicit errors, traceback/fatal diagnostics and substantive parse, load,
+read, execute, decode or Inventory/provider failures before admitting warning
+records. A warning or deprecation label cannot hide a real failure, including
+no parsed Inventory, implicit localhost, nonzero provider status, or an
+ignored/skipped/declined source. Nonzero tool RC retains precedence.
+Ordinary native warning/deprecation records and standard Python warning
+records are not restricted by a warning-family, message, version or path
+allowlist. One immediately attached native `Origin:` context line or the
+standard two-space Python warning source line is opaque context, never opened
+or interpreted. Blank lines close records; orphan or extra context and unknown
+non-warning lines still fail closed. This applies with or without DSA startup
+warnings. PQC does not change native warning settings, filter away diagnostic
+bytes before the failure check, or expose raw stderr through the public CLI.
+Warning admission does not establish effective JSON, fatal configuration,
+Inventory structure, target authorization or permission to dispatch.
 Direct native provider stderr rejection is unchanged. The native parser may
 normalize provider output; strict JSON checking applies to the effective
 result, not a second raw-provider parse. Provider integrity is a trusted

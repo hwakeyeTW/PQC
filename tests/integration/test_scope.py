@@ -424,14 +424,21 @@ def test_strict_effective_json(data):
     reject(lambda: scan.strict_json(data), 3)
 
 
-@pytest.mark.parametrize('diagnostic', [b'ERROR! Completely failed to parse inventory source x',
-    b'[WARNING]: No inventory was parsed, only implicit localhost is available',
-    b'[WARNING]: Inventory script returned non-zero exit code 7.',
-    b'[WARNING]: Unable to get JSON decoder for inventory script result: x',
-    b'[WARNING]: plugin failed to load', b'[WARNING]: inventory source was ignored',
-    b'[WARNING]: inventory parser emitted an unfamiliar diagnostic', b'unclassified raw diagnostic'])
-def test_parse_diagnostic_families(diagnostic):
-    reject(lambda: scan.check_diagnostics(diagnostic), 3)
+@pytest.mark.parametrize('diagnostic,reason', [
+    (b'ERROR! Completely failed to parse inventory source x', 'INVENTORY_PARSE_FAILURE'),
+    (b'[WARNING]: No inventory was parsed, only implicit localhost is available', 'INVENTORY_PARSE_FAILURE'),
+    (b'[WARNING]: Inventory script returned non-zero exit code 7.', 'INVENTORY_PARSE_FAILURE'),
+    (b'[WARNING]: Unable to get JSON decoder for inventory script result: x', 'INVENTORY_PARSE_FAILURE'),
+    (b'[WARNING]: plugin failed to load', 'INVENTORY_PARSE_FAILURE'),
+    (b'[WARNING]: inventory source was ignored', 'INVENTORY_PARSE_FAILURE'),
+    (b'[WARNING]: inventory parser emitted an unfamiliar diagnostic', None),
+    (b'unclassified raw diagnostic', 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
+])
+def test_parse_diagnostic_families(diagnostic, reason):
+    if reason:
+        reject(lambda: scan.check_diagnostics(diagnostic), 3, reason)
+    else:
+        scan.check_diagnostics(diagnostic)
 
 
 def test_unrelated_warning_is_not_failure():
@@ -906,30 +913,34 @@ def test_inventory_g_dsa_complete_records(tail):
     scan.check_diagnostics(warning + warning + tail)
 
 
-@pytest.mark.parametrize('tail', [
-    _INVENTORY_G_DSA_NOTICE + _INVENTORY_G_DSA_UNKNOWN,
-    _INVENTORY_G_DSA_NOTICE * 2 + _INVENTORY_G_DSA_UNKNOWN,
-    _INVENTORY_G_DSA_NOTICE + b'  ' + _INVENTORY_G_DSA_UNKNOWN,
-    _INVENTORY_G_DSA_NOTICE + b'\n\t' + _INVENTORY_G_DSA_UNKNOWN,
-    _INVENTORY_G_DSA_NOTICE + b'\r' + _INVENTORY_G_DSA_UNKNOWN,
-    _inventory_g_dsa_lookup_record() + _INVENTORY_G_DSA_UNKNOWN,
-    _inventory_g_dsa_lookup_record() + b'  ' + _INVENTORY_G_DSA_UNKNOWN + _INVENTORY_G_DSA_NOTICE,
-    _inventory_g_dsa_lookup_record().replace(b'\nOrigin:', b'\n\nOrigin:'),
-    _inventory_g_dsa_lookup_record().replace(b'\nOrigin:', b'\n  Origin:'),
-    _inventory_g_dsa_lookup_record().replace(b'2.23.', b'2.23. unexpected text'),
-    _inventory_g_dsa_lookup_record().replace(b".py'>", b".py'> unexpected text"),
-    _inventory_g_dsa_lookup_record().replace(b"'/synthetic/", b"'relative/"),
-    _INVENTORY_G_DSA_NOTICE + _inventory_g_dsa_lookup_record().split(b'\n', 1)[1],
-    _inventory_g_dsa_lookup_record() + _inventory_g_dsa_lookup_record().split(b'\n', 1)[1],
+@pytest.mark.parametrize('tail,accepted', [
+    (_INVENTORY_G_DSA_NOTICE + _INVENTORY_G_DSA_UNKNOWN, False),
+    (_INVENTORY_G_DSA_NOTICE * 2 + _INVENTORY_G_DSA_UNKNOWN, False),
+    (_INVENTORY_G_DSA_NOTICE + b'  ' + _INVENTORY_G_DSA_UNKNOWN, False),
+    (_INVENTORY_G_DSA_NOTICE + b'\n\t' + _INVENTORY_G_DSA_UNKNOWN, False),
+    (_INVENTORY_G_DSA_NOTICE + b'\r' + _INVENTORY_G_DSA_UNKNOWN, False),
+    (_inventory_g_dsa_lookup_record() + _INVENTORY_G_DSA_UNKNOWN, False),
+    (_inventory_g_dsa_lookup_record() + b'  ' + _INVENTORY_G_DSA_UNKNOWN + _INVENTORY_G_DSA_NOTICE, False),
+    (_inventory_g_dsa_lookup_record().replace(b'\nOrigin:', b'\n\nOrigin:'), False),
+    (_inventory_g_dsa_lookup_record().replace(b'\nOrigin:', b'\n  Origin:'), True),
+    (_inventory_g_dsa_lookup_record().replace(b'2.23.', b'2.23. unexpected text'), True),
+    (_inventory_g_dsa_lookup_record().replace(b".py'>", b".py'> unexpected text"), True),
+    (_inventory_g_dsa_lookup_record().replace(b"'/synthetic/", b"'relative/"), True),
+    (_INVENTORY_G_DSA_NOTICE + _inventory_g_dsa_lookup_record().split(b'\n', 1)[1], True),
+    (_inventory_g_dsa_lookup_record() + _inventory_g_dsa_lookup_record().split(b'\n', 1)[1], False),
 ])
-def test_inventory_g_dsa_mixed_record_boundary(tail):
-    reject(lambda: scan.check_diagnostics(_inventory_g_dsa_warning() + tail),
+def test_inventory_g_dsa_mixed_record_boundary(tail, accepted):
+    raw = _inventory_g_dsa_warning() + tail
+    if accepted:
+        scan.check_diagnostics(raw)
+    else:
+        reject(lambda: scan.check_diagnostics(raw), 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
+
+
+def test_inventory_g_dsa_legacy_only_boundary_now_fail_closed():
+    # NEF supersedes the historical no-DSA arbitrary continuation exception.
+    reject(lambda: scan.check_diagnostics(_INVENTORY_G_DSA_NOTICE + _INVENTORY_G_DSA_UNKNOWN),
            3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
-
-
-def test_inventory_g_dsa_legacy_only_boundary_unchanged():
-    # R2 does not change the historical no-DSA parser's continuation behavior.
-    scan.check_diagnostics(_INVENTORY_G_DSA_NOTICE + _INVENTORY_G_DSA_UNKNOWN)
 
 
 def test_inventory_g_dsa_exact_record():
@@ -940,14 +951,13 @@ def test_inventory_g_dsa_exact_record():
 
 @pytest.mark.parametrize('kind,reason', [
     ('fatal', 'INVENTORY_PARSE_FAILURE'), ('unknown', 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
-    ('unknown-native', 'UNKNOWN_INVENTORY_DIAGNOSTIC'), ('invalid-utf8', 'INVALID_INVENTORY_DIAGNOSTIC'),
-    ('message', 'UNKNOWN_INVENTORY_DIAGNOSTIC'), ('category', 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
-    ('path', 'UNKNOWN_INVENTORY_DIAGNOSTIC'), ('line-number', 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
-    ('continuation', 'UNKNOWN_INVENTORY_DIAGNOSTIC'), ('truncated', 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
-    ('extra-line', 'UNKNOWN_INVENTORY_DIAGNOSTIC'), ('mixed-python', 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
-    ('mixed-other-python', 'UNKNOWN_INVENTORY_DIAGNOSTIC'),
+    ('unknown-native', None), ('invalid-utf8', 'INVALID_INVENTORY_DIAGNOSTIC'),
+    ('message', None), ('category', None), ('path', None), ('line-number', None),
+    ('continuation', None), ('truncated', None),
+    ('extra-line', 'UNKNOWN_INVENTORY_DIAGNOSTIC'), ('mixed-python', None),
+    ('mixed-other-python', None),
 ])
-def test_inventory_g_dsa_rejects_other_diagnostics(kind, reason):
+def test_inventory_g_dsa_other_diagnostics(kind, reason):
     warning = _inventory_g_dsa_warning()
     if kind == 'fatal': raw = warning + b'[WARNING]: Failed to parse inventory with script plugin\n'
     elif kind == 'unknown': raw = warning + b'unclassified raw diagnostic\n'
@@ -964,7 +974,10 @@ def test_inventory_g_dsa_rejects_other_diagnostics(kind, reason):
         raw = warning + b'[WARNING]: An unrelated deprecation notice.\n' + warning.replace(b'DSA is deprecated', b'Other API is deprecated')
     else:
         raw = warning + b'[WARNING]: An unrelated deprecation notice.\n/synthetic/other.py:1: RuntimeWarning: unclassified\n'
-    reject(lambda: scan.check_diagnostics(raw), 3, reason)
+    if reason:
+        reject(lambda: scan.check_diagnostics(raw), 3, reason)
+    else:
+        scan.check_diagnostics(raw)
 
 
 @pytest.mark.parametrize('tool,tail,exit_code,reason', [
@@ -1048,3 +1061,182 @@ def test_inventory_g_dsa_actual_native_lookup_and_name(native, tmp_path, transfo
     assert calls.count(['--list']) == 1
     assert sorted(c[1] for c in calls if c[0] == '--host') == sorted((A, B, C, D))
     assert len(calls) == 5 and snapshot(source) == before
+
+
+# NEF: content-independent warning admission, with explicit error-first and
+# bounded record context. All diagnostic strings here are synthetic.
+_NEF_NATIVE = (b'[WARNING]: inventory parser emitted an unfamiliar diagnostic\n'
+               b'[WARNING]: inventory plugin documentation describes execution error handling\n'
+               b'[WARNING]: Invalid characters were found in group names but not replaced\n')
+_NEF_DEPRECATED = (b'[DEPRECATION WARNING]: A new script source API is deprecated.\n'
+                   b'Origin: <synthetic plugin context>\n\n')
+_NEF_PYTHON = (b'relative/dependency.py:42: NewDependencyWarning: New source API.\n'
+               b'  unrelated_source()\n'
+               b'<stdin>:7: Warning: New warning without a source line.\n')
+
+
+def _native_error_first_stream(with_dsa):
+    # Representative legacy group conversion shape, not a private raw fixture
+    # or a claim about the exact current Ansible message.
+    legacy = b''.join(
+        (f'[DEPRECATION WARNING]: Legacy group type conversion for synthetic group {i}.\n'
+         f'Origin: <synthetic group {i}>\n\n').encode('utf-8') for i in range(128))
+    return ((_inventory_g_dsa_warning() if with_dsa else b'') + _NEF_NATIVE
+            + _inventory_g_dsa_lookup_record() + _NEF_DEPRECATED + _NEF_PYTHON + legacy)
+
+
+@pytest.mark.parametrize('with_dsa', [False, True])
+def test_native_error_first_mixed_warnings(with_dsa):
+    scan.check_diagnostics(_native_error_first_stream(with_dsa))
+
+
+@pytest.mark.parametrize('position', ['before', 'between', 'after'])
+@pytest.mark.parametrize('with_dsa', [False, True])
+@pytest.mark.parametrize('bad,reason', [
+    pytest.param(b'ERROR! actual failure\n', 'INVENTORY_PARSE_FAILURE', id='error'),
+    pytest.param(b'FATAL: actual failure\n', 'INVENTORY_PARSE_FAILURE', id='fatal'),
+    pytest.param(b'Traceback (most recent call last):\n', 'INVENTORY_PARSE_FAILURE', id='traceback'),
+    pytest.param(b'[DEPRECATION WARNING]: Failed to parse inventory with script plugin\n',
+                 'INVENTORY_PARSE_FAILURE', id='false-deprecation'),
+    pytest.param(b'[WARNING]: source could not be loaded\n', 'INVENTORY_PARSE_FAILURE', id='load'),
+    pytest.param(b'[WARNING]: inventory source was ignored\n', 'INVENTORY_PARSE_FAILURE', id='ignored'),
+    pytest.param(b'[WARNING]: source /synthetic/example was skipped\n', 'INVENTORY_PARSE_FAILURE', id='skipped'),
+    pytest.param(b'[WARNING]: source declined parsing\n', 'INVENTORY_PARSE_FAILURE', id='declined'),
+    pytest.param(b'[WARNING]: No inventory was parsed, only implicit localhost is available\n',
+                 'INVENTORY_PARSE_FAILURE', id='no-inventory'),
+    pytest.param(b'[WARNING]: Inventory script returned non-zero exit code 7.\n',
+                 'INVENTORY_PARSE_FAILURE', id='provider-failure'),
+    pytest.param(b'unclassified raw diagnostic\n', 'UNKNOWN_INVENTORY_DIAGNOSTIC', id='unknown'),
+    pytest.param(b'\xff\n', 'INVALID_INVENTORY_DIAGNOSTIC', id='utf8'),
+])
+def test_native_error_first_failure_precedence(position, with_dsa, bad, reason):
+    a = (_inventory_g_dsa_warning() if with_dsa else b'') + _NEF_NATIVE
+    b = _NEF_DEPRECATED + _NEF_PYTHON
+    raw = {'before': bad + a + b, 'between': a + bad + b, 'after': a + b + bad}[position]
+    reject(lambda: scan.check_diagnostics(raw), 3, reason)
+
+
+@pytest.mark.parametrize('raw,reason', [
+    pytest.param(b'[WARNING]: warning\nOrigin: ERROR: actual failure\n',
+                 'INVENTORY_PARSE_FAILURE', id='origin-error'),
+    pytest.param(b'example.py:1: UserWarning: notice\n  FATAL: actual failure\n',
+                 'INVENTORY_PARSE_FAILURE', id='python-source-error'),
+    pytest.param(b'unclassified raw diagnostic\n[WARNING]: notice\nERROR: actual failure\n',
+                 'INVENTORY_PARSE_FAILURE', id='error-after-unknown'),
+    pytest.param(b'Origin: <orphan>\n', 'UNKNOWN_INVENTORY_DIAGNOSTIC', id='orphan-origin'),
+    pytest.param(b'[WARNING]: notice\n\nOrigin: <orphan>\n', 'UNKNOWN_INVENTORY_DIAGNOSTIC', id='blank-boundary'),
+    pytest.param(b'[WARNING]: notice\nOrigin: <context>\nOrigin: <extra>\n',
+                 'UNKNOWN_INVENTORY_DIAGNOSTIC', id='duplicate-origin'),
+    pytest.param(b'[WARNING]: notice\n  arbitrary continuation\n',
+                 'UNKNOWN_INVENTORY_DIAGNOSTIC', id='native-continuation'),
+    pytest.param(b'example.py:1: UserWarning: notice\n  source()\n  arbitrary continuation\n',
+                 'UNKNOWN_INVENTORY_DIAGNOSTIC', id='python-extra-line'),
+    pytest.param(b'  arbitrary source()\n', 'UNKNOWN_INVENTORY_DIAGNOSTIC', id='orphan-python-source'),
+])
+def test_native_error_first_context_boundary(raw, reason):
+    reject(lambda: scan.check_diagnostics(raw), 3, reason)
+
+
+@pytest.mark.parametrize('case,rc,reason,calls', [
+    ('ready', 0, None, 2), ('ready-dsa', 0, None, 2),
+    ('config-rc', 3, 'INVENTORY_CONFIG_ERROR', 1),
+    ('inventory-rc', 3, 'INVENTORY_PROVIDER_ERROR', 2),
+    ('config-error', 3, 'INVENTORY_PARSE_FAILURE', 1),
+    ('inventory-error', 3, 'INVENTORY_PARSE_FAILURE', 2),
+    ('config-unknown', 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC', 1),
+    ('inventory-unknown', 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC', 2),
+    ('config-utf8', 3, 'INVALID_INVENTORY_DIAGNOSTIC', 1),
+    ('inventory-utf8', 3, 'INVALID_INVENTORY_DIAGNOSTIC', 2),
+    ('config-json', 3, 'INVALID_INVENTORY_JSON', 1),
+    ('inventory-json', 3, 'INVALID_INVENTORY_JSON', 2),
+    ('config-fatal-value', 3, 'INVENTORY_CONFIG_UNVERIFIED', 1),
+    ('unknown-target', 4, 'UNKNOWN_TARGET', 2),
+    ('local-target', 4, 'LOCAL_TARGET', 2),
+    ('scope-conflict', 4, 'INVENTORY_SCOPE_CONFLICT', 2),
+    ('host-limit', 4, 'HOST_LIMIT_EXCEEDED', 2),
+    ('forks', 2, 'INVALID_FORKS', 0),
+])
+def test_native_error_first_synthetic_cli(tmp_path, case, rc, reason, calls):
+    # Real PQC CLI and bounded_command; only Ansible CLI outputs are synthetic.
+    # No actual Inventory, Ansible runtime, SSH, or remote operation is used.
+    work = tmp_path / 'bin'
+    work.mkdir()
+    trace, provider_trace, traps = [tmp_path / n for n in ('native.trace', 'provider.trace', 'forbidden.trace')]
+    data = basic_inventory()
+    data['_meta']['hostvars'][A]['ansible_password'] = SECRET
+    settings = [{'name': 'INVENTORY_ENABLED', 'value': ['script']},
+                {'name': 'INVENTORY_ANY_UNPARSED_IS_FAILED', 'value': True},
+                {'name': 'INVENTORY_UNPARSED_IS_FAILED', 'value': True}]
+    args = ['--host', A, '--plan-only']
+    if case == 'config-fatal-value':
+        settings[1]['value'] = False
+    elif case == 'unknown-target':
+        args = ['--host', 'unknown.example.invalid', '--plan-only']
+    elif case == 'local-target':
+        data['_meta']['hostvars'][A]['ansible_connection'] = 'local'
+    elif case == 'scope-conflict':
+        data['_meta']['hostvars'][A]['execution_allowed'] = True
+    elif case == 'host-limit':
+        data['g']['hosts'] = [f'node-{i}.example.invalid' for i in range(11)]
+        args = ['--group', 'g', '--plan-only']
+    elif case == 'forks':
+        args += ['--forks', '3']
+    config_out = b'{' if case == 'config-json' else json.dumps(settings).encode()
+    inv_out = b'{' if case == 'inventory-json' else json.dumps(data).encode()
+    provider = script(tmp_path / 'synthetic provider.py', f'''
+        import sys
+        assert sys.argv[1:] == ['--list']
+        with open({str(provider_trace)!r}, 'a') as log:
+            log.write('--list\\n')
+        sys.stdout.buffer.write({inv_out!r})
+    ''')
+    original = snapshot(provider)
+    mixed = _native_error_first_stream(case == 'ready-dsa')
+    for tool, prefix, output in (('ansible-config', 'config', config_out),
+                                 ('ansible-inventory', 'inventory', inv_out)):
+        stderr = mixed
+        exit_code = 0
+        if case == prefix + '-rc':
+            exit_code, stderr = 7, mixed + b'\xff'
+        elif case == prefix + '-error':
+            stderr = mixed + b'[DEPRECATION WARNING]: inventory source was ignored\n'
+        elif case == prefix + '-unknown':
+            stderr = mixed + b'unclassified raw diagnostic\n'
+        elif case == prefix + '-utf8':
+            stderr = mixed + b'\xff'
+        produce = (f'sys.stdout.buffer.write({output!r})' if tool == 'ansible-config' else
+                   f'assert sys.argv[1:] == {["-i", str(provider), "--list"]!r}\n'
+                   f'subprocess.run([{str(provider)!r}, "--list"], check=True)')
+        body = (
+            'import json, os, subprocess, sys\n'
+            f'with open({str(trace)!r}, "a") as log:\n'
+            f'    log.write(json.dumps([{tool!r}, sys.argv[1:], '
+            f'{{k: os.environ.get(k) for k in {list(scan.FATAL_ENV)!r}}}]) + "\\n")\n'
+            + produce + f'\nsys.stderr.buffer.write({stderr!r})\nraise SystemExit({exit_code})\n')
+        script(work / tool, body)
+    for name in ('ssh', 'scp', 'sftp', 'ansible', 'ansible-playbook', 'curl', 'wget', 'openssl', 'sshd', 'rpm'):
+        script(work / name, f'''
+            import sys
+            with open({str(traps)!r}, 'a') as log:
+                log.write({name!r} + '\\n')
+            sys.exit(91)
+        ''')
+    env = {'PATH': str(work), 'HOME': str(tmp_path), 'LC_ALL': 'C.UTF-8',
+           'PYTHONDONTWRITEBYTECODE': '1'}
+    assert subprocess.run([str(work / 'ssh')], env=env, timeout=5).returncode == 91
+    assert traps.read_text() == 'ssh\n'
+    traps.unlink()
+    result = subprocess.run([sys.executable, str(LAUNCHER), '-i', str(provider), *args],
+                            cwd=ROOT, env=env, capture_output=True, timeout=65)
+    if reason:
+        assert_denied(result, rc, reason)
+    else:
+        assert_ready(result, [A])
+    expected = [['ansible-config', ['dump', '--format', 'json'], scan.FATAL_ENV],
+                ['ansible-inventory', ['-i', str(provider), '--list'], scan.FATAL_ENV]][:calls]
+    assert ([json.loads(x) for x in trace.read_text().splitlines()] if trace.exists() else []) == expected
+    assert (provider_trace.read_text().splitlines() if provider_trace.exists() else []) == (
+        ['--list'] if calls == 2 else [])
+    assert not traps.exists() and snapshot(provider) == original
+    assert SECRET.encode() not in result.stdout + result.stderr
+    assert str(tmp_path).encode() not in result.stdout + result.stderr
