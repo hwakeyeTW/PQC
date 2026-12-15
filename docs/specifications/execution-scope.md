@@ -98,7 +98,69 @@ pqc_active_endpoints: []
 - Report paths, `pqc_write_*`, probe controls, internal decision fields and
   all other scope keys are unsupported; never silently broaden permissions.
 
-## Native resolution and safety boundary (plan-only)
+## Native resolution and safety boundary (N1 plan-only, S1)
+
+Issue #137 Owner-approved Architecture Simplification R1
+(#7744884363, #7745139527) replaces the diagnostic-only admission oracle
+for the new native entry. It does not change the existing live entry,
+its worker/transport, or the historical NEF helper.
+
+Validate CLI and scope before native setup. The trusted installed Python
+runtime invokes the actual InventoryCLI in one bounded child process.
+The child uses the explicit approved executable script as its sole source,
+and the existing invocation-only FATAL_ENV controls below. Check native
+script-only and fatal configuration, actual loader/InventoryManager/
+VariableManager identity and the single processed source. Check source
+identity before and after native setup and output. Preserve original
+configuration, environment, native naming and vars precedence; no
+replacement loader, provider subprocess hook, manual provider parsing,
+export, second Inventory load or external configuration-dump dependency.
+Native script lookup owns any necessary host requests. Deny extra vars,
+Vault credential acquisition and cache flush at this entry. Plan-only
+does not start a managed connection, SSH agent, collector or Run.
+
+The existing owned-invocation limits remain: 30 seconds including cleanup
+reserve, 32 MiB stdout, 1 MiB stderr, closed stdin, separate process group
+and confirmed cleanup. Do not weaken the existing trusted-provider and
+containment boundary. Reject nonzero native outcome, actual parse/source/
+configuration failure, invalid effective structure or unauthorized scope.
+PQC consumes strict effective UTF-8 JSON; duplicate keys, nonfinite values
+and output limits remain enforced. Native normalization may discard raw
+provider evidence. An outer diagnostic label (including ERROR around a
+successful script) is not proof of native parsing failure. Do not suppress
+native diagnostics, classify raw stderr by an allowlist, or claim raw
+provider JSON/stderr parity. S1 uses only the anonymous internal diagnostic
+OPERATIONAL_DIAGNOSTIC_UNKNOWN with warning_count null; it does not invent
+a warning count, raw receipt or PASS. Raw vars/stderr are never published.
+The existing 12 public plan fields and refusal/exit semantics remain.
+
+### Exact scope binding capability (internal N1, no live entry)
+
+For the future fixed PlaybookCLI, project the graph and only consumed
+selected variables from the same native InventoryManager and
+VariableManager after normal setup. Reuse the existing typed resolver and
+profile policy. Bind only the approved literal alias set, intersecting any
+applicable external native limit without shrinking the expected target
+denominator. Reject empty intersection, empty limit, extra vars, unsafe
+alias, unexpected native set or unverified context. The private limit file
+contains aliases only, with file mode 0600 and directory mode 0700.
+Use native subset/CLI.get_host_list and verify exact set equality and
+identity of every returned native Host in the same Inventory. Keep the
+binding context and file alive across the native invocation so its normal
+later get_host_list applies the same limit; restore CLI arguments and
+remove the private file on exit. No add_host, refresh, second load or
+replacement Inventory. This capability is tested with real native
+PlaybookCLI list-hosts only, without managed tasks or connection startup.
+It is not a public live interface or an authorization to execute a plan.
+N2 owns the fixed playbook, pre-task guard, result adapter and managed
+safety evidence; N4 owns the eventual live entry switch. Do not route
+existing incompatible live execution through this unfinished path.
+
+## Historical NEF resolution (retained helper, not N1 plan-only)
+
+The following records the earlier external-CLI and NEF diagnostic
+contract retained for the historical helper and regression witnesses.
+It does not define admission for the new N1 plan-only entry.
 
 Validate CLI and scope before any Inventory tool. Use installed sibling
 `ansible-config` and `ansible-inventory` executables from trusted PATH, never
@@ -155,6 +217,8 @@ Direct native provider stderr rejection is unchanged. The native parser may
 normalize provider output; strict JSON checking applies to the effective
 result, not a second raw-provider parse. Provider integrity is a trusted
 input prerequisite.
+
+## Common effective graph and typed scope
 
 Validate `_meta.hostvars`, `all`, group hosts/children/vars, reachability and
 cycles. Hostvars entries must belong to graph members. Native formatter
@@ -414,7 +478,9 @@ profile before managed connection and use the expected target manifest
 for COMPLETE/PARTIAL/ERROR/UNREACHABLE/NOT_ATTEMPTED, not just successful
 reports. A saved plan or second drifted provider is not a safe dispatch
 contract. These earlier scope requirements remain prerequisites of the
-explicit ENTRY-CLI path below. #9 owns private run_id/storage; #10 stable
+existing ENTRY-CLI path. The new native path uses the same actual native
+context with the N1 exact binding capability, not a replacement snapshot;
+its managed guard and result integration remain N2/N4 responsibilities. #9 owns private run_id/storage; #10 stable
 namespace/target_id to host_id (never substitute address/path for literal
 identity). No report, collector or active service validation is part of the
 plan-only mode.
@@ -423,15 +489,20 @@ R4 focused development checks (trusted isolated synthetic source and
 prepared runtime, no production data):
 
 ```sh
-python3 -m py_compile tools/pqc_scan.py tests/integration/test_scope.py
+python3 -m py_compile tools/pqc_scan.py tools/ansible_entry.py tests/integration/test_scope.py tests/integration/test_native_playbook.py
 PQC_SYNTHETIC_INVENTORY_MODE=inline ansible-inventory -i tests/fixtures/inventory_synthetic.py --list
 PQC_SYNTHETIC_INVENTORY_MODE=lookup ansible-inventory -i tests/fixtures/inventory_synthetic.py --list
 ansible-playbook -i localhost, --syntax-check playbooks/scan_ol9.yml
 ansible-playbook -i localhost, --syntax-check playbooks/preflight.yml
-python3 -m pytest -q -rs -p no:cacheprovider tests/integration/test_scope.py
+python3 -m pytest -q -rs -p no:cacheprovider tests/integration/test_native_playbook.py
+# Run directly affected test_scope.py nodeids for the N1 change.
 ```
 
-The suite traces actual native tools and provider invocations, retains
+The N1 suite witnesses actual native Inventory and PlaybookCLI listing;
+the existing external-CLI and syntax commands above are historical
+synthetic checks, not an alternative N1 admission or live interface.
+Historical diagnostic-only test oracles exercise the retained NEF helper.
+The suites trace actual native tools and provider invocations, retain
 fixture/config bytes and modes, checks literal scope/precedence/flag
 projection, input/source/diagnostic/process failures, fixed policy and
 per-host decisions, whole-batch profile refusals and tripwire controls for

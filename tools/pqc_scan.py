@@ -723,6 +723,31 @@ def load_effective_inventory(source):
     return strict_json(output)
 
 
+def load_native_inventory(source):
+    """N1: actual native InventoryCLI setup in one owned, bounded invocation."""
+    source = inventory_source(source)
+    env = dict(os.environ, **FATAL_ENV)
+    if 'ANSIBLE_CONFIG' in env:
+        require(bool(env['ANSIBLE_CONFIG']) and Path(env['ANSIBLE_CONFIG']).is_file(),
+                3, 'INVENTORY_CONFIG_MISSING')
+    entry = Path(__file__).resolve().with_name('ansible_entry.py')
+    require(entry.is_file() and entry.resolve() == entry, 3, 'INVENTORY_TOOL_MISSING')
+    rc, output, _diagnostics = bounded_command([sys.executable, '-B', str(entry), source], env)
+    if rc != 0:
+        reason = 'INVENTORY_PROVIDER_ERROR'
+        try:
+            failure = strict_json(output)
+            if type(failure) is dict and set(failure) == {'pqc_entry_failure'}:
+                reason = _closed(failure['pqc_entry_failure'], _PREFLIGHT_CODES, reason)
+        except Denied:
+            pass
+        raise Denied(rc if rc in (2, 3, 4) else 3, reason)
+    # S1: the original provider stream is not observable here. Never infer
+    # warning/failure from an outer native label or expose the raw diagnostics.
+    diagnostic = {'reason_code': 'OPERATIONAL_DIAGNOSTIC_UNKNOWN', 'warning_count': None}
+    return strict_json(output), diagnostic
+
+
 PUBLIC_FIELDS = ('scope_plan_version', 'plan_status', 'reason_code', 'plan_only',
                  'execution_allowed', 'active_dispatch_allowed', 'target_ids', 'target_count',
                  'profile_decision_version', 'profile', 'profile_status', 'profile_decisions')
@@ -1419,7 +1444,10 @@ def main(argv=None):
         return _execute_main(argv)
     try:
         source, request = parse_cli(argv)
-        plan = build_plan(load_effective_inventory(source), request)
+        inventory, diagnostic = load_native_inventory(source)
+        plan = build_plan(inventory, request)
+        # Internal only; the stable PUBLIC_FIELDS deliberately omit diagnostics.
+        plan['inventory_diagnostic'] = diagnostic
         print(json.dumps({k: plan[k] for k in PUBLIC_FIELDS}, sort_keys=True))
         return 0
     except Denied as exc:
