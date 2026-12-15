@@ -625,89 +625,69 @@ def bounded_command(argv, env, timeout=30, out_cap=OUT_BYTES, err_cap=ERR_BYTES)
             require(libc.prctl(36, old.value, 0, 0, 0) == 0, 3, 'INVENTORY_PROCESS_CONTROL')
 
 
-# Exact startup warning: cryptography 51.0.1 dsa.py and ansible-core
-# v2.20.12 _ssh_agent.py:18. Python's standard warning formatter emits
-# the import source line. Do not accept arbitrary Python warnings or provider
-# stderr, or consume arbitrary indented continuations.
-_DSA_STARTUP_WARNING = re.compile(
-    r'/[^\x00-\x1f\x7f]*?/ansible/_internal/_ssh/_ssh_agent\.py:18: '
-    r'CryptographyDeprecationWarning: DSA is deprecated and support will be '
-    r'removed in a future release\. Use a more modern signature algorithm\.\n'
-    r'  from cryptography\.hazmat\.primitives\.asymmetric\.dsa import \(\n')
-
-
-# The script plugin's lookup deprecation has exactly one source-context
-# line (2.19.11 actual output; 2.20.12 script.py / SourceContext / Origin).
-# Match the complete message before allowing that line. The path is only a
-# quoted absolute-path diagnostic field, never opened or interpreted.
-_LOOKUP_DEPRECATION = (
-    "[DEPRECATION WARNING]: Inventory scripts should always provide 'meta.hostvars'. "
-    "Host variables will be collected by running the inventory script with the '--host' option for each host. "
-    "This feature will be removed from inventory plugin 'script' in ansible-core version 2.23.")
-_LOOKUP_ORIGIN = re.compile(
-    r"""Origin: <inventory script output from (?P<quote>['"])/"""
-    r"""(?:(?!(?P=quote))[^\\<>\x00-\x1f\x7f]|\\(?:['"\\]|x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8}))+"""
-    r"""(?P=quote)>""")
-
-
-def _check_dsa_native_records(raw, prefix):
-    # Blank lines separate records; indentation does not prove continuation.
-    # Only the exact lookup header can own its immediately following Origin.
-    previous = None
-    for line in raw.splitlines():
-        if previous == _LOOKUP_DEPRECATION and _LOOKUP_ORIGIN.fullmatch(line):
-            previous = None
-            continue
-        require(not line.strip() or re.match(prefix, line.lstrip().lower()),
-                3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
-        previous = line
+# Recognize record boundaries, not warning families, messages or source paths.
+_NATIVE_WARNING = re.compile(r'^[ \t]*(?:\[(?:deprecation )?warning\]:?|(?:deprecation )?warning:)', re.I)
+_PYTHON_WARNING = re.compile(r'^[^\r\n]+:[0-9]+:[ \t]+(?:[^\W\d]\w*)?Warning:')
+_WARNING_ORIGIN = re.compile(r'^[ \t]*Origin:[ \t]+\S[^\r\n]*$')
+_PYTHON_SOURCE_LINE = re.compile(r'^  \S[^\r\n]*$')
 
 
 def check_diagnostics(stderr):
     try:
         raw = stderr.decode('utf-8', errors='strict')
-        text = ' '.join(raw.lower().split())
     except UnicodeError:
         raise Denied(3, 'INVALID_INVENTORY_DIAGNOSTIC') from None
-    # Match diagnostic families rather than exact versions' punctuation or paths.
-    # Ordinary unrelated warnings and native lookup deprecation are not failures.
+
+    # Error first: inspect the entire original stream, including every warning
+    # and context line. Explicit failure phrases may span whitespace. Do not
+    # infer a failure from an Inventory-related word near an unrelated warning.
+    text = ' '.join(raw.lower().split())
     failure = re.search(
-        r'\btraceback\b|(?:^|\s)(?:error[!:]|fatal:)|\[error\]|'
-        r'(?:failed|unable|could not|cannot|can not|cannot be)\s+(?:to\s+)?(?:parse|load|read|execute|decode)|'
-        r'(?:inventory|script|plugin|json|parser|source).{0,240}'
-        r'(?:failed|failure|non-zero|not (?:parsed|found|loaded)|could not|unable|invalid json|execution error)|'
-        r'no inventory was parsed|only implicit localhost|no hosts matched|'
+        r'\btraceback\s*\(most recent call last\):|(?:^|\s)(?:error[!:]|fatal[!:])|\[(?:error|fatal)\]|'
+        r'(?:failed|unable|could not|cannot|can not)\s+(?:(?:to|be)\s+)?'
+        r'(?:pars(?:e|ed|ing)|load(?:ed|ing)?|read(?:ing)?|execut(?:e|ed|ing)|decod(?:e|ed|ing))\b|'
+        r'\b(?:parse|parsing|load|loading|read|reading|execute|execution|decode|decoding)\s+failed\b|'
+        r'no inventory (?:was )?parsed|only implicit localhost|no hosts matched|'
         r'declined parsing|not a valid inventory|skipping.{0,100}inventory source|'
         r'value could not be parsed as json|unable to get json decoder|completely failed to parse', text)
-    require(not failure, 3, 'INVENTORY_PARSE_FAILURE')
-    # Only remove complete leading startup records after the failure check
-    # over the entire original diagnostic. The remaining native diagnostics
-    # must independently satisfy the existing contract.
-    pos = 0
-    while (match := _DSA_STARTUP_WARNING.match(raw, pos)) is not None:
-        pos = match.end()
-    remaining = raw[pos:]
-    prefix = r'(?:\[(?:deprecation )?warning\]:?|warning:)'
-    # A different Python warning must not become a continuation of a native
-    # warning merely because the known startup record was consumed.
-    if pos:
-        require(not re.search(r'(?m)^[^\r\n]+:[0-9]+:[ \t]+(?:[A-Za-z_][A-Za-z0-9_.]*)?Warning:',
-                              remaining), 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
-        _check_dsa_native_records(remaining, prefix)
-    text = ' '.join(remaining.lower().split())
-    require('cryptographydeprecationwarning:' not in text, 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
-    # Native stderr is normally empty, or consists of warning/deprecation records.
-    # Unclassified diagnostics cannot authorize a plan.
-    require(not text or re.match(r'^' + prefix, text), 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
-    for record in re.split(prefix, text)[1:]:
-        if re.search(r'\b(?:inventory|parser|plugin|script|source)\b', record):
-            # Known benign native warning: lookup mode is deprecated, not failed.
-            # A successful script may otherwise emit arbitrary, ambiguous diagnostics.
-            require('inventory scripts should always provide' in record
-                    and 'host variables will be collected' in record
-                    and "'--host' option" in record
-                    and 'will be removed from inventory plugin' in record,
-                    3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
+    # Subject/predicate failures are line-bound so independent warning records
+    # cannot be joined by a broad keyword-distance rule.
+    source_failure = re.search(
+        r'\b(?:inventory(?: source| script| plugin)?|script|plugin|json|parser|source)'
+        r'(?:[ \t]+(?:\'[^\'\r\n]*\'|"[^"\r\n]*"|<[^>\r\n]*>|[^\s]+))?'
+        r'[ \t]+(?:(?:was|is|has been)[ \t]+)?'
+        r'(?:ignored|skipped|declined|failed|not (?:parsed|found|loaded)|invalid json|'
+        r'could[ \t]+not[ \t]+be[ \t]+opened|'
+        r'failure(?=[ \t]*(?:[.:!]|\r?$))|'
+        r'(?:returned|exited with|had|encountered|reported|produced)[ \t]+'
+        r'(?:(?:a|an)[ \t]+)?(?:non[- ]?zero\b|execution error\b|invalid json\b))\b', raw, re.I | re.M)
+    # An unquoted source path may contain spaces. Keep this extension to
+    # the confirmed predicates, within one line, without interpreting the path.
+    path_failure = re.search(
+        r'\b(?:inventory (?:source|script|provider)|source|script|provider)[ \t]+'
+        r'(?:[^\s\'"<>]*/)[^\r\n]*?[ \t]+'
+        r'(?:returned[ \t]+non[- ]?zero[ \t]+exit[ \t]+code\b|'
+        r'was[ \t]+skipped\b|could[ \t]+not[ \t]+be[ \t]+opened\b)', raw, re.I)
+    require(not (failure or source_failure or path_failure
+                 or re.search(r'(?im)^[ \t]*traceback\b', raw)),
+            3, 'INVENTORY_PARSE_FAILURE')
+
+    # Only one immediately attached, structurally identifiable context line
+    # may follow a warning. Blank lines close the record. Neither the Origin
+    # field nor Python's two-space source line is interpreted or executed.
+    context = None
+    for line in raw.splitlines():
+        if not line.strip():
+            context = None
+        elif _NATIVE_WARNING.match(line):
+            context = 'native'
+        elif _PYTHON_WARNING.match(line):
+            context = 'python'
+        elif ((context == 'native' and _WARNING_ORIGIN.fullmatch(line))
+              or (context == 'python' and _PYTHON_SOURCE_LINE.fullmatch(line))):
+            context = None
+        else:
+            raise Denied(3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
 
 
 def load_effective_inventory(source):
