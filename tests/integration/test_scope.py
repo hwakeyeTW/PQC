@@ -1137,12 +1137,65 @@ def test_native_error_first_context_boundary(raw, reason):
     reject(lambda: scan.check_diagnostics(raw), 3, reason)
 
 
+# R2: equivalent anonymous fixtures for the reviewer's three explicit
+# failure counterexamples. A path is diagnostic text, not an input to open.
+_NEF_R2_FAILURES = {
+    'provider_nonzero_unquoted_path_spaces':
+        b'[WARNING]: Inventory script /synthetic/provider with spaces.py returned non-zero exit code 7.\n',
+    'source_skipped_unquoted_path_spaces':
+        b'[WARNING]: Inventory source /synthetic/source with spaces.py was skipped.\n',
+    'source_open_failure':
+        b'[WARNING]: Inventory source /synthetic/source.py could not be opened.\n',
+}
+
+
+@pytest.mark.parametrize('kind', list(_NEF_R2_FAILURES))
+@pytest.mark.parametrize('position', ['before', 'between', 'after'])
+def test_native_error_first_r2_counterproof(kind, position):
+    a = b'[WARNING]: Inventory plugin documentation was updated.\n'
+    b = b'[DEPRECATION WARNING]: New source API is deprecated.\nOrigin: <synthetic context>\n'
+    bad = _NEF_R2_FAILURES[kind]
+    raw = {'before': bad + a + b, 'between': a + bad + b, 'after': a + b + bad}[position]
+    reject(lambda: scan.check_diagnostics(raw), 3, 'INVENTORY_PARSE_FAILURE')
+
+
+@pytest.mark.parametrize('raw', [
+    pytest.param(b'[WARNING]: Inventory script /synthetic/provider with spaces.py is deprecated.\n'
+                 b'[WARNING]: returned non-zero exit code 7 is documented separately.\n', id='nonzero-record'),
+    pytest.param(b'[WARNING]: Inventory source /synthetic/source with spaces.py is deprecated.\n'
+                 b'[DEPRECATION WARNING]: was skipped is an old message example.\n', id='skipped-record'),
+    pytest.param(b'[WARNING]: Inventory source /synthetic/source with spaces.py is deprecated.\n'
+                 b'[WARNING]: could not be opened is a documented message.\n', id='open-record'),
+    pytest.param(b'[WARNING]: Inventory script /synthetic/provider with spaces.py documents non-zero exit code handling.\n',
+                 id='ordinary-path'),
+    pytest.param(b'[DEPRECATION WARNING]: A source plugin /synthetic/plugin with spaces.py uses a new API.\n'
+                 b'Origin: <synthetic context>\n', id='deprecation-origin'),
+    pytest.param(_NEF_PYTHON, id='python-context'),
+])
+def test_native_error_first_r2_warning_boundaries(raw):
+    scan.check_diagnostics(raw)
+
+
+@pytest.mark.parametrize('raw', [
+    b'[WARNING]: source could not be opened.\n',
+    b'[WARNING]: source /synthetic/source with spaces.py could not be opened.\n',
+    b"[WARNING]: source '/synthetic/source with spaces.py' could not be opened.\n",
+])
+def test_native_error_first_r2_open_failure(raw):
+    reject(lambda: scan.check_diagnostics(raw), 3, 'INVENTORY_PARSE_FAILURE')
+
+
 @pytest.mark.parametrize('case,rc,reason,calls', [
     ('ready', 0, None, 2), ('ready-dsa', 0, None, 2),
     ('config-rc', 3, 'INVENTORY_CONFIG_ERROR', 1),
     ('inventory-rc', 3, 'INVENTORY_PROVIDER_ERROR', 2),
     ('config-error', 3, 'INVENTORY_PARSE_FAILURE', 1),
     ('inventory-error', 3, 'INVENTORY_PARSE_FAILURE', 2),
+    *[(f'{tool}-r2-{kind}', 3, 'INVENTORY_PARSE_FAILURE', calls)
+      for tool, calls in (('config', 1), ('inventory', 2))
+      for kind in _NEF_R2_FAILURES],
+    ('config-r2-nonzero', 3, 'INVENTORY_CONFIG_ERROR', 1),
+    ('inventory-r2-nonzero', 3, 'INVENTORY_PROVIDER_ERROR', 2),
     ('config-unknown', 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC', 1),
     ('inventory-unknown', 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC', 2),
     ('config-utf8', 3, 'INVALID_INVENTORY_DIAGNOSTIC', 1),
@@ -1200,6 +1253,11 @@ def test_native_error_first_synthetic_cli(tmp_path, case, rc, reason, calls):
             exit_code, stderr = 7, mixed + b'\xff'
         elif case == prefix + '-error':
             stderr = mixed + b'[DEPRECATION WARNING]: inventory source was ignored\n'
+        elif case == prefix + '-r2-nonzero':
+            exit_code = 7
+            stderr = mixed + _NEF_R2_FAILURES['provider_nonzero_unquoted_path_spaces']
+        elif case.startswith(prefix + '-r2-'):
+            stderr = mixed + _NEF_R2_FAILURES[case.removeprefix(prefix + '-r2-')]
         elif case == prefix + '-unknown':
             stderr = mixed + b'unclassified raw diagnostic\n'
         elif case == prefix + '-utf8':

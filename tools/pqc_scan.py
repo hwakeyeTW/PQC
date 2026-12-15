@@ -657,10 +657,19 @@ def check_diagnostics(stderr):
         r'(?:[ \t]+(?:\'[^\'\r\n]*\'|"[^"\r\n]*"|<[^>\r\n]*>|[^\s]+))?'
         r'[ \t]+(?:(?:was|is|has been)[ \t]+)?'
         r'(?:ignored|skipped|declined|failed|not (?:parsed|found|loaded)|invalid json|'
+        r'could[ \t]+not[ \t]+be[ \t]+opened|'
         r'failure(?=[ \t]*(?:[.:!]|\r?$))|'
         r'(?:returned|exited with|had|encountered|reported|produced)[ \t]+'
         r'(?:(?:a|an)[ \t]+)?(?:non[- ]?zero\b|execution error\b|invalid json\b))\b', raw, re.I | re.M)
-    require(not (failure or source_failure or re.search(r'(?im)^[ \t]*traceback\b', raw)),
+    # An unquoted source path may contain spaces. Keep this extension to
+    # the confirmed predicates, within one line, without interpreting the path.
+    path_failure = re.search(
+        r'\b(?:inventory (?:source|script|provider)|source|script|provider)[ \t]+'
+        r'(?:[^\s\'"<>]*/)[^\r\n]*?[ \t]+'
+        r'(?:returned[ \t]+non[- ]?zero[ \t]+exit[ \t]+code\b|'
+        r'was[ \t]+skipped\b|could[ \t]+not[ \t]+be[ \t]+opened\b)', raw, re.I)
+    require(not (failure or source_failure or path_failure
+                 or re.search(r'(?im)^[ \t]*traceback\b', raw)),
             3, 'INVENTORY_PARSE_FAILURE')
 
     # Only one immediately attached, structurally identifiable context line
