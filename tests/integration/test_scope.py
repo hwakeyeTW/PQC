@@ -35,6 +35,27 @@ scan = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(scan)
 
 
+def legacy_plan_command(launcher, args):
+    """Historical NEF helper oracle, never a product fallback."""
+    code = """
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location('pqc_scan', sys.argv[1])
+scan = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(scan)
+try:
+    source, request = scan.parse_cli(sys.argv[2:])
+    plan = scan.build_plan(scan.load_effective_inventory(source), request)
+    print(json.dumps({k: plan[k] for k in scan.PUBLIC_FIELDS}, sort_keys=True))
+except scan.Denied as exc:
+    print(exc.reason, file=sys.stderr)
+    raise SystemExit(exc.code)
+except (OSError, ValueError, RecursionError, KeyboardInterrupt):
+    print('INVENTORY_TOOL_ERROR', file=sys.stderr)
+    raise SystemExit(3)
+"""
+    return [sys.executable, '-B', '-c', code, str(launcher), *args]
+
+
 def snapshot(path):
     return hashlib.sha256(path.read_bytes()).hexdigest(), stat.S_IMODE(path.stat().st_mode)
 
@@ -99,6 +120,7 @@ def native(tmp_path):
         import json, os, runpy, sys
         f = runpy.run_path({str(FIXTURE)!r})
         mode = os.environ.get('PQC_SYNTHETIC_INVENTORY_MODE', 'inline')
+        assert all(os.environ.get(k) == v for k, v in {scan.FATAL_ENV!r}.items())
         with open({str(provider_trace)!r}, 'a') as log:
             log.write(json.dumps(sys.argv[1:]) + '\\n')
         hostvars = f['hostvars']()
@@ -120,8 +142,11 @@ def native(tmp_path):
         print(json.dumps(data))
     ''')
     original[provider] = snapshot(provider)
-    def launch(*args, source=provider, mode='inline', extra_env=None, launcher=LAUNCHER, cwd=ROOT):
-        result = subprocess.run([sys.executable, str(launcher), '-i', str(source), *args],
+    def launch(*args, source=provider, mode='inline', extra_env=None, launcher=LAUNCHER, cwd=ROOT,
+               legacy=False):
+        argv = ['-i', str(source), *args]
+        command = legacy_plan_command(launcher, argv) if legacy else [sys.executable, str(launcher), *argv]
+        result = subprocess.run(command,
                                 cwd=cwd, env=dict(env, PQC_SYNTHETIC_INVENTORY_MODE=mode, **(extra_env or {})),
                                 capture_output=True, timeout=65)
         assert SECRET.encode() not in result.stdout + result.stderr
@@ -211,7 +236,18 @@ def test_native_nested_scope_and_effective_flags(native, monkeypatch, mode):
         assert sorted(a[1] for a in calls if a[0] == '--host') == [A, B, C, D]
     else:
         assert calls == [['--list']]
-    assert_ready(native['launch']('--group', 'pqc_targets', '--host', B, '--plan-only', mode=mode), [A, B, C])
+    old_records, old_calls = native['records'](), native['provider_records']()
+    current = assert_ready(native['launch']('--group', 'pqc_targets', '--host', B, '--plan-only', mode=mode),
+                           [A, B, C])
+    assert current['profile_decisions'][B]['requested_flags'][PKG] is False
+    assert current['profile_decisions'][A]['requested_flags'][SSL] is True
+    # The current public entry uses the actual native context once, not the
+    # external diagnostic shims exercised by the preceding historical helper.
+    assert native['records']() == old_records
+    new_calls = native['provider_records']()[len(old_calls):]
+    assert new_calls[0] == ['--list'] and new_calls.count(['--list']) == 1
+    assert len(new_calls) == len({tuple(c) for c in new_calls})
+    assert sorted(c[1] for c in new_calls[1:]) == ([A, B, C, D] if mode == 'lookup' else [])
 
 
 @pytest.mark.parametrize('args,targets', [(['--host', A], [A]), (['--group', 'fixture_b'], [B, C])])
@@ -257,9 +293,12 @@ def test_native_empty_local_and_cap(native, tmp_path):
 @pytest.mark.parametrize('kind', ['malformed', 'exit7'])
 def test_native_provider_failure(native, tmp_path, kind):
     body = 'print("not-json")' if kind == 'malformed' else 'import sys; print("' + SECRET + '", file=sys.stderr); sys.exit(7)'
-    bad = script(tmp_path / 'bad.py', body)
+    trace = tmp_path / 'bad.calls'
+    bad = script(tmp_path / 'bad.py',
+                 f'import json, sys\nwith open({str(trace)!r}, "a") as f:\n    f.write(json.dumps(sys.argv[1:]) + "\\n")\n' + body)
     assert_denied(native['launch']('--host', A, '--plan-only', source=bad), 3, 'INVENTORY_PROVIDER_ERROR')
-    assert native['records']()[-1][0] == 'ansible-inventory'
+    assert [json.loads(x) for x in trace.read_text().splitlines()] == [['--list']]
+    assert native['records']() == []
 
 
 def test_native_rc_zero_with_parse_warning(native):
@@ -272,7 +311,9 @@ def test_native_rc_zero_with_parse_warning(native):
         sys.stderr.buffer.write(result.stderr)
         print("[WARNING]: Failed to parse inventory with 'script' plugin: {SECRET}", file=sys.stderr)
     ''')
-    assert_denied(native['launch']('--host', A, '--plan-only'), 3, 'INVENTORY_PARSE_FAILURE')
+    # Retain the historical NEF diagnostic-only oracle; current N1 tests
+    # verify real provider parsing separately.
+    assert_denied(native['launch']('--host', A, '--plan-only', legacy=True), 3, 'INVENTORY_PARSE_FAILURE')
 
 
 @pytest.mark.parametrize('args,rc,reason', [
@@ -336,8 +377,10 @@ def test_unsafe_sources_and_missing_config(native, tmp_path):
     assert_denied(native['launch']('--host', A, '--plan-only',
                                   extra_env={'ANSIBLE_CONFIG': str(tmp_path / 'absent')}), 3, 'INVENTORY_CONFIG_MISSING')
     assert native['records']() == []
-    assert_denied(native['launch']('--host', A, '--plan-only', extra_env={'PATH': str(tmp_path / 'empty')}),
-                  3, 'INVENTORY_TOOL_MISSING')
+    assert_denied(native['launch']('--host', A, '--plan-only', extra_env={'PATH': str(tmp_path / 'empty')},
+                                  legacy=True), 3, 'INVENTORY_TOOL_MISSING')
+    # The current entry uses the installed Python runtime, not external PATH shims.
+    assert_ready(native['launch']('--host', A, '--plan-only', extra_env={'PATH': str(tmp_path / 'empty')}), [A])
 
 
 def test_native_typed_ambiguity(native, tmp_path):
@@ -513,6 +556,14 @@ def row_for(plan, host, flag):
 
 
 def assert_one_inventory(native):
+    assert native['records']() == []
+    calls = native['provider_records']()
+    assert calls[0] == ['--list'] and calls.count(['--list']) == 1
+    assert len(calls) == len({tuple(c) for c in calls})
+    assert all(c[0] == '--host' and len(c) == 2 for c in calls[1:])
+
+
+def assert_legacy_one_inventory(native):
     assert native['records']() == [
         ['ansible-config', ['dump', '--format', 'json'], scan.FATAL_ENV],
         ['ansible-inventory', ['-i', str(native['provider']), '--list'], scan.FATAL_ENV]]
@@ -671,7 +722,7 @@ def test_s3_native_reserved_inventory_input(native, tmp_path):
     'nonregular', 'redirected', 'missing-module', 'invalid-module'])
 def test_s3_native_fixed_source_failures(native, tmp_path, kind):
     root = tmp_path / 'installation'
-    for source in (LAUNCHER, PROFILE_MODULE, PROFILE_POLICY):
+    for source in (LAUNCHER, LAUNCHER.with_name('ansible_entry.py'), PROFILE_MODULE, PROFILE_POLICY):
         dest = root / source.relative_to(ROOT)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, dest)
@@ -998,7 +1049,7 @@ def test_inventory_g_dsa_other_diagnostics(kind, reason):
 ])
 def test_inventory_g_dsa_native_cli(native, tool, tail, exit_code, reason):
     _inventory_g_dsa_cli_shim(native, tool, tail, exit_code)
-    result = native['launch']('--host', A, '--plan-only')
+    result = native['launch']('--host', A, '--plan-only', legacy=True)
     if reason:
         assert_denied(result, 3, reason)
         assert native['provider_records']().count(['--list']) == int(tool == 'ansible-inventory')
@@ -1008,7 +1059,7 @@ def test_inventory_g_dsa_native_cli(native, tool, tail, exit_code, reason):
                if tool == 'ansible-inventory' else []))
     else:
         assert_ready(result, [A])
-        assert_one_inventory(native)
+        assert_legacy_one_inventory(native)
 
 
 def _inventory_g_dsa_cli_shim(native, tool, tail, exit_code, *, native_records=(), after=b''):
@@ -1049,7 +1100,7 @@ def test_inventory_g_dsa_actual_native_lookup_and_name(native, tmp_path, transfo
                              native_records=(b'[WARNING]: ' + name + b'\n',
                                              _inventory_g_dsa_lookup_record(str(source))), after=after)
     result = native['launch']('--host', A, '--plan-only', source=source, mode='lookup',
-                              extra_env={'ANSIBLE_TRANSFORM_INVALID_GROUP_CHARS': transform})
+                              extra_env={'ANSIBLE_TRANSFORM_INVALID_GROUP_CHARS': transform}, legacy=True)
     if after:
         assert_denied(result, 3, 'UNKNOWN_INVENTORY_DIAGNOSTIC')
     else:
@@ -1284,7 +1335,7 @@ def test_native_error_first_synthetic_cli(tmp_path, case, rc, reason, calls):
     assert subprocess.run([str(work / 'ssh')], env=env, timeout=5).returncode == 91
     assert traps.read_text() == 'ssh\n'
     traps.unlink()
-    result = subprocess.run([sys.executable, str(LAUNCHER), '-i', str(provider), *args],
+    result = subprocess.run(legacy_plan_command(LAUNCHER, ['-i', str(provider), *args]),
                             cwd=ROOT, env=env, capture_output=True, timeout=65)
     if reason:
         assert_denied(result, rc, reason)
