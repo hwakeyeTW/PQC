@@ -361,3 +361,254 @@ def test_native_inventory_wire(tmp_path, monkeypatch, rc, output, diagnostics, r
         assert diagnostic == {'reason_code': 'OPERATIONAL_DIAGNOSTIC_UNKNOWN', 'warning_count': None}
     assert len(seen) == 1 and seen[0][0] == [sys.executable, '-B', str(ROOT / 'tools/ansible_entry.py'), str(path)]
     assert all(seen[0][1][k] == v for k, v in scan.FATAL_ENV.items())
+
+
+# N2a: private fixed-task witness only. Never activate the product playbook.
+_N2A_COLLECTION = ROOT / 'ansible_collections/security/compliance_pqc_readiness'
+_N2A_TASKS = ('PQC platform metadata', 'PQC OpenSSL version')
+
+
+def _n2a_layout(env, layout):
+    base = _N2A_COLLECTION if layout == 'collection' else ROOT
+    env = dict(env, **scan.FATAL_ENV)
+    # Force independently resolved loader paths; standalone does not silently
+    # borrow the canonical collection modules or callback.
+    runtime_collections = os.environ.get('ANSIBLE_COLLECTIONS_PATH', '')
+    env['ANSIBLE_COLLECTIONS_PATH'] = os.pathsep.join(
+        p for p in ((str(ROOT) if layout == 'collection' else ''), runtime_collections) if p)
+    if layout == 'standalone':
+        env.update(ANSIBLE_LIBRARY=str(ROOT / 'plugins/modules'),
+                   ANSIBLE_MODULE_UTILS=str(ROOT / 'plugins/module_utils'),
+                   ANSIBLE_CALLBACK_PLUGINS=str(ROOT / 'plugins/callback'),
+                   ANSIBLE_STDOUT_CALLBACK='pqc_assessment_results')
+    else:
+        env['ANSIBLE_STDOUT_CALLBACK'] = 'security.compliance_pqc_readiness.pqc_assessment_results'
+    return base, env
+
+
+def _n2a_load_callback():
+    path = _N2A_COLLECTION / 'plugins/callback/pqc_assessment_results.py'
+    spec = importlib.util.spec_from_file_location('_n2a_test_callback', path)
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+    return plugin
+
+
+@pytest.mark.parametrize('layout', ['collection', 'standalone'])
+def test_n2a_native_syntax_and_disabled(native, layout):
+    provider, calls, reset, _, env, trap, _ = native
+    base, env = _n2a_layout(env, layout)
+    source = provider()
+    playbook = base / 'playbooks/pqc_assessment.yml'
+    from yaml import safe_load
+    definition, = safe_load(playbook.read_text())
+    assert definition['gather_facts'] is False and definition['become'] is False
+    assert definition['serial'] == 2 and definition['strategy'] == 'linear'
+    assert definition['tasks'][0]['when'] is False
+    tasks = definition['tasks'][0]['block']
+    assert [t['name'] for t in tasks] == list(_N2A_TASKS)
+    assert all(t['no_log'] is True and t['become'] is False for t in tasks)
+    for part in ('playbooks/pqc_assessment.yml', 'plugins/callback/pqc_assessment_results.py'):
+        canonical, mirror = _N2A_COLLECTION / part, ROOT / part
+        assert canonical.read_bytes() == mirror.read_bytes()
+        assert (canonical.stat().st_mode & 0o777) == (mirror.stat().st_mode & 0o777) == 0o644
+    cli = str(Path(sys.executable).with_name('ansible-playbook'))
+    # Actual installed executable, not the negative PATH tripwire.
+    cmd = [cli, '-i', str(source), str(playbook), '--forks', '2']
+    result = subprocess.run(cmd + ['--syntax-check'], env=env, cwd=ROOT, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr.decode(errors='replace')
+    _once(calls(), 'inline')
+    for extra in ([], ['--start-at-task', _N2A_TASKS[0], '--skip-tags', 'always',
+                       '-e', '{"pqc_assessment_enabled":true}']):
+        reset()
+        result = subprocess.run(cmd + extra, env=env, cwd=ROOT, capture_output=True, timeout=30)
+        # The guard fails normally; even starting directly at the fixed
+        # collector leaves the literal false block condition in force.
+        assert result.returncode == (0 if extra else 2), result.stderr.decode(errors='replace')
+        assert not trap.exists() and SECRET.encode() not in result.stdout + result.stderr
+        _once(calls(), 'inline')
+
+
+_N2A_WITNESS = r'''
+import json, os, sys
+from contextlib import ExitStack
+from pathlib import Path
+from ansible.cli.playbook import PlaybookCLI
+from ansible.plugins.loader import callback_loader, module_loader
+from ansible import context
+from tools import ansible_entry as entry
+from tools import pqc_scan as scan
+source, playbook, stage, expected_root, outcome = sys.argv[1:]
+root = Path(expected_root)
+class Witness(PlaybookCLI):
+    USES_CONNECTION = False
+    def _play_prereqs(self):
+        entry.check_native_options(source, plan_only=False)
+        stamp = entry._source_stamp(source)
+        loader, inventory, variables = super()._play_prereqs()
+        assert entry._source_stamp(source) == stamp
+        request = scan.parse_scope({'pqc_scan_hosts': ['a.example.invalid']})
+        plan, aliases, path = stack.enter_context(entry.bind_exact_scope(
+            source, loader, inventory, variables, request))
+        assert aliases == ('a.example.invalid',) and plan['target_ids'] == list(aliases)
+        assert variables._inventory is inventory and inventory._loader is loader
+        self.limit = path
+        # Only the synthetic local witness, AFTER N1 selection. Not a product
+        # transport override or authorization token; the actual fixed playbook
+        # stays disabled. The outside inventory alias remains unselected.
+        host = inventory.hosts[aliases[0]]
+        host.set_variable('ansible_connection', 'local')
+        host.set_variable('ansible_python_interpreter', sys.executable if outcome != 'failed'
+                          else str(Path(playbook).parent / 'no-such-python'))
+        callback_name = os.environ['ANSIBLE_STDOUT_CALLBACK']
+        cls = callback_loader.get(callback_name, class_only=True)
+        assert Path(cls._original_path).resolve() == root / 'plugins/callback/pqc_assessment_results.py'
+        plugin = sys.modules[cls.__module__]
+        mod, fixed_stage, register = plugin.TASKS[stage]
+        found = module_loader.find_plugin_with_context(mod, collection_list=[
+            'security.compliance_pqc_readiness', 'ansible.legacy'])
+        assert found.resolved and Path(found.plugin_resolved_path).resolve() == root / 'plugins/modules' / (mod + '.py')
+        self.receiver = plugin.ResultReceiver(inventory, variables, aliases, [stage])
+        self.callback_class = cls
+        cls.bind(self.receiver)
+        return loader, inventory, variables
+cli = Witness(['ansible-playbook', '-i', source, playbook, '--forks', '2'])
+with ExitStack() as stack:
+    rc = cli.run()
+    assert cli.callback_class._pending_receiver is None, 'callback did not load'
+    complete, rows = cli.receiver.finish()
+    assert complete and len(rows) == 1 and not cli.receiver.invalid
+    row = rows['a.example.invalid', stage]
+    if outcome == 'failed':
+        assert rc != 0 and row['status'] == 'FAILED' and row['receipt'] is None
+    else:
+        assert rc == 0 and row['status'] == 'RECEIPT' and row['reason_code'] == 'COMMAND_OK'
+        receipt = row['receipt']
+        assert receipt['stage'] in ('metadata', 'version') and receipt['rc'] == 0
+        if receipt['stage'] == 'metadata':
+            assert receipt['payload']['facts_state'] == 'OK'
+            assert receipt['payload']['facts'] and receipt['payload']['tools']
+        else:
+            # Actual typed tool result: do not require an installed OpenSSL
+            # on all controllers, nor equate version with PQC support.
+            assert receipt['payload']['state'] in ('COLLECTED', 'UNKNOWN', 'ERROR', 'PERMISSION_DENIED')
+            if receipt['payload']['state'] == 'COLLECTED':
+                assert len(receipt['payload']['rows']) == 1
+assert not cli.limit.exists() and not cli.limit.parent.exists()
+print('N2A_WITNESS_OK', row['status'], receipt['payload'].get('state', 'METADATA') if outcome != 'failed' else 'NATIVE_FAILURE')
+'''
+
+
+@pytest.mark.parametrize('layout,stage,outcome', [
+    ('collection', _N2A_TASKS[0], 'ok'),
+    ('standalone', _N2A_TASKS[1], 'ok'),
+    ('collection', _N2A_TASKS[0], 'failed'),
+])
+def test_n2a_native_fixed_task_result(native, tmp_path, layout, stage, outcome):
+    provider, calls, _, _, env, trap, _ = native
+    base, env = _n2a_layout(env, layout)
+    source = provider()
+    from yaml import safe_load, safe_dump
+    fixed, = safe_load((base / 'playbooks/pqc_assessment.yml').read_text())
+    selected, = [t for t in fixed['tasks'][0]['block'] if t['name'] == stage]
+    # Separate single fixed-stage witness. This does NOT invent eligibility
+    # on Debian or assert that metadata authorizes the OpenSSL stage.
+    witness = tmp_path / 'fixed-stage-witness.yml'
+    witness.write_text(safe_dump([dict(name='N2a isolated task witness', hosts='all',
+        gather_facts=False, become=False, strategy='linear', serial=2,
+        collections=fixed['collections'], tasks=[selected])]))
+    result = subprocess.run([sys.executable, '-B', '-c', _N2A_WITNESS, str(source), str(witness),
+                             stage, str(base), outcome], cwd=ROOT, env=env,
+                            capture_output=True, timeout=50)
+    assert SECRET.encode() not in result.stdout + result.stderr
+    assert result.returncode == 0, result.stderr.decode(errors='replace')
+    assert result.stdout.startswith(b'N2A_WITNESS_OK '), result.stdout
+    assert len(result.stdout.strip().splitlines()) == 1
+    # Only the closed synthetic witness status, never the receipt or raw output.
+    print(result.stdout.decode('ascii').strip())
+    assert b'"receipt"' not in result.stdout + result.stderr
+    _once(calls(), 'inline')
+    assert not trap.exists()
+
+
+@pytest.mark.parametrize('fault', ['valid-failure', 'wrong-host', 'wrong-task', 'wrong-stage',
+    'foreign-task-uuid', 'duplicate', 'missing', 'oversize', 'invalid', 'failed', 'unreachable',
+    'skipped', 'unknown-status', 'no-stats', 'stale-register', 'foreign-host-object',
+    'unknown-cleanup', 'missing-event', 'wrong-event-stage', 'wrong-event-args',
+    'post-stats-event', 'duplicate-stats', 'wrong-start-args'])
+def test_n2a_receiver_boundary(fault):
+    if importlib.util.find_spec('ansible') is None:
+        pytest.skip('actual ansible-core runtime not installed')
+    from types import SimpleNamespace as NS
+    plugin = _n2a_load_callback()
+    name = _N2A_TASKS[1]
+    module, stage, register = plugin.TASKS[name]
+    host, outside = NS(name=A), NS(name=C)
+    inventory = NS(hosts={A: host, C: outside})
+    cache = {}
+    variables = NS(_inventory=inventory, _nonpersistent_fact_cache=cache)
+    receipt = dict(format=1, stage=stage, reason_code='COMMAND_FAILED', rc=1,
+                   cleanup_confirmed=True, payload=None)
+    if fault == 'stale-register':
+        cache[A] = {register: {'changed': False, 'receipt': receipt}}
+        with pytest.raises(ValueError, match='INVALID_ADAPTER_RESULT'):
+            plugin.ResultReceiver(inventory, variables, [A], [name])
+        return
+    receiver = plugin.ResultReceiver(inventory, variables, [A], [name])
+    task = NS(name=name, action=module, args={'stage': stage}, register=register,
+              no_log=True, become=False, delegate_to=None, loop=None, async_val=0,
+              ignore_errors=False, ignore_unreachable=False, implicit=False, _uuid='fixed-uuid')
+    if fault == 'wrong-start-args':
+        task.args['_ansible_no_log'] = False
+    receiver.task_start(task)
+    event = NS(task=task, host=host)
+    status = {'failed': 'FAILED', 'unreachable': 'UNREACHABLE', 'skipped': 'SKIPPED',
+              'unknown-status': 'ARBITRARY'}.get(fault, 'OK')
+    if fault == 'wrong-host':
+        event.host = outside
+    if fault == 'foreign-host-object':
+        event.host = NS(name=A)
+    if fault == 'wrong-task':
+        event.task = NS(**dict(vars(task), name='Foreign task'))
+    if fault == 'foreign-task-uuid':
+        event.task = NS(**dict(vars(task), _uuid='foreign'))
+    if fault == 'wrong-stage':
+        receipt['stage'] = 'providers'
+    if fault == 'wrong-event-stage':
+        event.task = NS(**dict(vars(task), args={'stage': 'providers'}))
+    if fault == 'wrong-event-args':
+        event.task = NS(**dict(vars(task), args={'stage': stage, 'command': 'unexpected'}))
+    if fault == 'unknown-cleanup':
+        receipt.update(reason_code='REMOTE_CLEANUP_UNCONFIRMED', rc=None, cleanup_confirmed=False)
+    if fault == 'oversize':
+        receipt['payload'] = 'x' * 16385
+    if fault == 'invalid':
+        receipt['rc'] = True
+    if fault == 'post-stats-event':
+        receiver.stats(None)
+    if fault != 'missing-event':
+        receiver.event(status, event)
+    if fault == 'duplicate':
+        receiver.event(status, event)
+    if fault != 'missing':
+        cache[A] = {register: {'changed': False, 'receipt': receipt,
+                                'stdout': SECRET}}
+    if fault not in ('no-stats', 'post-stats-event'):
+        receiver.stats(None)
+    if fault == 'duplicate-stats':
+        receiver.stats(None)
+    complete, rows = receiver.finish()
+    row = rows[A, name]
+    assert SECRET not in repr(rows)
+    if fault == 'valid-failure':
+        assert complete and row['status'] == 'FAILED' and row['rc'] == 1
+    elif fault == 'unknown-cleanup':
+        assert not complete and row['status'] == 'UNKNOWN'
+        assert row['reason_code'] == 'REMOTE_CLEANUP_UNCONFIRMED'
+        assert row['receipt']['cleanup_confirmed'] is False
+    elif fault in ('failed', 'unreachable', 'skipped'):
+        assert complete and row['status'] == status and row['receipt'] is None and row['rc'] is None
+    else:
+        assert not complete and row['status'] == 'UNKNOWN' and row['receipt'] is None
+    with pytest.raises(ValueError, match='INVALID_ADAPTER_RESULT'):
+        receiver.finish()

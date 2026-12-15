@@ -1,0 +1,38 @@
+---
+# N2a is deliberately not a public execution entry. N2b must supply the
+# synchronous trusted scope/root/flags guard and validated prerequisites;
+# N4 alone may activate the complete new entry. No variable can enable this
+# block, including inventory variables, extra-vars or --start-at-task.
+- name: PQC assessment (not enabled)
+  hosts: all
+  gather_facts: false
+  become: false
+  strategy: linear
+  serial: 2
+  collections:
+    - security.compliance_pqc_readiness
+  pre_tasks:
+    - name: PQC assessment entry is not enabled
+      ansible.builtin.fail:
+        msg: PQC_ASSESSMENT_ENTRY_NOT_ENABLED
+      tags: always
+      no_log: true
+  tasks:
+    - name: Disabled fixed assessment task definitions
+      when: false
+      block:
+        - name: PQC platform metadata
+          pqc_platform_acquire:
+            stage: metadata
+          register: pqc_assessment_platform_metadata
+          no_log: true
+          become: false
+        # This is an independent fixed task definition, not permission to
+        # run OpenSSL on an unsupported/unknown platform. N2b must bind a
+        # validated eligible Platform result and the requested OpenSSL flag.
+        - name: PQC OpenSSL version
+          pqc_openssl_acquire:
+            stage: version
+          register: pqc_assessment_openssl_version
+          no_log: true
+          become: false
