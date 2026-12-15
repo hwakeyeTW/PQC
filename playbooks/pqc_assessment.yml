@@ -1,5 +1,5 @@
 ---
-# N2a is deliberately not a public execution entry. N2b must supply the
+# N2b-1 is deliberately not a public execution entry. N2b-2 must supply the
 # synchronous trusted scope/root/flags guard and validated prerequisites;
 # N4 alone may activate the complete new entry. No variable can enable this
 # block, including inventory variables, extra-vars or --start-at-task.
@@ -21,18 +21,101 @@
     - name: Disabled fixed assessment task definitions
       when: false
       block:
+        # Closed stage catalogue only. The trusted N2b-2 guard must establish
+        # actual prerequisites, flags and authority for each host and stage.
         - name: PQC platform metadata
           pqc_platform_acquire:
             stage: metadata
           register: pqc_assessment_platform_metadata
           no_log: true
           become: false
-        # This is an independent fixed task definition, not permission to
-        # run OpenSSL on an unsupported/unknown platform. N2b must bind a
-        # validated eligible Platform result and the requested OpenSSL flag.
+        - name: PQC platform release-rpm-oraclelinux-release
+          pqc_platform_acquire:
+            stage: release-rpm-oraclelinux-release
+          register: pqc_assessment_platform_release_rpm_oraclelinux_release
+          no_log: true
+          become: false
+        - name: PQC platform release-rpm-oraclelinux-release-el9
+          pqc_platform_acquire:
+            stage: release-rpm-oraclelinux-release-el9
+          register: pqc_assessment_platform_release_rpm_oraclelinux_release_el9
+          no_log: true
+          become: false
+        - name: PQC OpenSSL rpm-openssl
+          pqc_openssl_acquire:
+            stage: rpm-openssl
+          register: pqc_assessment_openssl_rpm_openssl
+          no_log: true
+          become: false
+        - name: PQC OpenSSL rpm-openssl-libs
+          pqc_openssl_acquire:
+            stage: rpm-openssl-libs
+          register: pqc_assessment_openssl_rpm_openssl_libs
+          no_log: true
+          become: false
         - name: PQC OpenSSL version
           pqc_openssl_acquire:
             stage: version
           register: pqc_assessment_openssl_version
+          no_log: true
+          become: false
+        - name: PQC OpenSSL providers
+          pqc_openssl_acquire:
+            stage: providers
+          register: pqc_assessment_openssl_providers
+          no_log: true
+          become: false
+        - name: PQC OpenSSL kem
+          pqc_openssl_acquire:
+            stage: kem
+          register: pqc_assessment_openssl_kem
+          no_log: true
+          become: false
+        - name: PQC OpenSSL signature
+          pqc_openssl_acquire:
+            stage: signature
+          register: pqc_assessment_openssl_signature
+          no_log: true
+          become: false
+        - name: PQC OpenSSL tls-groups
+          pqc_openssl_acquire:
+            stage: tls-groups
+          register: pqc_assessment_openssl_tls_groups
+          no_log: true
+          become: false
+        - name: PQC policy reader
+          pqc_policy_acquire:
+            stage: reader
+          register: pqc_assessment_policy_reader
+          no_log: true
+          become: false
+        - name: PQC policy show-bin
+          pqc_policy_acquire:
+            stage: show-bin
+          register: pqc_assessment_policy_show_bin
+          no_log: true
+          become: false
+        - name: PQC policy show-sbin
+          pqc_policy_acquire:
+            stage: show-sbin
+          register: pqc_assessment_policy_show_sbin
+          no_log: true
+          become: false
+        - name: PQC SSH config
+          pqc_ssh_acquire:
+            stage: config
+          register: pqc_assessment_ssh_config
+          no_log: true
+          become: false
+        - name: PQC SSH keys
+          pqc_ssh_acquire:
+            stage: keys
+          register: pqc_assessment_ssh_keys
+          no_log: true
+          become: false
+        - name: PQC cert system
+          pqc_cert_acquire:
+            stage: system
+          register: pqc_assessment_cert_system
           no_log: true
           become: false
