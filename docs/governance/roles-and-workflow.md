@@ -1,0 +1,9 @@
+# Roles and workflow
+
+PROJECT_PLANNER defines scope, dependencies, AC, review boundaries and dispatch; accepts evidence and proposes integration. IMPLEMENTER implements approved scope, tests and saves incremental commits. REVIEWER independently checks fixed candidate, cumulative diff, requirements, safety and evidence; reports PASS/CHANGES_REQUESTED/BLOCKED and named findings. QA_ENGINEER performs named checks and formal QA. Owner retains major specifications, safety changes, exceptions, merge, release, Production, Active, elevation and settings decisions. Do not substitute roles or invent approval.
+
+Within an approved complete function, continue tested incremental slices without per-slice review, acceptance or merge. Early review remains necessary for major safety contracts, blocking dependencies or concrete high risk. WIP cannot unlock unmet dependencies. Final fixed Head receives independent cumulative review; corrections receive delta review. Owner merge approval and actual base/head/scope verification precede DEV_COMPLETE; release QA remains pending.
+
+Dispatch: role/task, latest approved spec URL, fixed refs as needed, scope, AC and special constraints; model/environment guidance only as needed. Delivery: actual base/head/PR, changes, commands/RC/results, defects, untested items, QA handoff and next step. Record in work-package issue; cross-package dependencies and integration in #73; global policy/major status in #1. #72 is historical only. No duplicate task database. Native readback after writes; identify chat Owner authorization as transcription, not native human signature.
+
+Source hierarchy: latest explicit Owner decision, current governance, named approved functional/safety contract, formal dispatch and native evidence. Resolve contradictions with Owner. See [Issue #1](https://github.com/hwakeyeTW/PQC/issues/1).

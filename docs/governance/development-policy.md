@@ -1,0 +1,9 @@
+# R4.1 development policy
+
+Owner approved 2026-12-16. Canonical [Issue #1](https://github.com/hwakeyeTW/PQC/issues/1); [G01–G13](https://github.com/hwakeyeTW/PQC/issues/1#issuecomment-7761416055), [G14](https://github.com/hwakeyeTW/PQC/issues/1#issuecomment-7761764641), [R2 amendments](https://github.com/hwakeyeTW/PQC/issues/1#issuecomment-7761872095), [review PASS](https://github.com/hwakeyeTW/PQC/issues/1#issuecomment-7761901916). R4.1 supersedes conflicting general historical governance, not named product, safety or dependency contracts.
+
+Use incremental feature commits including safe WIP/PARTIAL/HOLD/NOT_TESTED; draft PR optional. Git is the normal source recovery mechanism; archives, manifests and patches only when necessary. Single writer per product ref; verify actual head, non-force expected-head update and native readback. Unknown outcome: inspect before retry. On interruption verify original worker and workdir; preserve existing work or resume from verified ref after writer stops. No new authorization for unchanged approved scope.
+
+Choose model by risk and actual capability; Instant is eligible for bounded work. Reference-first dispatch, minimal authorized source acquisition, focused checks and same-byte evidence reuse with matching inputs and applicable environment. Documentation needs basic checks; functional changes need focused tests; high-risk contracts need real behavior and negative tests as required. Preserve valid assertions. Missing environment is NOT_TESTED/BLOCKED; necessary safety evidence missing is HOLD. No mock substitution. No routine full historical regression or new QA platform.
+
+Group slices by function, dependency and risk, not file count. See [workflow](roles-and-workflow.md). No direct product main, force, rewrite, deletion, merge or release without applicable authorization.
