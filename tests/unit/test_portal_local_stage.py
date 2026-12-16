@@ -118,3 +118,28 @@ def test_cleanup_uncertainty_stops_before_removal(sample):
         assert stage.finish('PUBLISHED') == 'LOCAL_CLEANUP_UNCONFIRMED'
     assert extra.is_dir()
     _check(path, content)
+
+
+def test_missing_destination_after_complete_local_stage(sample):
+    root, src, parent, report, content = sample
+    opened = []
+
+    def unavailable(local_fd, stage_fd):
+        assert local_fd == src
+        saved, = root.iterdir()
+        assert os.path.samestat(os.fstat(stage_fd), saved.stat())
+        _check(saved, content)
+        opened.append(saved)
+        os.stat('missing', dir_fd=parent, follow_symlinks=False)
+        pytest.fail('expected missing destination')
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('delivery without admission')
+
+    result = local._stage_then_deliver(src, report, local_root=root,
+                                       open_destination=unavailable, deliver=forbidden)
+    assert (result.delivery, result.local) == ('NOT_PUBLISHED', 'LOCAL_REPORT_RETAINED')
+    saved = Path(result.owner_path)
+    assert opened == [saved] == list(root.iterdir())
+    assert result.owner_path not in repr(result)
+    _check(saved, content)

@@ -55,10 +55,12 @@ def _owner_report_index(run_id, *, local_root=None):
 
 
 def _root(fd, destination_fd, path):
-    here, there = os.fstat(fd), os.fstat(destination_fd)
-    _require(stat.S_ISDIR(here.st_mode) and stat.S_ISDIR(there.st_mode)
-             and not os.path.samestat(here, there)
+    here = os.fstat(fd)
+    _require(stat.S_ISDIR(here.st_mode)
              and os.path.samestat(here, os.stat(path, follow_symlinks=False)))
+    if destination_fd is not _LOCAL_ONLY:
+        there = os.fstat(destination_fd)
+        _require(stat.S_ISDIR(there.st_mode) and not os.path.samestat(here, there))
     if path == '/tmp':
         _require(here.st_uid == 0 and here.st_mode & stat.S_ISVTX)
     else:
@@ -185,3 +187,50 @@ def _stage_report(local_fd, destination_fd, report, *, local_root=None):
         finally:
             stage._cleanup = None
             stage.fd = None
+
+
+_LOCAL_ONLY = object()  # Never use None or a failed destination as a stage capability.
+
+
+class _PrivateResult:
+    # Do not expose the locator in repr, public output or a Store receipt.
+    __slots__ = ('delivery', 'local', 'owner_path')
+
+    def __init__(self, stage, outcome):
+        self.delivery = outcome
+        self.local = stage.finish(outcome)
+        self.owner_path = stage.owner_path if self.local == 'LOCAL_REPORT_RETAINED' else None
+
+
+def _stage_then_deliver(local_fd, report, *, open_destination, deliver, local_root=None):
+    """Trusted synthetic Controller only; local admission precedes this call.
+
+    The read-only opener independently pins the intended mount and parent/name,
+    proves disjoint trees (including nesting and aliases), effective reader ACLs,
+    exclusive writer and stable authority, or refuses with None or OSError.
+    It owns both destination FDs through completion, even on failure. All FDs
+    passed to delivery are borrowed. Only bind the same-run verified delivery
+    adapter with its stamp, run and host pins, never an external status source.
+    """
+    path = _local_root(local_root)
+    with _stage_report(local_fd, _LOCAL_ONLY, report, local_root=path) as stage:
+        try:
+            admitted = open_destination(local_fd, stage.fd)
+            _require(type(admitted) is tuple and len(admitted) == 2)
+            dest, binding = admitted
+            _require(type(dest) is int and type(binding) is tuple and len(binding) == 2)
+            parent, leaf = binding
+            _require(type(parent) is int and type(leaf) is str and leaf not in ('', '.', '..')
+                     and '/' not in leaf and '\x00' not in leaf)
+            _root(local_fd, dest, path)
+            _require(not os.path.samestat(os.fstat(stage.fd), os.fstat(dest)))
+            _bound(parent, leaf, dest, os.fstat(parent).st_dev)
+        except (OSError, ValueError, TypeError, OverflowError):
+            return _PrivateResult(stage, 'NOT_PUBLISHED')
+        try:
+            outcome = deliver(stage.fd, dest, destination_binding=binding, entries=report.entries)
+        except Exception:
+            outcome = 'UNCONFIRMED'
+        if type(outcome) is not str or outcome not in ('PUBLISHED', 'NOT_PUBLISHED', 'UNCONFIRMED'):
+            outcome = 'UNCONFIRMED'
+        return _PrivateResult(stage, outcome)
