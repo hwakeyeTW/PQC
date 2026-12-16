@@ -1,16 +1,17 @@
-"""Private N2a fixed-task receiver. No dispatch, persistence or cleanup grant.
+"""Private N2b-1 fixed-task receiver. No dispatch, persistence or cleanup grant.
 
 The native no_log callback sees a censored event, not the receipt. Native
 strategy registers the result AFTER that event. After native completion, join only the
 matching fixed register in the same VariableManager's nonpersistent cache.
 Do not consult merged hostvars (which could supply a forged register).
 The controller must establish the real scope, source and task provenance;
-N2a only exposes this capability to a trusted in-process caller.
+N2b-1 only exposes this capability to a trusted in-process caller.
 """
 import importlib.util
 import json
 from pathlib import Path
 import re
+from types import MappingProxyType
 
 from ansible.plugins.callback import CallbackBase
 from ansible.utils.vars import transform_to_native_types
@@ -25,12 +26,52 @@ description:
   - Never enables assessment tasks or prints native results.
 '''
 
-# Task label -> (fixed module, stage, native register).
-TASKS = {
-    'PQC platform metadata': ('pqc_platform_acquire', 'metadata', 'pqc_assessment_platform_metadata'),
-    'PQC OpenSSL version': ('pqc_openssl_acquire', 'version', 'pqc_assessment_openssl_version'),
-}
-_MAX_RECEIPT = 16 * 1024
+# Fixed trusted catalogue, never a caller-supplied module or path.
+# Module -> (closed stages, original receipt-cap attribute, exact bytes).
+_MODULES = MappingProxyType({
+    'pqc_platform_acquire': (('metadata', 'release-rpm-oraclelinux-release',
+                             'release-rpm-oraclelinux-release-el9'), 'OUTPUT_BYTES', 16384),
+    'pqc_openssl_acquire': (('rpm-openssl', 'rpm-openssl-libs', 'version', 'providers',
+                            'kem', 'signature', 'tls-groups'), 'OUTPUT_BYTES', 16384),
+    'pqc_policy_acquire': (('reader', 'show-bin', 'show-sbin'), 'RECEIPT_BYTES', 67584),
+    'pqc_ssh_acquire': (('config', 'keys'), 'RECEIPT_BYTES', 262243),
+    'pqc_cert_acquire': (('system',), 'RECEIPT_BYTES', 196707),
+})
+# Task label -> (fixed module, stage, unique native register).
+TASKS = MappingProxyType({
+    'PQC platform metadata': ('pqc_platform_acquire', 'metadata',
+        'pqc_assessment_platform_metadata'),
+    'PQC platform release-rpm-oraclelinux-release': ('pqc_platform_acquire', 'release-rpm-oraclelinux-release',
+        'pqc_assessment_platform_release_rpm_oraclelinux_release'),
+    'PQC platform release-rpm-oraclelinux-release-el9': ('pqc_platform_acquire', 'release-rpm-oraclelinux-release-el9',
+        'pqc_assessment_platform_release_rpm_oraclelinux_release_el9'),
+    'PQC OpenSSL rpm-openssl': ('pqc_openssl_acquire', 'rpm-openssl',
+        'pqc_assessment_openssl_rpm_openssl'),
+    'PQC OpenSSL rpm-openssl-libs': ('pqc_openssl_acquire', 'rpm-openssl-libs',
+        'pqc_assessment_openssl_rpm_openssl_libs'),
+    'PQC OpenSSL version': ('pqc_openssl_acquire', 'version',
+        'pqc_assessment_openssl_version'),
+    'PQC OpenSSL providers': ('pqc_openssl_acquire', 'providers',
+        'pqc_assessment_openssl_providers'),
+    'PQC OpenSSL kem': ('pqc_openssl_acquire', 'kem',
+        'pqc_assessment_openssl_kem'),
+    'PQC OpenSSL signature': ('pqc_openssl_acquire', 'signature',
+        'pqc_assessment_openssl_signature'),
+    'PQC OpenSSL tls-groups': ('pqc_openssl_acquire', 'tls-groups',
+        'pqc_assessment_openssl_tls_groups'),
+    'PQC policy reader': ('pqc_policy_acquire', 'reader',
+        'pqc_assessment_policy_reader'),
+    'PQC policy show-bin': ('pqc_policy_acquire', 'show-bin',
+        'pqc_assessment_policy_show_bin'),
+    'PQC policy show-sbin': ('pqc_policy_acquire', 'show-sbin',
+        'pqc_assessment_policy_show_sbin'),
+    'PQC SSH config': ('pqc_ssh_acquire', 'config',
+        'pqc_assessment_ssh_config'),
+    'PQC SSH keys': ('pqc_ssh_acquire', 'keys',
+        'pqc_assessment_ssh_keys'),
+    'PQC cert system': ('pqc_cert_acquire', 'system',
+        'pqc_assessment_cert_system'),
+})
 _HOST = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,254}\Z')
 _ORDINARY = frozenset(('COMMAND_FAILED', 'COMMAND_TIMEOUT', 'COMMAND_OUTPUT_LIMIT',
                        'COMMAND_START_FAILED', 'COMMAND_IO_FAILED', 'RESIDUAL_PROCESS'))
@@ -44,47 +85,78 @@ def _require(ok):
 def _validator(module, stage):
     # The same canonical/mirror directory as this trusted callback, never a
     # path or Python module selected by a receipt, inventory or CLI variable.
+    _require(module in _MODULES)
+    stages, cap_attr, cap = _MODULES[module]
+    _require(stage in stages)
     path = Path(__file__).resolve().parents[1] / 'modules' / (module + '.py')
     _require(path.is_file() and path.resolve() == path)
     spec = importlib.util.spec_from_file_location('_pqc_receipt_' + module, path)
     obj = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(obj)
-    _require(obj.OUTPUT_BYTES == _MAX_RECEIPT and stage in obj.STAGES)
-    return obj.validate_receipt
+    _require(tuple(obj.STAGES) == stages and getattr(obj, cap_attr) == cap)
+    return obj.validate_receipt, cap
 
 
-def _bounded_receipt(value):
-    # Preflight before native type conversion or the original validator's
-    # JSON serialization; both operate only on the one selected receipt.
-    remaining = _MAX_RECEIPT
-    nodes = 0
+def _bounded_receipt(value, cap):
+    # Charge the actual compact ASCII JSON structure before native conversion
+    # or the original validator's serialization. Container sizes consume
+    # budget before traversal; strings are length-checked before escaping.
+    # No global 4096-node limit or RC-sized restriction on payload integers.
+    remaining = cap
+
+    def spend(size):
+        nonlocal remaining
+        remaining -= size
+        _require(remaining >= 0)
+
     def visit(x, depth):
-        nonlocal remaining, nodes
-        nodes += 1
-        _require(depth <= 12 and nodes <= 4096 and remaining > 0)
-        remaining -= 1
+        _require(depth <= 16)
         if isinstance(x, dict):
-            _require(len(x) <= 4096)
+            spend(2 + max(0, len(x) - 1) + len(x))
             for key, item in x.items():
                 _require(isinstance(key, str))
                 visit(key, depth + 1)
                 visit(item, depth + 1)
         elif isinstance(x, list):
-            _require(len(x) <= 4096)
+            spend(2 + max(0, len(x) - 1))
             for item in x:
                 visit(item, depth + 1)
         elif isinstance(x, str):
-            remaining -= len(x)
+            _require(len(x) <= remaining)
+            spend(len(json.dumps(x, ensure_ascii=True)))
+        elif x is None:
+            spend(4)
+        elif isinstance(x, bool):
+            spend(4 if x else 5)
+        elif isinstance(x, int):
+            # All five original payload grammars fit signed 32-bit integers;
+            # RC and per-field counts/bits remain the original validator's job.
+            _require(-(2 ** 31) <= x < 2 ** 31)
+            spend(len(str(int(x))))
         else:
-            _require(x is None or isinstance(x, (bool, int)))
-            if isinstance(x, int):
-                _require(-255 <= x <= 255)
-        _require(remaining >= 0)
+            _require(False)
+
     visit(value, 0)
     value = transform_to_native_types(value)
     _require(type(value) is dict and len(json.dumps(value, ensure_ascii=True,
-             allow_nan=False, separators=(',', ':')).encode('ascii')) <= _MAX_RECEIPT)
+             allow_nan=False, separators=(',', ':')).encode('ascii')) <= cap)
     return value
+
+
+# Preserve uncertainty inside a validated payload, even when its outer
+# wrapper completed. Matches the existing staged consumer's uncertainty set.
+_UNCERTAIN = frozenset(('CLEANUP_FAILED', 'CLEANUP_UNCONFIRMED', 'OUTER_DEADLINE',
+                        'HELPER_ERROR', 'EXECUTION_ERROR'))
+
+
+def _uncertain(value):
+    if isinstance(value, dict):
+        reason = value.get('reason')
+        gaps = value.get('gaps', ())
+        return ((isinstance(reason, str) and reason in _UNCERTAIN)
+                or (isinstance(gaps, list) and any(isinstance(g, str) and g in _UNCERTAIN for g in gaps))
+                or any(_uncertain(v) for v in value.values()))
+    return isinstance(value, list) and any(_uncertain(v) for v in value)
 
 
 def _row(status='UNKNOWN', reason='OUTCOME_UNKNOWN', rc=None, receipt=None):
@@ -96,7 +168,8 @@ class ResultReceiver:
 
     Bind expected hosts and fixed labels before native execution. All
     returned receipts are private; RECEIPT means typed data, never readiness
-    or proof of remote cleanup. Unknown/invalid results grant no continuation.
+    or proof of remote cleanup. TOOL_UNAVAILABLE is a typed absence.
+    Unknown/invalid results grant no continuation.
     The actual dispatch/authority gate is outside this receiver (N2b/N4).
     """
     def __init__(self, inventory, variables, hosts, tasks):
@@ -195,10 +268,15 @@ class ResultReceiver:
                 _require(isinstance(registered, dict) and registered.get('changed') is False
                          and not any(registered.get(k) for k in ('failed', 'unreachable', 'skipped'))
                          and 'receipt' in registered)
-                receipt = self._validators[name](_bounded_receipt(registered['receipt']), TASKS[name][1])
+                validate, cap = self._validators[name]
+                receipt = validate(_bounded_receipt(registered['receipt'], cap), TASKS[name][1])
                 reason, rc = receipt['reason_code'], receipt['rc']
-                outcome = ('RECEIPT' if reason == 'COMMAND_OK' else
-                           'FAILED' if reason in _ORDINARY else 'UNKNOWN')
+                if _uncertain(receipt['payload']):
+                    outcome, reason = 'UNKNOWN', 'OUTCOME_UNKNOWN'
+                else:
+                    outcome = ('RECEIPT' if reason == 'COMMAND_OK' else
+                               'TOOL_UNAVAILABLE' if reason == 'TOOL_UNAVAILABLE' else
+                               'FAILED' if reason in _ORDINARY else 'UNKNOWN')
                 rows[host, name] = _row(outcome, reason, rc, receipt)
             except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
                 self.invalid = True

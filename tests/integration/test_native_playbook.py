@@ -406,7 +406,8 @@ def test_n2a_native_syntax_and_disabled(native, layout):
     assert definition['serial'] == 2 and definition['strategy'] == 'linear'
     assert definition['tasks'][0]['when'] is False
     tasks = definition['tasks'][0]['block']
-    assert [t['name'] for t in tasks] == list(_N2A_TASKS)
+    assert [t['name'] for t in tasks] == list(_N2B1_LABELS)
+    assert all(name in _N2B1_LABELS for name in _N2A_TASKS)
     assert all(t['no_log'] is True and t['become'] is False for t in tasks)
     for part in ('playbooks/pqc_assessment.yml', 'plugins/callback/pqc_assessment_results.py'):
         canonical, mirror = _N2A_COLLECTION / part, ROOT / part
@@ -419,7 +420,9 @@ def test_n2a_native_syntax_and_disabled(native, layout):
     assert result.returncode == 0, result.stderr.decode(errors='replace')
     _once(calls(), 'inline')
     for extra in ([], ['--start-at-task', _N2A_TASKS[0], '--skip-tags', 'always',
-                       '-e', '{"pqc_assessment_enabled":true}']):
+                       '-e', '{"pqc_assessment_enabled":true}'],
+                       ['--start-at-task', 'PQC cert system', '--skip-tags', 'always',
+                        '-e', '{"pqc_assessment_enabled":true}']):
         reset()
         result = subprocess.run(cmd + extra, env=env, cwd=ROOT, capture_output=True, timeout=30)
         # The guard fails normally; even starting directly at the fixed
@@ -465,9 +468,10 @@ class Witness(PlaybookCLI):
         assert Path(cls._original_path).resolve() == root / 'plugins/callback/pqc_assessment_results.py'
         plugin = sys.modules[cls.__module__]
         mod, fixed_stage, register = plugin.TASKS[stage]
-        found = module_loader.find_plugin_with_context(mod, collection_list=[
-            'security.compliance_pqc_readiness', 'ansible.legacy'])
-        assert found.resolved and Path(found.plugin_resolved_path).resolve() == root / 'plugins/modules' / (mod + '.py')
+        for fixed_mod in {t[0] for t in plugin.TASKS.values()}:
+            found = module_loader.find_plugin_with_context(fixed_mod, collection_list=[
+                'security.compliance_pqc_readiness', 'ansible.legacy'])
+            assert found.resolved and Path(found.plugin_resolved_path).resolve() == root / 'plugins/modules' / (fixed_mod + '.py')
         self.receiver = plugin.ResultReceiver(inventory, variables, aliases, [stage])
         self.callback_class = cls
         cls.bind(self.receiver)
@@ -503,6 +507,11 @@ print('N2A_WITNESS_OK', row['status'], receipt['payload'].get('state', 'METADATA
     ('collection', _N2A_TASKS[0], 'ok'),
     ('standalone', _N2A_TASKS[1], 'ok'),
     ('collection', _N2A_TASKS[0], 'failed'),
+    # Real native loader, execution failure and callback join before any
+    # new producer can read host configuration or assets.
+    ('collection', 'PQC policy reader', 'failed'),
+    ('standalone', 'PQC SSH config', 'failed'),
+    ('collection', 'PQC cert system', 'failed'),
 ])
 def test_n2a_native_fixed_task_result(native, tmp_path, layout, stage, outcome):
     provider, calls, _, _, env, trap, _ = native
@@ -612,3 +621,224 @@ def test_n2a_receiver_boundary(fault):
         assert not complete and row['status'] == 'UNKNOWN' and row['receipt'] is None
     with pytest.raises(ValueError, match='INVALID_ADAPTER_RESULT'):
         receiver.finish()
+
+# N2b-1 catalogue and receipt contracts. All payloads below are synthetic
+# projections in the ORIGINAL collector grammar; never acquire local assets.
+_N2B1_STAGES = (
+    ('platform', 'platform', ('metadata', 'release-rpm-oraclelinux-release',
+                             'release-rpm-oraclelinux-release-el9'), 16384),
+    ('OpenSSL', 'openssl', ('rpm-openssl', 'rpm-openssl-libs', 'version', 'providers',
+                           'kem', 'signature', 'tls-groups'), 16384),
+    ('policy', 'policy', ('reader', 'show-bin', 'show-sbin'), 67584),
+    ('SSH', 'ssh', ('config', 'keys'), 262243),
+    ('cert', 'cert', ('system',), 196707),
+)
+_N2B1_LABELS = tuple(f'PQC {label} {stage}' for label, _, stages, _ in _N2B1_STAGES for stage in stages)
+
+
+def test_n2b1_fixed_catalogue():
+    from yaml import safe_load
+    plugin = _n2a_load_callback()
+    play, = safe_load((_N2A_COLLECTION / 'playbooks/pqc_assessment.yml').read_text())
+    block, = play['tasks']
+    assert block['when'] is False
+    assert play['pre_tasks'] == [{'name': 'PQC assessment entry is not enabled',
+        'ansible.builtin.fail': {'msg': 'PQC_ASSESSMENT_ENTRY_NOT_ENABLED'},
+        'tags': 'always', 'no_log': True}]
+    expected = {}
+    for label, producer, stages, cap in _N2B1_STAGES:
+        module = f'pqc_{producer}_acquire'
+        for stage in stages:
+            name = f'PQC {label} {stage}'
+            reg = f'pqc_assessment_{producer}_{stage.replace("-", "_")}'
+            expected[name] = (module, stage, reg)
+            validate, actual_cap = plugin._validator(module, stage)
+            assert actual_cap == cap and callable(validate)
+    assert dict(plugin.TASKS) == expected and len(expected) == 16
+    assert len({r[2] for r in expected.values()}) == 16
+    assert block['block'] == [dict(name=name, **{mod: {'stage': stage}}, register=reg,
+                                   no_log=True, become=False)
+                              for name, (mod, stage, reg) in expected.items()]
+    with pytest.raises(ValueError, match='INVALID_ADAPTER_RESULT'):
+        plugin._validator('not-a-fixed-module', 'metadata')
+    with pytest.raises(ValueError, match='INVALID_ADAPTER_RESULT'):
+        plugin._validator('pqc_cert_acquire', 'foreign-stage')
+
+
+def _n2b1_receipt(module, stage):
+    import hashlib
+    def digest(s):
+        return hashlib.sha256(s.encode('ascii')).hexdigest()
+
+    def policy_slot(values=(), rc=None):
+        return dict(state='COLLECTED', reason='OK', rc=rc, values=list(values), overrides=[])
+
+    result = dict(format=1, stage=stage, reason_code='COMMAND_OK', rc=0,
+                  cleanup_confirmed=True, payload=None)
+    if module == 'pqc_platform_acquire':
+        if stage == 'metadata':
+            tools = {name: [dict(state='UNKNOWN')] * count for name, count in (
+                ('rpm', 1), ('openssl', 1), ('ssh', 1), ('sshd', 1), ('ssh-keygen', 1),
+                ('update-crypto-policies', 2), ('timeout', 1))}
+            result.update(rpm_rc=None, payload=dict(facts_state='UNKNOWN', facts={}, tools=tools))
+        else:
+            result.update(rpm_rc=0, payload=dict(state='COLLECTED', reason='OK',
+                rows=[[stage.removeprefix('release-rpm-'), '9.9', '1', 'x86_64']]))
+    elif module == 'pqc_openssl_acquire':
+        rows = {'version': [['3.5.0', '3.5.0']], 'providers': [['default', '3.5.0', 'active']],
+                'kem': [['ML-KEM-768', ['ML-KEM-768']]], 'signature': [['ML-DSA-65', ['ML-DSA-65']]],
+                'tls-groups': [[None, ['X25519MLKEM768']]]}
+        result['payload'] = dict(state='COLLECTED', reason='OK', rc=0,
+            rows=[[stage[4:], '3.5.0', '1', 'x86_64']] if stage.startswith('rpm-') else rows[stage])
+    elif module == 'pqc_policy_acquire':
+        if stage == 'reader':
+            payload = {'profile-config': policy_slot([['profile', 'DEFAULT']]),
+                       'kernel-fips': policy_slot([['fips-enabled', False]]),
+                       'local-overrides': policy_slot([['entry-count', 0]])}
+            for scope, field in (('current-policy', 'group'), ('backend-openssh', 'kex-algorithms'),
+                                 ('backend-opensshserver', 'kex-algorithms'),
+                                 ('backend-openssl', 'cipher-suites'), ('backend-opensslcnf', 'cipher-suites')):
+                payload[scope] = policy_slot([[field, 'TLS_' + 'A' * 80 + f'{i:03d}'] for i in range(64)])
+            result['payload'] = payload
+        else:
+            result['payload'] = {'profile-show': policy_slot([['profile', 'DEFAULT']], rc=0)}
+    elif module == 'pqc_ssh_acquire':
+        if stage == 'config':
+            src = 'src-' + digest(json.dumps(['ssh-config-v1', ['etc', 'ssh'], 'sshd_config'],
+                                             ensure_ascii=True, separators=(',', ':')))
+            rows = [dict(kind='SOURCE', order=0, source_ref=src, line=0, context_ref='global-default',
+                         source_kind='MAIN', parent_ref=None, include_line=None, depth=0)]
+            rows.extend(dict(kind='DIRECTIVE', order=i, source_ref=src, line=i, context_ref='global-default',
+                             setting='kexalgorithms', operator='EXACT',
+                             values=[f'synthetic-kex-{j:03d}' for j in range(12)]) for i in range(1, 321))
+        else:
+            rows = [dict(source_ref='key-' + digest('synthetic-key'), key_type='ssh-rsa', bits=4096,
+                         fingerprint_sha256=digest('synthetic-key-fingerprint'), grammar='KNOWN')]
+        result['payload'] = dict(state='COLLECTED', reason='OK', rc=None, rows=rows, gaps=[])
+    else:
+        assert module == 'pqc_cert_acquire' and stage == 'system'
+        roots = {name: dict(attempted=True, rc=0, entries=0, directories=0, skipped=0,
+                            root_target_id='src-' + digest(path), gaps=[], sources=[])
+                 for name, path in (('system-tls-certs', '/etc/pki/tls/certs'),
+                                    ('system-ca-anchors', '/etc/pki/ca-trust/source/anchors'),
+                                    ('system-ssl-certs', '/etc/ssl/certs'))}
+        sources = []
+        for i in range(64):
+            blocks = []
+            for j in range(3):
+                cert = dict(fingerprint=digest(f'synthetic-cert-{i}-{j}'), public_key_algorithm='rsaEncryption',
+                    public_key_bits=4096, signature_inner='sha256WithRSAEncryption',
+                    signature_outer='sha256WithRSAEncryption', issuer='CN=synthetic-issuer',
+                    subject=f'CN=synthetic-{i}-{j}', not_before='2025-01-01T00:00:00Z',
+                    not_after='2027-01-01T00:00:00Z', gaps=[])
+                blocks.append(dict(rc=0, reason='OK', certificate=cert))
+            sources.append(dict(source_id='src-' + digest(f'synthetic-source-{i}'),
+                target_id='src-' + digest(f'synthetic-target-{i}'), format='PEM', gaps=[], blocks=blocks))
+        roots['system-tls-certs'].update(entries=320, directories=64, skipped=192,
+                                       sources=sorted(sources, key=lambda s: s['source_id']))
+        result['payload'] = dict(system_python_available=True, roots=roots)
+    return result
+
+
+def _n2b1_join(plugin, name, receipt):
+    from types import SimpleNamespace as NS
+    module, stage, register = plugin.TASKS[name]
+    host = NS(name=A)
+    inventory = NS(hosts={A: host})
+    cache = {}
+    variables = NS(_inventory=inventory, _nonpersistent_fact_cache=cache)
+    receiver = plugin.ResultReceiver(inventory, variables, [A], [name])
+    task = NS(name=name, action=module, args={'stage': stage}, register=register,
+              no_log=True, become=False, delegate_to=None, loop=None, async_val=0,
+              ignore_errors=False, ignore_unreachable=False, implicit=False, _uuid='fixed-uuid')
+    receiver.task_start(task)
+    receiver.event('OK', NS(task=task, host=host))
+    cache[A] = {register: {'changed': False, 'receipt': receipt, 'stderr': SECRET}}
+    receiver.stats(None)
+    complete, rows = receiver.finish()
+    assert SECRET not in repr(rows)
+    return complete, rows[A, name]
+
+
+@pytest.mark.parametrize('name', _N2B1_LABELS)
+def test_n2b1_original_receipt(name):
+    plugin = _n2a_load_callback()
+    module, stage, _ = plugin.TASKS[name]
+    receipt = _n2b1_receipt(module, stage)
+    validate, cap = plugin._validator(module, stage)
+    assert validate(receipt, stage) == receipt
+    size = len(json.dumps(receipt, ensure_ascii=True, separators=(',', ':')).encode('ascii'))
+    assert size <= cap
+    if name in ('PQC policy reader', 'PQC SSH config', 'PQC cert system'):
+        assert size > 16384
+    complete, row = _n2b1_join(plugin, name, receipt)
+    assert complete and row == dict(status='RECEIPT', reason_code='COMMAND_OK', rc=0, receipt=receipt)
+    print(f'{name}: {size}/{cap} bytes')
+
+
+@pytest.mark.parametrize('name', ['PQC platform metadata', 'PQC OpenSSL version', 'PQC policy reader',
+                                  'PQC SSH config', 'PQC cert system'])
+@pytest.mark.parametrize('fault', ['wrong-stage', 'invalid-rc', 'oversize'])
+def test_n2b1_receipt_rejection(name, fault):
+    plugin = _n2a_load_callback()
+    module, stage, _ = plugin.TASKS[name]
+    validate, cap = plugin._validator(module, stage)
+    receipt = _n2b1_receipt(module, stage)
+    if fault == 'wrong-stage':
+        receipt['stage'] = 'foreign-stage'
+    elif fault == 'invalid-rc':
+        receipt['rc'] = 256
+    else:
+        receipt['payload'] = 'x' * cap
+    with pytest.raises(ValueError):
+        validate(receipt, stage)
+    complete, row = _n2b1_join(plugin, name, receipt)
+    assert not complete and row['status'] == 'UNKNOWN' and row['receipt'] is None
+
+
+@pytest.mark.parametrize('cap', [16384, 67584, 262243, 196707])
+def test_n2b1_exact_preflight_bound(cap):
+    plugin = _n2a_load_callback()
+    exact = {'x': 'a' * (cap - 8)}
+    assert plugin._bounded_receipt(exact, cap) == exact
+    with pytest.raises(ValueError, match='INVALID_ADAPTER_RESULT'):
+        plugin._bounded_receipt({'x': exact['x'] + 'a'}, cap)
+    # ASCII escaping, structural nodes, and finite integral domain.
+    for invalid in ({'x': '\u00e9' * cap}, {'x': [None] * cap}, {'x': 2 ** 100}, {'x': 0.5}):
+        with pytest.raises(ValueError, match='INVALID_ADAPTER_RESULT'):
+            plugin._bounded_receipt(invalid, cap)
+
+
+@pytest.mark.parametrize('name,case', [('PQC OpenSSL kem', 'unsupported'),
+    ('PQC policy show-bin', 'tool-unavailable'), ('PQC policy show-sbin', 'nested-cleanup'),
+    ('PQC SSH config', 'ordinary-failure'), ('PQC SSH keys', 'unknown-cleanup'),
+    ('PQC cert system', 'cert-tool-unavailable')])
+def test_n2b1_distinct_outcomes(name, case):
+    plugin = _n2a_load_callback()
+    module, stage, _ = plugin.TASKS[name]
+    receipt = _n2b1_receipt(module, stage)
+    if case == 'unsupported':
+        receipt['payload'] = dict(state='UNKNOWN', reason='UNSUPPORTED_FLAG', rc=1, rows=[])
+        expected = True, 'RECEIPT', 'COMMAND_OK'
+    elif case in ('tool-unavailable', 'nested-cleanup'):
+        receipt['payload']['profile-show'].update(state='UNKNOWN' if case == 'tool-unavailable' else 'ERROR',
+            reason='TOOL_UNAVAILABLE' if case == 'tool-unavailable' else 'CLEANUP_FAILED', rc=None, values=[])
+        expected = ((True, 'RECEIPT', 'COMMAND_OK') if case == 'tool-unavailable'
+                    else (False, 'UNKNOWN', 'OUTCOME_UNKNOWN'))
+    elif case == 'cert-tool-unavailable':
+        receipt.update(reason_code='TOOL_UNAVAILABLE', rc=None)
+        receipt['payload']['system_python_available'] = False
+        for root in receipt['payload']['roots'].values():
+            root.update(attempted=False, rc=None, entries=0, directories=0, skipped=0,
+                        root_target_id=None, gaps=['TOOL_UNAVAILABLE'], sources=[])
+        expected = True, 'TOOL_UNAVAILABLE', 'TOOL_UNAVAILABLE'
+    elif case == 'ordinary-failure':
+        receipt.update(reason_code='COMMAND_FAILED', rc=1, payload=None)
+        expected = True, 'FAILED', 'COMMAND_FAILED'
+    else:
+        receipt.update(reason_code='REMOTE_CLEANUP_UNCONFIRMED', rc=None, cleanup_confirmed=False, payload=None)
+        expected = False, 'UNKNOWN', 'REMOTE_CLEANUP_UNCONFIRMED'
+    assert plugin._validator(module, stage)[0](receipt, stage) == receipt
+    complete, row = _n2b1_join(plugin, name, receipt)
+    assert (complete, row['status'], row['reason_code']) == expected
+    assert row['receipt'] == receipt
