@@ -17,6 +17,7 @@ import stat
 
 
 _GEN = 'portal-v7'
+_V7_UNDERSCORE_NAMES = {'crypto_indexes.json', 'asset_indexes.json', 'scan_summary.json'}
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -110,7 +111,9 @@ def _stage_report(local_fd, destination_fd, report, *, local_root=None):
             device = _root(local_fd, destination_fd, path)
             top = {'index.html': report.index, 'portal.css': report.css}
             pages = dict(report.files)
-            _require(pages and all(type(k) is str and re.fullmatch(r'[a-z0-9][a-z0-9.-]{0,254}', k)
+            _require(pages and all(type(k) is str and
+                                   (k in _V7_UNDERSCORE_NAMES or
+                                    re.fullmatch(r'[a-z0-9][a-z0-9.-]{0,254}', k))
                                    for k in pages))
             bundle = {**top, **{_GEN + '/' + k: b for k, b in pages.items()}}
             _require(all(type(b) is bytes and b for b in bundle.values()))

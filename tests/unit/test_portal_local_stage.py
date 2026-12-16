@@ -16,11 +16,14 @@ def sample(tmp_path):
     root, dest = tmp_path / 'private', tmp_path / 'destination'
     root.mkdir(mode=0o700)
     dest.mkdir(mode=0o700)
-    content = {'index.html': b'home', 'portal.css': b'css', 'portal-v7/hosts.html': b'x' * 65537}
+    files = {'hosts.html': b'x' * 65537, 'crypto_indexes.json': b'{"crypto":[]}',
+             'asset_indexes.json': b'{"assets":[]}', 'scan_summary.json': b'{"summary":[]}'}
+    content = {'index.html': b'home', 'portal.css': b'css',
+               **{'portal-v7/' + k: b for k, b in files.items()}}
     entries = tuple(dict(name=k, size=len(b), sha256=hashlib.sha256(b).hexdigest())
                     for k, b in sorted(content.items()))
     report = SimpleNamespace(index=content['index.html'], css=content['portal.css'],
-                             files={'hosts.html': content['portal-v7/hosts.html']}, entries=entries)
+                             files=files, entries=entries)
     src = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         dst = os.open(dest, os.O_RDONLY | os.O_DIRECTORY)
