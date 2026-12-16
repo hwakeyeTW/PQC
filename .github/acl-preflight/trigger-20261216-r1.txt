@@ -1,0 +1,2 @@
+Owner-approved one-time synthetic ACL environment preflight, 2026-12-16.
+Scope: environment-only; no product or private inputs.
