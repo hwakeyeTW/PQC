@@ -1,7 +1,7 @@
 """Disconnected local V7 handoff experiment, NOT a shared destination adapter.
 
-Borrow a pinned private synthetic harness directory with fixed sibling trees
-local/ and destination/. Assume a trusted local filesystem, stable bindings,
+Borrow two pinned private synthetic trees and a pinned destination parent.
+The sibling fixture is a special case. Assume trusted local filesystems, stable bindings,
 no other mutator (including same UID), and no serving or discovery of staging.
 Mode and identity checks do NOT establish effective ACLs, sole authority or
 namespace isolation on a real share. Integration remains blocked on those
@@ -169,16 +169,33 @@ def _verify(run, leaf, root, pages, pins):
         _check_files(gen, pages, pins)
 
 
-def _deliver_fixture(harness_fd, *, stamp, run_id, expected_run_id, expected_host_ids, entries):
+@contextmanager
+def _named_destination(binding, destination_fd, expected):
+    parent, leaf = binding
+    _private_dir(parent)
+    with _directory(parent, leaf) as fresh:
+        _require(os.path.samestat(_private_dir(destination_fd), expected))
+        _require(os.path.samestat(_private_dir(fresh), expected))
+        yield fresh
+    _private_dir(parent)
+
+
+def _deliver_staged(stage_fd, destination_fd, *, destination_binding, stamp, run_id,
+                    expected_run_id, expected_host_ids, entries):
     """Accept only a trusted, already verified same-run detached V7 tree and metadata.
 
     No content interpretation here: provenance, link closure and the association
     of entries with run_id must come from the same trusted rendering operation.
-    Status refers solely to this attempted tree delivery. The caller retains its FD.
+    Borrow all FDs. The caller pre-admits (stable parent FD, one leaf name)
+    separately from the destination pin. No production or shared-root admission.
     """
     failure = 'NOT_PUBLISHED'
     try:
-        _require(os.name == 'posix' and type(harness_fd) is int)
+        _require(os.name == 'posix' and type(stage_fd) is int and type(destination_fd) is int)
+        _require(type(destination_binding) is tuple and len(destination_binding) == 2)
+        parent, leaf = destination_binding
+        _require(type(parent) is int and type(leaf) is str)
+        _require(leaf not in ('', '.', '..') and '/' not in leaf and '\x00' not in leaf)
         _require(type(stamp) is str and re.fullmatch(r'[0-9]{8}T[0-9]{6}Z', stamp))
         datetime.strptime(stamp, '%Y%m%dT%H%M%SZ')
         _require(type(run_id) is str and type(expected_run_id) is str and run_id == expected_run_id)
@@ -186,36 +203,55 @@ def _deliver_fixture(harness_fd, *, stamp, run_id, expected_run_id, expected_hos
         _require(run_id.casefold() not in _RESERVED)
         root, pages = _layout(expected_host_ids, entries)
         name = f'{stamp}-{run_id}'
-        _private_dir(harness_fd)
-        with _directory(harness_fd, 'local') as src, _directory(src, _GEN) as files, \
-                _directory(harness_fd, 'destination') as dest:
-            _require(not os.path.samestat(os.fstat(src), os.fstat(dest)))
-            _require(not os.path.samestat(os.fstat(files), os.fstat(dest)))
-            _exact(src, set(root) | {_GEN})
+        source = _private_dir(stage_fd)
+        target = _private_dir(destination_fd)
+        _require(not os.path.samestat(source, target))
+        with _directory(stage_fd, _GEN) as files:
+            _require(not os.path.samestat(os.fstat(files), target))
+            _exact(stage_fd, set(root) | {_GEN})
             _exact(files, pages)
-            with _directory(dest, name, create=True) as run:
+            with _named_destination(destination_binding, destination_fd, target) as dest, \
+                    _directory(dest, name, create=True) as run:
                 reserved = _private_dir(run)
                 os.fsync(dest)
                 with _directory(run, '.partial', create=True) as tree, \
                         _directory(tree, _GEN, create=True) as gen:
                     pins = {'.': _private_dir(tree), _GEN: _private_dir(gen)}
                     _copy(files, gen, pages, pins)
-                    _copy(src, tree, root, pins)
+                    _copy(stage_fd, tree, root, pins)
                 os.fsync(run)
                 _verify(run, '.partial', root, pages, pins)
-                _bound(harness_fd, 'destination', _private_dir(dest))
-                _bound(dest, name, reserved)
-                # Only safe under the single-mutator local harness assumption.
-                _exact(run, {'.partial'})
-                failure = 'UNCONFIRMED'
-                os.rename('.partial', 'portal', src_dir_fd=run, dst_dir_fd=run)
+                _require(os.path.samestat(_private_dir(stage_fd), source))
+                _exact(stage_fd, set(root) | {_GEN})
+                _exact(files, pages)
+                with _named_destination(destination_binding, destination_fd, target) as checked:
+                    _bound(checked, name, reserved)
+                    # Only safe under the single-mutator local harness assumption.
+                    _exact(run, {'.partial'})
+                    failure = 'UNCONFIRMED'
+                    os.rename('.partial', 'portal', src_dir_fd=run, dst_dir_fd=run)
                 os.fsync(run)
                 os.fsync(dest)
-                with _directory(harness_fd, 'destination') as fresh, _directory(fresh, name) as opened:
-                    _require(os.path.samestat(_private_dir(fresh), _private_dir(dest)))
+                with _named_destination(destination_binding, destination_fd, target) as fresh, \
+                        _directory(fresh, name) as opened:
                     _require(os.path.samestat(_private_dir(opened), reserved))
                     _verify(opened, 'portal', root, pages, pins)
-            _private_dir(harness_fd)
+            _require(os.path.samestat(_private_dir(stage_fd), source))
     except (OSError, ValueError, TypeError, KeyError, OverflowError, NotImplementedError, AttributeError):
         return failure
     return 'PUBLISHED'
+
+
+def _deliver_fixture(harness_fd, *, stamp, run_id, expected_run_id, expected_host_ids, entries):
+    result = 'NOT_PUBLISHED'
+    try:
+        _require(os.name == 'posix' and type(harness_fd) is int)
+        _private_dir(harness_fd)
+        with _directory(harness_fd, 'local') as src, _directory(harness_fd, 'destination') as dest:
+            result = _deliver_staged(src, dest, destination_binding=(harness_fd, 'destination'),
+                                     stamp=stamp, run_id=run_id, expected_run_id=expected_run_id,
+                                     expected_host_ids=expected_host_ids, entries=entries)
+        _private_dir(harness_fd)
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, NotImplementedError, AttributeError):
+        return 'UNCONFIRMED' if result == 'PUBLISHED' else result
+    return result
