@@ -3,7 +3,7 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Findings | Run {{ p.run.run_id }}</title><link rel="stylesheet" href="../portal.css"></head>
 <body><a class="skip" href="#main">Skip to content</a>
-<header class="masthead"><div class="wrap"><p class="brand">PQC Report Portal</p><nav aria-label="Breadcrumb"><a href="../../index.html">History</a> / <a href="../index.html">{{ p.run.run_id }}</a> / {% if portal_v5 is defined and portal_v5 %}<span aria-current="page">Findings</span>{% else %}Findings{% endif %}</nav></div></header>
+<header class="masthead"><div class="wrap"><p class="brand">PQC Report Portal</p><nav aria-label="Breadcrumb">{% if report_only|default(false) %}<span>Cross-Run History: out of scope</span>{% else %}<a href="../../index.html">History</a>{% endif %} / <a href="../index.html">{{ p.run.run_id }}</a> / {% if portal_v5 is defined and portal_v5 %}<span aria-current="page">Findings</span>{% else %}Findings{% endif %}</nav></div></header>
 {% macro value(v) -%}{{ 'Unknown / not recorded' if v is none else v }}{%- endmacro %}
 {% macro refs(ids, table) -%}{% for id in ids %}<a href="{{ table[id].href }}">{{ id }}</a>{% if not loop.last %}<br>{% endif %}{% else %}None recorded{% endfor %}{%- endmacro %}
 <main class="wrap" id="main">

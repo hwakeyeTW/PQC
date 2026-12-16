@@ -3,7 +3,7 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Coverage | Run {{ p.run.run_id }}</title><link rel="stylesheet" href="../portal.css"></head>
 <body><a class="skip" href="#main">Skip to content</a>
-<header class="masthead"><div class="wrap"><p class="brand">PQC Report Portal</p><nav aria-label="Breadcrumb"><a href="../../index.html">History</a> / <a href="../index.html">{{ p.run.run_id }}</a> / {% if portal_v5 is defined and portal_v5 %}<span aria-current="page">Coverage</span>{% else %}Coverage{% endif %}</nav></div></header>
+<header class="masthead"><div class="wrap"><p class="brand">PQC Report Portal</p><nav aria-label="Breadcrumb">{% if report_only|default(false) %}<span>Cross-Run History: out of scope</span>{% else %}<a href="../../index.html">History</a>{% endif %} / <a href="../index.html">{{ p.run.run_id }}</a> / {% if portal_v5 is defined and portal_v5 %}<span aria-current="page">Coverage</span>{% else %}Coverage{% endif %}</nav></div></header>
 {% macro value(v) -%}{{ 'Unknown / not recorded' if v is none else v }}{%- endmacro %}
 {% macro refs(ids, table) -%}{% for id in ids or [] %}<a href="{{ table[id].href }}">{{ id }}</a>{% if not loop.last %}<br>{% endif %}{% else %}None recorded{% endfor %}{%- endmacro %}
 <main class="wrap" id="main">
@@ -32,7 +32,7 @@
 {% for id,a in p.assets|dictsort %}<tr><th><a href="{{ a.href }}">{{ id }}</a></th><td><a href="{{ p.hosts[a.host_id].href }}">{{ a.host_id }}</a></td><td>{{ a.asset_kind }} / {{ a.identity_scope }}</td><td>{{ refs(a.collection_ids,p.collections) }}</td><td>{{ refs(a.evidence_ids,p.evidence) }}</td></tr>{% endfor %}
 </tbody></table></div>{% else %}<p class="empty">No assets recorded; not proof of absence.</p>{% endif %}</section>
 <section id="artifact-status"><h2>Artifact status</h2><p>{{ p.artifacts|length }} verified artifacts; {{ p.missing_artifacts|length }} required missing artifacts.</p>
-{% for a in p.missing_artifacts %}<p class="empty">Missing: {{ a.path }} / {{ a.reason_code }}</p>{% else %}<p>No required missing artifact recorded.</p>{% endfor %}
+{% for a in p.missing_artifacts %}<p class="empty">{% if report_only|default(false) %}Required artifact missing: {{ a.reason_code }}{% else %}Missing: {{ a.path }} / {{ a.reason_code }}{% endif %}</p>{% else %}<p>No required missing artifact recorded.</p>{% endfor %}
 <p>Unresolved algorithm claims: {% if p.assessed %}{{ p.unresolved_algorithm_claim_ids|length }}. {{ refs(p.unresolved_algorithm_claim_ids,p.claims) }}{% else %}Unknown / not assessed{% endif %}</p></section>
 <section id="algorithm-summary"><h2>Existing algorithm groups</h2><p>Same recorded groups as the crypto index; observations are not assessment verdicts. <a href="algorithms.html">Open algorithm references</a>.</p>
 <div class="scroll"><table id="algorithm-metrics"><thead><tr><th>Group</th><th>Algorithm / classification</th><th>Family / primitive / taxonomy</th><th>Metric / level / state</th><th>Observed name</th><th>Source context</th><th>Count</th><th>Denominator</th></tr></thead><tbody>

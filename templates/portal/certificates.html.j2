@@ -9,7 +9,7 @@
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="masthead"><div class="wrap"><p class="brand">PQC Report Portal</p>
-<nav aria-label="Breadcrumb"><a href="../../index.html">History</a> / <a href="../index.html">{{ p.run_id }}</a> / <span aria-current="page">Certificates</span></nav></div></header>
+<nav aria-label="Breadcrumb">{% if report_only|default(false) %}<span>Cross-Run History: out of scope</span>{% else %}<a href="../../index.html">History</a>{% endif %} / <a href="../index.html">{{ p.run_id }}</a> / <span aria-current="page">Certificates</span></nav></div></header>
 <main id="main" class="wrap">
 {% macro value(v) -%}{{ 'Unknown / not recorded' if v is none else v }}{%- endmacro %}
 {% macro refs(ids, table) -%}{% for ref in ids %}<a href="{{ table[ref].href }}">{{ ref }}</a>{% if not loop.last %}<br>{% endif %}{% else %}None recorded{% endfor %}{%- endmacro %}

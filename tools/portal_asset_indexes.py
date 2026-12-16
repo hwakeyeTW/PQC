@@ -738,9 +738,10 @@ def _render_asset_indexes(published, *, portal_v5=False, page_limit=None, total_
                                     total_limit=total_limit)
 
 
-def _render_asset_projection(result, *, portal_v5=False, page_limit=None, total_limit=None):
+def _render_asset_projection(result, *, portal_v5=False, page_limit=None, total_limit=None, report_only=False):
     """Render only the existing projection inside its trusted assembly chain."""
-    _require(type(portal_v5) is bool)
+    _require(type(portal_v5) is bool and type(report_only) is bool and (not report_only or portal_v5))
+    presentation = {'report_only': True} if report_only else {}
     if portal_v5:
         for row in result['coverage']:
             hid = _id(row['host_id'], 'h-')
@@ -756,7 +757,7 @@ def _render_asset_projection(result, *, portal_v5=False, page_limit=None, total_
                 cap = min(cap, remaining)
             out = bytearray()
             for chunk in env.get_template(name + '.html.j2').generate(
-                    p=result, index=result[name], portal_v5=portal_v5):
+                    p=result, index=result[name], portal_v5=portal_v5, **presentation):
                 raw = chunk.encode('utf-8')
                 _require(len(raw) <= cap - len(out), 'ASSET_INDEX_SIZE_LIMIT')
                 out.extend(raw)

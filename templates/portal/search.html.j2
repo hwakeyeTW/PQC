@@ -9,7 +9,7 @@
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="masthead"><div class="wrap"><p class="brand">PQC Report Portal</p>
-<nav aria-label="Breadcrumb"><a href="../../index.html">History</a> / <a href="../index.html">{{ run_id }}</a> / <span aria-current="page">Search</span></nav></div></header>
+<nav aria-label="Breadcrumb">{% if report_only|default(false) %}<span>Cross-Run History: out of scope</span>{% else %}<a href="../../index.html">History</a>{% endif %} / <a href="../index.html">{{ run_id }}</a> / <span aria-current="page">Search</span></nav></div></header>
 <main id="main" class="wrap">
 <section class="hero"><h1>Search this run</h1>
 <p>Saved, verified offline data only. The seven tables use different record units. Matching hosts are not a coverage, security or PQC readiness score.</p>

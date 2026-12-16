@@ -1226,8 +1226,10 @@ def _reverse_pivot_context(published, projection, asset_index, summary):
     return _ReverseContext(rid, tuple(ids), projection, MappingProxyType(output), MappingProxyType(backlinks))
 
 
-def _render_crypto_projection(result, *, page_limit=None, total_limit=None, pivots=None):
+def _render_crypto_projection(result, *, page_limit=None, total_limit=None, pivots=None, report_only=False):
     """Render the same trusted projection; optional internal remaining byte caps."""
+    _require(type(report_only) is bool and (not report_only or pivots is not None))
+    presentation = {'report_only': True} if report_only else {}
     if pivots is not None:
         _require(type(pivots) is _ReverseContext and pivots.projection is result
                  and pivots.run_id == result['run_id'] and set(result['hosts']) <= set(pivots.expected_hosts)
@@ -1242,7 +1244,9 @@ def _render_crypto_projection(result, *, page_limit=None, total_limit=None, pivo
         for name in ('algorithms', 'libraries'):
             limit = cap if remaining is None else min(cap, remaining)
             out = bytearray()
-            for chunk in env.get_template(name + '.html.j2').generate(p=result, index=result[name], pivots=pivots.groups if pivots is not None else None):
+            for chunk in env.get_template(name + '.html.j2').generate(
+                    p=result, index=result[name], pivots=pivots.groups if pivots is not None else None,
+                    **presentation):
                 raw = chunk.encode('utf-8')
                 _require(len(raw) <= limit - len(out), 'CRYPTO_INDEX_SIZE_LIMIT')
                 out.extend(raw)
