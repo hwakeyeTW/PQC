@@ -1,0 +1,7 @@
+# Release QA
+
+Authority [Issue #1](https://github.com/hwakeyeTW/PQC/issues/1), [#28 V2.0](https://github.com/hwakeyeTW/PQC/issues/28), [#41 V2.1](https://github.com/hwakeyeTW/PQC/issues/41), [#45 V2.2](https://github.com/hwakeyeTW/PQC/issues/45). #73 and named work packages govern direct dependencies and approved restricted exceptions.
+
+Focused engineering tests and independent review precede Owner merge; DEV_COMPLETE is not release acceptance. Transfer named nonblocking environment gaps to corresponding release QA. Necessary functionality, dependency or safety gaps remain HOLD. Formal QA after complete version integration uses fixed candidate, actual Controller versions/collections, applicable OL9.7/9.8/9.9 lab, Windows/Linux file://, necessary regression, safety negatives, offline operation and unchanged inventory. Record actual commands, RC, results, environment and limitations. Debian, fixtures, mocks or recap RC0 cannot replace required real behavior. Untested support not claimed. Unresolved P0 or necessary release AC remains HOLD unless Owner explicitly changes requirement. QA PASS plus Owner release approval yields RELEASE_ACCEPTED. V2.1 depends on #28; V2.2 on #41. #40 nonblocking.
+
+#5 is basic engineering verification and formal QA guidance, not a runner platform. Historical PR #48/#50 not adopted or merged; no new CI/CD/Docker/three-lane framework. Optional small interaction regression only when needed. No unauthorized Production, Active or elevation.
