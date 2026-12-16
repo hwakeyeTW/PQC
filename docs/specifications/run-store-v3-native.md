@@ -504,3 +504,33 @@ trusted writers, root or the same UID. The original strict/sticky, NOFOLLOW,
 0700/0600, same-device, local filesystem, identity, pinning, lock, cleanup,
 publication and recovery contracts and CLI error vocabulary remain unchanged.
 Actual Controller/XFS/ACL/group trust and release QA remain subject to #28.
+
+## NTC R2: environment diagnostics and Playbook reservation
+
+The earlier C1/C2 environmental admission conditions are superseded by
+Issue #137 R2 for every shared Store root. Root mode/owner, ancestor mode,
+optional trusted ancestor policy, access/default ACL observations (including
+unknown/error), and unlisted filesystem type are bounded anonymous
+`STORE_*` warning codes, available as `RunStore.environment_warnings`.
+They do not themselves deny admission and are not PQC assessment evidence.
+No existing owner, mode, ACL or mount is repaired. Actual open, path identity,
+new private slots, no-follow/no-replace, ownership, exclusive locks, I/O and
+durability failures are still errors. A mode or ACL warning is not evidence
+of filesystem support or confidentiality. New directories and files remain
+0700/0600; mode repair of a new directory uses the pinned inode, not its
+mutable name in a shared parent. Formal NFS/CIFS/Controller QA remains pending.
+
+The internal `RunStore._begin_playbook(invocation=..., scope=..., run_id=...)`
+accepts a trusted controller's opaque in-process invocation identity and
+closed scope (targets, flags, limits, profile, optional authority). It
+reserves an exclusive run directory and writer lock and commits a sealed
+`ANSIBLE_PLAYBOOK_V1` initial journal before returning. The retained
+`PlaybookReservation` has no dispatch or finalization authority;
+`handoff(invocation=..., scope=...)` validates the same live invocation,
+scope, pinned root/run/lock and unchanged journal once. N3a must extend
+that same retained run rather than create another reservation; callers own
+close on every exit. Failed initialization may leave an unpublished
+directory (collision remains reserved); owned descriptors close, never
+a fabricated manifest. Existing reader/writer formats remain unchanged.
+Native worker FD isolation, full writer/recovery and CLI enablement remain
+subsequent tasks.

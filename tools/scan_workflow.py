@@ -82,7 +82,14 @@ def _store_fds(store, writer, pid):
     m.require(all(type(fd) is int and fd > 2 for fd in (root, run, lock))
               and len({root, run, lock}) == 3, 'INVALID_STORE_DATA')
     device = store._device
-    identities = (_identity(m._check_dir(root, device)),
+    # Root environmental metadata is diagnostic; the retained Store
+    # identity and device still bind the Controller-owned descriptor.
+    store._check_v3_root()
+    root_stat = os.fstat(root)
+    m.require((root_stat.st_dev, root_stat.st_ino) == store._v3_root_identity
+              and root_stat.st_dev == device and stat.S_ISDIR(root_stat.st_mode),
+              'INVALID_STORE_DATA')
+    identities = (_identity(root_stat),
                   _identity(m._check_dir(run, device)),
                   _identity(m._stat_file(lock, device)))
     m.require(len(set(identities)) == 3 and

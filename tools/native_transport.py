@@ -1421,6 +1421,17 @@ def _stage(ctx, run_id, name, stage, expected, identity, horizon, cancelled, *, 
             local_clean = False
             receipt = None
             batch._latch_snapshot_cleanup()
+    # Only a joined, group-clean worker can supply a checked receipt.
+    if (workflow is not None and local_clean and receipt is not None and reason == 'COMMAND_OK'
+            and receipt['cleanup_confirmed'] is True and fact['start_state'] == 'STARTED'
+            and workflow.failure is None and isolation[2].value == 1
+            and not batch._snapshot_poisoned() and not batch._remote_poisoned()
+            and not cancelled() and time.monotonic() < end):
+        try:
+            with batch._absolute_guard(end):
+                worker.close()
+        except (Exception, batch._Deadline):
+            local_clean, receipt = False, None
     if cancelled():
         reason, receipt = 'INTERRUPTED', None
     if fact is not None:
