@@ -12,13 +12,17 @@ from contextlib import ExitStack, contextmanager
 import hashlib
 import os
 import re
-import secrets
 import stat
 
 
 _GEN = 'portal-v7'
 _V7_UNDERSCORE_NAMES = {'crypto_indexes.json', 'asset_indexes.json', 'scan_summary.json'}
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+# Keep the lexical ID and case-insensitive reserved names of the V7 Run Store;
+# this does not establish the caller's run provenance.
+_RUN_ID = r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}'
+_RESERVED_RUN_IDS = {'con', 'prn', 'aux', 'nul', *(f'com{i}' for i in range(1, 10)),
+                     *(f'lpt{i}' for i in range(1, 10))}
 
 
 def _require(ok):
@@ -31,6 +35,23 @@ def _local_root(value=None):
     _require(type(path) is str and path.startswith('/') and len(path) <= 4096
              and path.isprintable() and all(p not in ('', '.', '..') for p in path[1:].split('/')))
     return path
+
+
+def _stage_leaf(run_id):
+    if (type(run_id) is not str or not re.fullmatch(_RUN_ID, run_id)
+            or run_id.casefold() in _RESERVED_RUN_IDS):
+        raise ValueError('INVALID_RUN_ID')
+    identity = str(os.geteuid()).encode('ascii') + b'\0' + run_id.encode('ascii')
+    return 'pqc-portal-' + hashlib.sha256(b'PQC-PORTAL-LOCAL-STAGE-V1\0' + identity).hexdigest()
+
+
+def _owner_report_index(run_id, *, local_root=None):
+    """Locate a confirmed retained report for the original effective UID only.
+
+    No existence, completeness or access check. This fixed digest is not a
+    secret or access control; do not print the resulting private path.
+    """
+    return os.path.join(_local_root(local_root), _stage_leaf(run_id), 'index.html')
 
 
 def _root(fd, destination_fd, path):
@@ -127,8 +148,12 @@ def _stage_report(local_fd, destination_fd, report, *, local_root=None):
                 _bound(parent, name, fd, device)
                 return fd
 
-            leaf = 'pqc-portal-' + secrets.token_hex(16)
-            tree = create(local_fd, leaf)
+            leaf = _stage_leaf(report.run_id)
+            try:
+                tree = create(local_fd, leaf)
+            except FileExistsError:
+                # Never reopen a prior stage or imply a new retained report.
+                raise ValueError('LOCAL_STAGE_EXISTS') from None
             gen = create(tree, _GEN)
             pins = {(fd, k): _write(fd, k, b, device)
                     for fd, files in ((gen, pages), (tree, top)) for k, b in files.items()}

@@ -22,7 +22,7 @@ def sample(tmp_path):
                **{'portal-v7/' + k: b for k, b in files.items()}}
     entries = tuple(dict(name=k, size=len(b), sha256=hashlib.sha256(b).hexdigest())
                     for k, b in sorted(content.items()))
-    report = SimpleNamespace(index=content['index.html'], css=content['portal.css'],
+    report = SimpleNamespace(run_id='native-' + 'a' * 32, index=content['index.html'], css=content['portal.css'],
                              files=files, entries=entries)
     src = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -55,15 +55,23 @@ def test_selection(sample):
             with local._stage_report(src, other, report, local_root=value):
                 pytest.fail('invalid selection fell back')
     assert not list(root.iterdir())
+    for invalid in ('', 'bad.name', 'CoM1', 'LPT9', 'a' * 65, True):
+        with pytest.raises(ValueError, match='^INVALID_RUN_ID$'):
+            local._owner_report_index(invalid, local_root=root)
 
 
 @pytest.mark.parametrize('outcome', ['NOT_PUBLISHED', 'UNCONFIRMED'])
 def test_only_confirmed_invocation_removed(sample, outcome):
     root, src, dst, report, content = sample
+    other = SimpleNamespace(**{**vars(report), 'run_id': 'native-' + 'b' * 32})
+    retained_index = Path(local._owner_report_index(report.run_id, local_root=root))
+    sent_index = Path(local._owner_report_index(other.run_id, local_root=root))
     with local._stage_report(src, dst, report, local_root=root) as first, \
-            local._stage_report(src, dst, report, local_root=root) as second:
+            local._stage_report(src, dst, other, local_root=root) as second:
         saved, sent = Path(first.owner_path), Path(second.owner_path)
         assert saved != sent and saved.parent == sent.parent == root
+        assert retained_index == saved / 'index.html' and sent_index == sent / 'index.html'
+        assert report.run_id not in saved.name and other.run_id not in sent.name
         assert os.path.samestat(os.fstat(first.fd), saved.stat())
         _check(saved, content)
         _check(sent, content)
@@ -73,6 +81,24 @@ def test_only_confirmed_invocation_removed(sample, outcome):
             first.finish('PUBLISHED')
     assert list(root.iterdir()) == [saved]
     _check(saved, content)
+    assert Path(local._owner_report_index(report.run_id, local_root=root)) == retained_index
+    assert retained_index.read_bytes() == content['index.html'] and not sent_index.exists()
+
+
+def test_existing_stage_is_not_reused(sample):
+    root, src, dst, report, content = sample
+    with local._stage_report(src, dst, report, local_root=root) as stage:
+        assert stage.finish('UNCONFIRMED') == 'LOCAL_REPORT_RETAINED'
+    prior = Path(stage.owner_path)
+    changed = SimpleNamespace(**{**vars(report), 'index': b'new index'})
+    changed_content = {**content, 'index.html': changed.index}
+    changed.entries = tuple(dict(name=k, size=len(b), sha256=hashlib.sha256(b).hexdigest())
+                            for k, b in sorted(changed_content.items()))
+    with pytest.raises(ValueError, match='^LOCAL_STAGE_EXISTS$'):
+        with local._stage_report(src, dst, changed, local_root=root):
+            pytest.fail('existing stage reopened')
+    assert list(root.iterdir()) == [prior]
+    _check(prior, content)
 
 
 def test_delivery_exception_preserves_local(sample):
