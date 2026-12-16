@@ -2,7 +2,7 @@ name: One-time synthetic ACL environment preflight
 on:
   push:
     branches: ['probe/acl-synthetic-20261216-r1']
-    paths: ['.github/workflows/acl-synthetic-preflight-once.yml']
+    paths: ['.github/acl-preflight/trigger-20261216-r1.txt']
 permissions: {}
 jobs:
   environment-only:
