@@ -1,0 +1,46 @@
+name: One-time synthetic ACL environment preflight
+on:
+  push:
+    branches: ['probe/acl-synthetic-20261216-r1']
+    paths: ['.github/workflows/acl-synthetic-preflight-once.yml']
+permissions: {}
+jobs:
+  environment-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Check non-root identity mapping and synthetic POSIX ACL
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          printf 'Non-root account: uid=%s gid=%s\n' "$(id -u)" "$(id -g)"
+          printf 'uid_map\n'
+          cat /proc/self/uid_map
+          printf 'gid_map\n'
+          cat /proc/self/gid_map
+          for tool in setfacl getfacl; do
+            command -v "$tool" >/dev/null || { printf 'BLOCKED: %s missing\n' "$tool"; exit 2; }
+          done
+          synthetic_id=42421
+          test "$(id -u)" -ne "$synthetic_id"
+          test "$(id -g)" -ne "$synthetic_id"
+          for map in /proc/self/uid_map /proc/self/gid_map; do
+            awk -v check="$synthetic_id" '$1 <= check && check - $1 < $3 {ok=1} END {exit !ok}' "$map" ||
+              { printf 'BLOCKED: representative synthetic ID is unmapped\n'; exit 2; }
+          done
+          umask 077
+          d=$(mktemp -d "$RUNNER_TEMP/pqc-acl-synthetic.XXXXXXXX")
+          trap 'rm -f -- "$d/probe"; rmdir -- "$d"' EXIT
+          printf 'synthetic ACL metadata only\n' > "$d/probe"
+          setfacl -m "u:$synthetic_id:---,g:$synthetic_id:---" "$d/probe"
+          acl=$(getfacl -c -n "$d/probe")
+          grep -Fx "user:$synthetic_id:---" <<< "$acl"
+          grep -Fx "group:$synthetic_id:---" <<< "$acl"
+          setfacl -x "u:$synthetic_id,g:$synthetic_id" "$d/probe"
+          acl=$(getfacl -c -n "$d/probe")
+          if grep -Eq "^(user|group):$synthetic_id:" <<< "$acl"; then
+            printf 'FAIL: named entries remained after removal\n'
+            exit 1
+          fi
+          printf 'PASS_SCOPED: environment-only synthetic POSIX ACL round trip\n'
