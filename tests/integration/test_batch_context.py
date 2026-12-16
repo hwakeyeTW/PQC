@@ -8263,6 +8263,14 @@ def test_native_transport_entry_cli_root_denial(native,monkeypatch,tmp_path,caps
     elif kind=='relative':args[i]='relative-root'
     elif kind=='missing':args[i]=str(root/'missing')
     else:monkeypatch.setattr(rs,'_fs_type',lambda fd: -1)
+    if kind in ('mode', 'filesystem'):
+        code,result=_entry_cli_invoke(f,capsys,argv=args,rc=0)
+        warning = 'STORE_ROOT_PERMISSIONS' if kind=='mode' else 'STORE_FILESYSTEM_UNVERIFIED'
+        assert warning in f[4][0][0].environment_warnings
+        assert result['publication_state']=='PUBLISHED' and f[3]()==[['--list']] and f[2].exists()
+        with rs.RunStore(root) as store:
+            assert store.open_v3('entry-cli').manifest['batch_rc']==0
+        return
     code,result=_entry_cli_invoke(f,capsys,argv=args,rc=8)
     assert result['reason_code']=='ROOT_OPEN_FAILED' and result['stage']=='ROOT_OPEN'
     assert result['publication_state']=='NOT_STARTED' and result['batch_rc'] is result['run_state'] is None
@@ -10277,9 +10285,11 @@ def test_store_path_c1_native_root_denial(native, monkeypatch, tmp_path, capsys,
     import stat
     from tools import run_store as rs
     env = 'PQC_STORE_TRUSTED_ANCESTORS'
-    f = _entry_cli_fixture(native, monkeypatch, tmp_path)
-    root = f[1]; parent = root.parent
-    parent.chmod(0o775)
+    # Keep the unrelated SSH config/provider under their original private
+    # ancestor; only the report parent is part of this policy scenario.
+    parent = tmp_path/'store-parent'; parent.mkdir(mode=0o700)
+    f = _entry_cli_fixture(native, monkeypatch, tmp_path, report_parent=parent)
+    root = f[1]; parent.chmod(0o775)
     entry = dict(path=str(parent), uid=parent.stat().st_uid, gid=parent.stat().st_gid)
     monkeypatch.delenv(env, raising=False)
     if kind == 'empty': monkeypatch.setenv(env, '[]')
@@ -10296,12 +10306,11 @@ def test_store_path_c1_native_root_denial(native, monkeypatch, tmp_path, capsys,
             monkeypatch.setattr(os, 'getxattr', lookup)
         monkeypatch.setenv(env, json.dumps([entry]))
     count = len(os.listdir('/proc/self/fd')); before = parent.stat()
-    code, result = _entry_cli_invoke(f, capsys, rc=8)
-    assert result['reason_code'] == 'ROOT_OPEN_FAILED' and result['stage'] == 'ROOT_OPEN'
-    assert result['publication_state'] == 'NOT_STARTED' and result['batch_rc'] is result['run_state'] is None
-    assert result['store_code'] == 'UNSAFE_ANCESTOR'
+    code, result = _entry_cli_invoke(f, capsys, rc=0)
+    warnings = f[4][0][0].environment_warnings
+    assert 'STORE_ANCESTOR_PERMISSIONS' in warnings
+    assert result['publication_state']=='PUBLISHED' and f[3]()==[['--list']] and f[2].exists()
     assert 'synthetic-policy-sentinel' not in json.dumps(result) and str(parent) not in json.dumps(result)
-    assert not f[3]() and not f[4] and not f[5] and not f[2].exists() and not list(root.iterdir())
     after = parent.stat()
     assert (before.st_mode,before.st_uid,before.st_gid,before.st_ino,before.st_ctime_ns) == (
             after.st_mode,after.st_uid,after.st_gid,after.st_ino,after.st_ctime_ns)
@@ -10324,7 +10333,9 @@ def test_store_path_c1_native_offline_consumers(native, monkeypatch, tmp_path, c
     # The same bytes remain protected if the next invocation opts out.
     root = parent/'private-store'; before = _b4c_disk(root/'entry-cli')
     monkeypatch.delenv('PQC_STORE_TRUSTED_ANCESTORS')
-    with pytest.raises(rs.StoreError, match='^UNSAFE_ANCESTOR$'): rs.RunStore(root)
+    with rs.RunStore(root) as store:
+        assert 'STORE_ANCESTOR_PERMISSIONS' in store.environment_warnings
+        assert store.open_v3('entry-cli').manifest['run_id']=='entry-cli'
     assert _b4c_disk(root/'entry-cli') == before
 
 
@@ -10353,14 +10364,12 @@ def test_store_path_c2_native_acl_writer_denial(native, monkeypatch, tmp_path, c
     entry['acl_writers']['gids'] = []
     monkeypatch.setenv('PQC_STORE_TRUSTED_ANCESTORS', json.dumps([entry]))
     before = parent.stat(); root_before = f[1].stat(); count = len(os.listdir('/proc/self/fd'))
-    code, result = _entry_cli_invoke(f, capsys, rc=8)
-    assert result['reason_code'] == 'ROOT_OPEN_FAILED' and result['stage'] == 'ROOT_OPEN'
-    assert result['store_code'] == 'UNSAFE_ANCESTOR' and result['publication_state'] == 'NOT_STARTED'
-    assert result['batch_rc'] is result['run_state'] is None
-    assert not f[3]() and not f[4] and not f[5] and not f[2].exists() and not list(f[1].iterdir())
+    code, result = _entry_cli_invoke(f, capsys, rc=0)
+    assert 'STORE_ANCESTOR_POLICY_UNVERIFIED' in f[4][0][0].environment_warnings
+    assert result['publication_state']=='PUBLISHED' and f[3]()==[['--list']] and f[2].exists()
     assert str(parent) not in json.dumps(result) and '42421' not in json.dumps(result)
     def identity(s): return (s.st_dev,s.st_ino,s.st_mode,s.st_uid,s.st_gid,s.st_ctime_ns)
-    assert identity(parent.stat()) == identity(before) and identity(f[1].stat()) == identity(root_before)
+    assert identity(parent.stat()) == identity(before) and identity(f[1].stat())[:-1] == identity(root_before)[:-1]
     assert os.getxattr(parent, 'system.posix_acl_access') == acl
     assert len(os.listdir('/proc/self/fd')) == count
 
@@ -10380,10 +10389,12 @@ def test_store_path_c2_native_acl_offline_consumers(native, monkeypatch, tmp_pat
     root = parent/'private-store'; before = _b4c_disk(root/'entry-cli'); catalog = _b4c_catalog_bytes(root)
     entry['acl_writers']['gids'] = []
     monkeypatch.setenv('PQC_STORE_TRUSTED_ANCESTORS', json.dumps([entry]))
-    for call in (lambda: rs.RunStore(root), lambda: cat.build_catalog(root,with_v3=True),
-                 lambda: portal.render_run(root,'entry-cli',with_portal_v7=True),
-                 lambda: checker.check_portal(root,with_v3=True)):
-        with pytest.raises(rs.StoreError, match='^UNSAFE_ANCESTOR$'): call()
+    with rs.RunStore(root) as store:
+        assert 'STORE_ANCESTOR_POLICY_UNVERIFIED' in store.environment_warnings
+        assert store.open_v3('entry-cli').manifest['run_id']=='entry-cli'
+    cat.build_catalog(root,with_v3=True)
+    portal.render_run(root,'entry-cli',with_portal_v7=True)
+    assert checker.check_portal(root,with_v3=True)['checked_runs']==1
     assert before == _b4c_disk(root/'entry-cli') and catalog == _b4c_catalog_bytes(root)
 
 

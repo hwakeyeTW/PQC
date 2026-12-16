@@ -1095,3 +1095,87 @@ def test_native_store_b2b_r1_exclusive_recovery(native, monkeypatch, root, mode)
             assert recovered.manifest['finished_at'] is None and recovered.manifest['batch_rc'] is None
             assert 'native-run-facts.json' not in recovered.artifacts
         with pytest.raises(store.StoreError): s.recover_v3(rid)
+
+
+def _playbook_test_scope():
+    return {'target_ids': ['fixture.example.invalid'],
+            'flags': {'fixture.example.invalid': {f: f == 'pqc_collect_packages'
+                                                  for f in store.NATIVE_COLLECTORS}},
+            'profile': 'baseline', 'limits': dict(LIMITS),
+            'inventory_authority_id': 'fixture-authority'}
+
+
+def test_n2b2a_playbook_reservation_same_run(tmp_path):
+    import os
+    import stat
+    root = tmp_path / 'reports'
+    root.mkdir(mode=0o755)
+    scope = _playbook_test_scope()
+    invocation = object()
+    with store.RunStore(root) as s:
+        with s._begin_playbook(invocation=invocation, scope=scope, run_id='assessment-run') as r:
+            fd, lock = r._fd, r._lock
+            run = root / r.run_id
+            assert stat.S_IMODE(run.stat().st_mode) == 0o700
+            assert stat.S_IMODE((run / 'journal.json').stat().st_mode) == 0o600
+            assert stat.S_IMODE((run / '.writer.lock').stat().st_mode) == 0o600
+            competing = store._lock_file(r._fd, '.writer.lock', s._device)
+            try:
+                with pytest.raises(store.StoreError, match='RUN_BUSY'):
+                    store._flock(competing)
+            finally:
+                os.close(competing)
+            with pytest.raises(store.StoreError, match='RUN_ID_COLLISION'):
+                s._begin_playbook(invocation=object(), scope=scope, run_id=r.run_id)
+            with pytest.raises(store.StoreError, match='PLAYBOOK_RESERVATION_AUTHORITY'):
+                r.handoff(invocation=object(), scope=scope)
+            bad = copy.deepcopy(scope); bad['flags']['fixture.example.invalid']['pqc_collect_packages'] = False
+            with pytest.raises(store.StoreError, match='PLAYBOOK_RESERVATION_AUTHORITY'):
+                r.handoff(invocation=invocation, scope=bad)
+            data = r.handoff(invocation=invocation, scope=scope)
+            assert data['journal_version'] == 'ANSIBLE_PLAYBOOK_V1'
+            assert data['scope'] == scope and data['run_id'] == r.run_id
+            assert {'severity': 'WARNING', 'reason_code': 'STORE_ROOT_PERMISSIONS'} in data['warnings']
+            assert (run.stat().st_dev, run.stat().st_ino) == r._run_identity
+            assert not (run / 'run_manifest.json').exists()
+            with pytest.raises(store.StoreError, match='PLAYBOOK_RESERVATION_AUTHORITY'):
+                r.handoff(invocation=invocation, scope=scope)
+        for owned in (fd, lock):
+            with pytest.raises(OSError): os.fstat(owned)
+
+
+@pytest.mark.parametrize('fault', ['write', 'interrupt', 'run-replacement', 'root-replacement', 'lock-replacement', 'journal-change', 'root-lock-replacement'])
+def test_n2b2a_playbook_reservation_failure(tmp_path, monkeypatch, fault):
+    import os
+    root = tmp_path / 'reports'; root.mkdir(mode=0o755)
+    scope = _playbook_test_scope(); invocation = object()
+    count = len(os.listdir('/proc/self/fd'))
+    with store.RunStore(root) as s:
+        if fault in ('write', 'interrupt', 'root-lock-replacement'):
+            original = store._write
+            def fail(*args, **kwargs):
+                if fault == 'interrupt': raise KeyboardInterrupt
+                if fault == 'root-lock-replacement':
+                    (root / '.reservation.lock').rename(root / 'old-reservation.lock')
+                    (root / '.reservation.lock').touch(mode=0o600)
+                    return original(*args, **kwargs)
+                raise OSError('fixture')
+            monkeypatch.setattr(store, '_write', fail)
+            with pytest.raises(KeyboardInterrupt if fault == 'interrupt' else store.StoreError):
+                s._begin_playbook(invocation=invocation, scope=scope, run_id='assessment-run')
+        else:
+            with s._begin_playbook(invocation=invocation, scope=scope, run_id='assessment-run') as r:
+                run = root / r.run_id
+                if fault == 'root-replacement':
+                    root.rename(tmp_path / 'old-root'); root.mkdir(mode=0o755)
+                elif fault == 'run-replacement':
+                    run.rename(root / 'old-run'); run.mkdir(mode=0o700)
+                elif fault == 'journal-change':
+                    (run / 'journal.json').write_bytes(b'{}')
+                else:
+                    (run / '.writer.lock').rename(run / 'old-lock')
+                    (run / '.writer.lock').touch(mode=0o600)
+                with pytest.raises(store.StoreError):
+                    r.handoff(invocation=invocation, scope=scope)
+        assert not list(tmp_path.rglob('run_manifest.json'))
+    assert len(os.listdir('/proc/self/fd')) == count

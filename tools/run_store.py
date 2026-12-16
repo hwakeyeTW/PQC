@@ -424,7 +424,7 @@ def _check_access_acl(raw, mode, writers):
                     for qualifier, perm in named[tag].items()), 'UNSAFE_ANCESTOR')
 
 
-def _check_trusted_ancestor(fd, s, expected):
+def _check_trusted_ancestor(fd, s, expected, diagnostics=None):
     uid, gid, writers = expected
     require((s.st_uid, s.st_gid) == (uid, gid) and s.st_uid in (0, os.geteuid()) and
             not s.st_mode & stat.S_IWOTH, 'UNSAFE_ANCESTOR')
@@ -438,6 +438,8 @@ def _check_trusted_ancestor(fd, s, expected):
     except (AttributeError, NotImplementedError, TypeError, ValueError):
         raise StoreError('UNSAFE_ANCESTOR') from None
     else:
+        if diagnostics is not None:
+            diagnostics.add('STORE_ACL_PRESENT')
         require(writers is not None, 'UNSAFE_ANCESTOR')
         _check_access_acl(raw, s.st_mode, writers)
     try:
@@ -489,7 +491,42 @@ def _open_dir(parent, name, device, *, ancestor=False, trusted_ancestor=None):
         raise
 
 
-def _root(path):
+def _root_metadata(fd, diagnostics, *, ancestor=False, trusted_ancestor=None):
+    # The root's existing permissions are environmental metadata, unlike
+    # the permissions of our newly created private run directories/files.
+    st = os.fstat(fd)
+    require(stat.S_ISDIR(st.st_mode) and st.st_nlink > 0, 'UNSAFE_DIRECTORY')
+    mode = stat.S_IMODE(st.st_mode)
+    if ancestor:
+        if not (st.st_uid in (0, os.geteuid()) and
+                (not mode & 0o022 or (st.st_uid == 0 and mode & stat.S_ISVTX))):
+            diagnostics.add('STORE_ANCESTOR_PERMISSIONS')
+        if trusted_ancestor is not None:
+            try:
+                _check_trusted_ancestor(fd, st, trusted_ancestor, diagnostics)
+            except StoreError:
+                diagnostics.add('STORE_ANCESTOR_POLICY_UNVERIFIED')
+                diagnostics.add('STORE_ACL_UNVERIFIED')
+    elif st.st_uid != os.geteuid() or mode != 0o700:
+        diagnostics.add('STORE_ROOT_PERMISSIONS')
+    names = ('system.posix_acl_default',) if trusted_ancestor is not None else (
+        'system.posix_acl_access', 'system.posix_acl_default')
+    for name in names:
+        try:
+            os.getxattr(fd, name)
+        except OSError as exc:
+            if exc.errno != errno.ENODATA:
+                diagnostics.add('STORE_ACL_UNVERIFIED')
+        except (AttributeError, NotImplementedError, TypeError, ValueError):
+            diagnostics.add('STORE_ACL_UNVERIFIED')
+        else:
+            diagnostics.add('STORE_ACL_PRESENT')
+    return st
+
+
+def _root(path, *, diagnostics=None):
+    # No filesystem-type or environmental policy grants or denies access.
+    # The actual open, directory identity, locks and durability remain gates.
     _linux()
     try: path = os.fspath(path)
     except TypeError: raise StoreError('INVALID_ROOT') from None
@@ -497,18 +534,43 @@ def _root(path):
             '\x00' not in path, 'INVALID_ROOT')
     parts = path[1:].split('/')
     require(all(p not in ('', '.', '..') for p in parts), 'INVALID_ROOT')
-    allowed = _trusted_ancestors(parts)
+    if diagnostics is None:
+        diagnostics = set()
+    try:
+        allowed = _trusted_ancestors(parts)
+    except StoreError:
+        allowed = {}
+        diagnostics.add('STORE_ANCESTOR_POLICY_UNVERIFIED')
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        _check_dir(fd, ancestor=True)
+        _root_metadata(fd, diagnostics, ancestor=True)
         prefix = ''
         for i, name in enumerate(parts):
             prefix += '/' + name
-            nxt = _open_dir(fd, name, None, ancestor=i < len(parts)-1,
-                            trusted_ancestor=allowed.get(prefix))
-            os.close(fd)
-            fd = nxt
-        require(_fs_type(fd) in LOCAL_FS, 'UNSUPPORTED_FILESYSTEM')
+            _storage_point()
+            try:
+                nxt = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
+                              os.O_CLOEXEC, dir_fd=fd)
+            except FileNotFoundError:
+                raise
+            except OSError:
+                raise StoreError('UNSAFE_DIRECTORY') from None
+            try:
+                st = _root_metadata(nxt, diagnostics, ancestor=i < len(parts)-1,
+                                    trusted_ancestor=allowed.get(prefix))
+                named = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                require((st.st_dev, st.st_ino) == (named.st_dev, named.st_ino),
+                        'STORE_IDENTITY_CHANGED')
+            except BaseException:
+                os.close(nxt)
+                raise
+            previous, fd = fd, nxt
+            _close_owned(previous)
+        try:
+            if _fs_type(fd) not in LOCAL_FS:
+                diagnostics.add('STORE_FILESYSTEM_UNVERIFIED')
+        except (StoreError, OSError):
+            diagnostics.add('STORE_FILESYSTEM_UNVERIFIED')
         return fd
     except BaseException:
         os.close(fd)
@@ -568,25 +630,46 @@ def _sync(fd):
 def _mkdir(parent, name, device):
     _storage_point()
     os.mkdir(name, mode=0o700, dir_fd=parent)
-    # Only the just-created exclusive directory in a checked private parent.
-    # Do not change the process umask, or repair an existing destination.
     created = os.stat(name, dir_fd=parent, follow_symlinks=False)
     require(stat.S_ISDIR(created.st_mode) and created.st_uid == os.geteuid() and
             created.st_dev == device, 'UNSAFE_DIRECTORY')
-    if stat.S_IMODE(created.st_mode) != 0o700:
-        try: os.chmod(name, 0o700, dir_fd=parent, follow_symlinks=False)
-        except (NotImplementedError, ValueError):
-            raise StoreError('UNSUPPORTED_FILESYSTEM') from None
-    fd = _open_dir(parent, name, device)
+    # Never chmod by pathname, especially under a shared parent. Do not
+    # repair group/other-accessible replacements. Inherited setgid or a
+    # restrictive umask may require repair only on the verified opened inode.
+    require(not stat.S_IMODE(created.st_mode) & 0o077, 'UNSAFE_DIRECTORY')
+    pin = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW |
+                  os.O_CLOEXEC, dir_fd=parent)
+    fd = None
     try:
-        require(os.fstat(fd).st_ino == created.st_ino, 'UNSAFE_DIRECTORY')
+        def same(descriptor):
+            current = os.fstat(descriptor)
+            named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            require((current.st_dev, current.st_ino) ==
+                    (created.st_dev, created.st_ino) ==
+                    (named.st_dev, named.st_ino) and current.st_uid == os.geteuid()
+                    and stat.S_ISDIR(current.st_mode), 'UNSAFE_DIRECTORY')
+            return current
+        current = same(pin)
+        pinned_path = '/proc/self/fd/' + str(pin)
+        if stat.S_IMODE(current.st_mode) != 0o700:
+            require(not stat.S_IMODE(current.st_mode) & 0o077, 'UNSAFE_DIRECTORY')
+            # The proc FD alias refers to the pinned inode, never the mutable
+            # parent/name. O_PATH permits restrictive umask (even mode 000).
+            os.chmod(pinned_path, 0o700)
+        same(pin)
+        fd = os.open(pinned_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        _check_dir(fd, device)
+        same(fd)
         _sync(fd)
         _sync(parent)
+        same(fd)
         _storage_point()
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
+        owned_pin, pin = pin, None
+        _close_owned(owned_pin)
+        result, fd = fd, None
+        return result
+    finally:
+        _close_owned(fd, pin)
 
 
 def _remove_owned_temp(parent, name, identity):
@@ -1505,17 +1588,32 @@ def _read_publication(fd, device, manifest, rid, *, frozen_scope, stage_fd=None,
 
 
 class RunStore:
-    """Open an existing Owner-approved 0700 root; no automatic root repair.
+    """Open an existing Owner-approved root; environmental warnings only.
 
     API arguments are trusted caller data, never Inventory or report paths.
     Use as a context manager. Writers have independent pinned descriptors.
     """
     @_public
     def __init__(self, root):
-        self._fd = _root(root)
-        root_stat = os.fstat(self._fd)
-        self._device = root_stat.st_dev
-        self._v3_root_identity = (root_stat.st_dev, root_stat.st_ino)
+        self._environment_diagnostics = set()
+        try:
+            self._root_path = os.fspath(root)
+        except TypeError:
+            raise StoreError('INVALID_ROOT') from None
+        self._fd = _root(self._root_path, diagnostics=self._environment_diagnostics)
+        try:
+            root_stat = os.fstat(self._fd)
+            self._device = root_stat.st_dev
+            self._v3_root_identity = (root_stat.st_dev, root_stat.st_ino)
+        except BaseException:
+            _close_owned(self._fd)
+            self._fd = None
+            raise
+
+    @property
+    def environment_warnings(self):
+        """Bounded anonymous operational metadata, not assessment evidence."""
+        return tuple(sorted(self._environment_diagnostics))
 
     def __enter__(self): return self
     def __exit__(self, *exc): self.close()
@@ -1525,7 +1623,9 @@ class RunStore:
 
     def _check(self):
         require(self._fd is not None, 'STORE_CLOSED')
-        _check_dir(self._fd, self._device)
+        root = _root_metadata(self._fd, self._environment_diagnostics)
+        require((root.st_dev, root.st_ino) == self._v3_root_identity,
+                'STORE_IDENTITY_CHANGED')
 
     @_public
     def begin(self, *, run_id=None, run_kind, evidence_schema_version, source,
@@ -1639,6 +1739,12 @@ class RunStore:
         return run_store_v3.begin_native(self, session=session)
 
     @_public
+    def _begin_playbook(self, *, invocation, scope, run_id):
+        """Reserve an unpublished native Playbook run; no dispatch or writer API."""
+        from tools import run_store_v3
+        return run_store_v3.begin_playbook(self, invocation=invocation, scope=scope, run_id=run_id)
+
+    @_public
     def open_v3(self, run_id):
         """Explicit offline V3 core verification; return a verified snapshot."""
         from tools import run_store_v3
@@ -1658,9 +1764,7 @@ class RunStore:
 
     def _check_v3_root(self):
         self._check()
-        root = _check_dir(self._fd, self._device)
-        require((root.st_dev, root.st_ino) == self._v3_root_identity and root.st_nlink > 0,
-                'STORE_IDENTITY_CHANGED')
+        # _check now validates the pinned root separately from private slots.
 
     @contextmanager
     def _locked_v3_run(self, rid, *, shared):

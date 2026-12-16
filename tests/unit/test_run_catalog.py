@@ -543,7 +543,11 @@ def test_root_contract_rejects_relative_symlink_and_mode(root):
         assert cli(p).returncode == 1
         assert not list(root.iterdir())
     root.chmod(0o755)
-    assert cli(root).returncode == 1 and not list(root.iterdir())
+    with rs.RunStore(root) as store:
+        assert 'STORE_ROOT_PERMISSIONS' in store.environment_warnings
+    assert cli(root).returncode == 0
+    assert (root / cat.JSON).is_file() and (root / cat.HTML).is_file()
+    assert stat.S_IMODE(root.stat().st_mode) == 0o755
 
 
 def catalog_state(root):

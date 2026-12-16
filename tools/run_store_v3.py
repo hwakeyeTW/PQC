@@ -367,6 +367,172 @@ class _NativeGrant:
         self.check(writer)
 
 
+PLAYBOOK_CONTRACT = 'ANSIBLE_PLAYBOOK_V1'
+
+
+def _playbook_scope(scope):
+    # Controller-owned data from the actual native scope binding. This
+    # reservation validates and freezes the data; it does not authorize tasks.
+    m.require(type(scope) is dict and set(scope) in (
+        {'target_ids', 'flags', 'limits', 'profile'},
+        {'target_ids', 'flags', 'limits', 'profile', 'inventory_authority_id'}),
+        'INVALID_SHAPE')
+    targets = scope['target_ids']
+    m.require(type(targets) is list and 1 <= len(targets) <= 10 and
+              all(m._match(t, m.TARGET) for t in targets) and
+              len(set(targets)) == len(targets), 'INVALID_TARGET')
+    m._enum(scope['profile'], ('baseline', 'extended'))
+    limits = scope['limits']
+    m._keys(limits, 'max_hosts forks serial ssh_timeout_s command_timeout_s')
+    m._int(limits['max_hosts'], len(targets), 10)
+    m._int(limits['forks'], 1, 2)
+    m._int(limits['serial'], 2, 2)
+    m._int(limits['ssh_timeout_s'], 15, 15)
+    m._int(limits['command_timeout_s'], 30, 30)
+    flags = scope['flags']
+    m.require(type(flags) is dict and set(flags) == set(targets), 'PROFILE_FLAGS')
+    for row in flags.values():
+        m.require(type(row) is dict and set(row) == set(m.NATIVE_COLLECTORS)
+                  and all(type(v) is bool for v in row.values()), 'PROFILE_FLAGS')
+    authority = scope.get('inventory_authority_id')
+    if authority is not None:
+        evidence.REF.check(authority, '$identity.authority')
+    return m._json_bytes(scope, 65536)
+
+
+class PlaybookReservation:
+    """Controller-owned, unpublished same-run handoff; not a dispatch grant.
+
+    N3a consumes this same retained reservation, not a second RunStore.begin.
+    No public writer, finalization, or recovery is available here.
+    """
+    def __init__(self, store, invocation, run_id, scope_raw, fd, lock, journal):
+        self._store, self._invocation = store, invocation
+        self._pid = os.getpid()
+        self._run_id, self._scope_raw = run_id, scope_raw
+        self._fd, self._lock, self._journal = fd, lock, journal
+        self._root_identity = store._v3_root_identity
+        self._run_identity = self._identity(fd)
+        self._lock_identity = self._identity(lock)
+        self._consumed = False
+
+    @staticmethod
+    def _identity(fd):
+        st = os.fstat(fd)
+        return st.st_dev, st.st_ino
+
+    @property
+    def run_id(self):
+        return self._run_id
+
+    def __copy__(self):
+        raise m.StoreError('PLAYBOOK_RESERVATION_AUTHORITY')
+
+    def __deepcopy__(self, memo):
+        raise m.StoreError('PLAYBOOK_RESERVATION_AUTHORITY')
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        m.require(self._pid == os.getpid(), 'PLAYBOOK_RESERVATION_AUTHORITY')
+        fd, lock = self._fd, self._lock
+        self._fd = self._lock = None
+        m._close_owned(lock, fd)
+
+    def _check(self):
+        m.require(self._pid == os.getpid() and self._fd is not None
+                  and self._lock is not None, 'PLAYBOOK_RESERVATION_AUTHORITY')
+        self._store._check_v3_root()
+        root = m._root(self._store._root_path)
+        try:
+            m.require(self._identity(root) == self._root_identity ==
+                      self._store._v3_root_identity, 'STORE_IDENTITY_CHANGED')
+        finally:
+            m._close_owned(root)
+        _recheck_directory(self._store._fd, self.run_id, self._fd, self._store._device)
+        st = m._stat_file(self._lock, self._store._device)
+        named = m._check_file_stat(os.stat('.writer.lock', dir_fd=self._fd,
+                                  follow_symlinks=False), self._store._device)
+        m.require(self._identity(self._fd) == self._run_identity and
+                  (st.st_dev, st.st_ino) == self._lock_identity ==
+                  (named.st_dev, named.st_ino), 'RUN_IDENTITY_CHANGED')
+        m.require(not m._exists(self._fd, 'run_manifest.json'), 'ALREADY_EXISTS')
+
+    @m._public
+    def handoff(self, *, invocation, scope):
+        """One check/consume for the retained Controller; no descriptor export."""
+        m.require(invocation is self._invocation and not self._consumed and
+                  _playbook_scope(scope) == self._scope_raw,
+                  'PLAYBOOK_RESERVATION_AUTHORITY')
+        self._check()
+        raw = m._read(self._fd, 'journal.json', self._store._device, MANIFEST_BYTES)
+        m.require(raw == self._journal, 'ARTIFACT_CHANGED')
+        self._check()
+        self._consumed = True
+        return m._unseal(raw, MANIFEST_BYTES)
+
+
+def begin_playbook(store, *, invocation, scope, run_id):
+    # The trusted controller retains an opaque instance identity; no
+    # inventory, serializable token or supplied boolean can grant a reservation.
+    m.require(type(invocation) is object, 'PLAYBOOK_RESERVATION_AUTHORITY')
+    m._rid(run_id)
+    scope_raw = _playbook_scope(scope)
+    store._check_v3_root()
+    root_lock = fd = lock = None
+    reservation = None
+    try:
+        root_lock = m._lock_file(store._fd, '.reservation.lock', store._device, create=True)
+        m._flock(root_lock, wait=True)
+        root_stat = m._stat_file(root_lock, store._device)
+        def check_root_lock():
+            current = m._stat_file(root_lock, store._device)
+            named = m._check_file_stat(os.stat('.reservation.lock', dir_fd=store._fd,
+                                      follow_symlinks=False), store._device)
+            m.require((root_stat.st_dev, root_stat.st_ino) ==
+                      (current.st_dev, current.st_ino) ==
+                      (named.st_dev, named.st_ino), 'STORE_IDENTITY_CHANGED')
+        check_root_lock()
+        m.require(not any(n.casefold() == run_id.casefold() for n in
+                          m._entries(store._fd, m.MAX_ROOT_ENTRIES)), 'RUN_ID_COLLISION')
+        try:
+            fd = m._mkdir(store._fd, run_id, store._device)
+        except FileExistsError:
+            raise m.StoreError('RUN_ID_COLLISION') from None
+        lock = m._lock_file(fd, '.writer.lock', store._device, create=True)
+        m._flock(lock)
+        journal = {'journal_version': PLAYBOOK_CONTRACT,
+                   'run_id': run_id, 'run_kind': 'NATIVE_SCAN',
+                   'state': 'RESERVED', 'reserved_at': _clock(),
+                   'invocation_id': secrets.token_hex(32),
+                   'root_identity': [str(x) for x in store._v3_root_identity],
+                   'scope': m._loads(scope_raw, 65536),
+                   'warnings': [{'severity': 'WARNING', 'reason_code': code}
+                                for code in store.environment_warnings]}
+        raw = m._seal(journal, MANIFEST_BYTES)
+        reservation = PlaybookReservation(store, invocation, run_id, scope_raw, fd, lock, raw)
+        def check_reservation():
+            check_root_lock()
+            reservation._check()
+        check_reservation()
+        m._write(fd, 'journal.json', raw, store._device, before_publish=check_reservation)
+        check_reservation()
+        m.require(m._read(fd, 'journal.json', store._device, MANIFEST_BYTES) == raw,
+                  'ARTIFACT_CHANGED')
+        owned_root, root_lock = root_lock, None
+        m._close_owned(owned_root)
+        fd = lock = None
+        return reservation
+    finally:
+        if fd is not None and reservation is not None:
+            reservation._fd = reservation._lock = None
+        m._close_owned(lock, fd, root_lock)
+
+
 def begin_native(store, *, session):
     _session_check(session)
     _storage_authority(store, session)
@@ -1997,7 +2163,8 @@ def _core_stats(fd, lock, device, manifest, journal, plan, *, admission=None, de
 class _CoreBinding:
     """Private same-read binding. Only the actual verifier constructs it."""
     def __init__(self, store, rid, published, journal, plan, raw, signatures, seals, derived):
-        self.root = _dir_signature(store._fd, store._device, mutable=True)
+        store._check_v3_root()
+        self.root = store._v3_root_identity
         self.rid, self.published, self.journal, self.plan = rid, published, journal, plan
         self.raw, self.signatures, self.seals = raw, signatures, dict(seals)
         self.derived = derived
@@ -2007,7 +2174,8 @@ class _CoreBinding:
     def recheck(self, store, fd, lock, check, *, check_derived=False):
         check()
         device = store._device
-        m.require(_dir_signature(store._fd, device, mutable=True) == self.root, 'ARTIFACT_CHANGED')
+        store._check_v3_root()
+        m.require(store._v3_root_identity == self.root, 'ARTIFACT_CHANGED')
         m.require(m._json_bytes(self.published.manifest, MANIFEST_BYTES) == self.raw['run_manifest.json'] and
                   self.published.artifacts.keys() == self.artifacts.keys() and
                   all(self.published.artifacts[path] is raw for path, raw in self.artifacts.items()),
