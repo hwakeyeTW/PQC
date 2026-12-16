@@ -492,7 +492,14 @@ def _v3_download_metadata(published, files, batch):
     return tuple(_download_entry(name, files[name], rid) for name in sorted(_DOWNLOADS)), pairs
 
 
-def _assemble_v3_work(published):
+def _report_mode(report_only):
+    # Internal V7 presentation only. Keep connected calls and context unchanged.
+    _require(type(report_only) is bool)
+    return {'report_only': True} if report_only else {}
+
+
+def _assemble_v3_work(published, *, report_only=False):
+    mode = _report_mode(report_only)
     _require(type(published) is run_store.PublishedRun)
     # C4b-1 typed admission runs in the named projectors, before retention
     # and partitioning. No historical 32 MiB input limit or Store reopening.
@@ -505,7 +512,7 @@ def _assemble_v3_work(published):
         run_store._id(hid)
     out = _Buffers()
     _, pages = portal_asset_indexes._render_asset_projection(assets, portal_v5=True,
-        page_limit=_MAX_HTML, total_limit=min(_MAX_HTML_TOTAL, _MAX_BUNDLE))
+        page_limit=_MAX_HTML, total_limit=min(_MAX_HTML_TOTAL, _MAX_BUNDLE), **mode)
     _require(set(pages) == {'certificates.html', 'services.html'})
     for name, raw in pages.items():
         out.page(name, raw)
@@ -516,7 +523,7 @@ def _assemble_v3_work(published):
     _, pages, exports = export_summary._render_summary_projection(summary, portal_v5=True,
         page_limit=_MAX_HTML, html_limit=_MAX_HTML_TOTAL - out.html,
         bundle_limit=_MAX_BUNDLE - out.total, bounded_exports=True,
-        json_limit=_MAX_JSON, csv_limit=_MAX_CSV, csv_total_limit=_MAX_CSV_TOTAL - out.csv)
+        json_limit=_MAX_JSON, csv_limit=_MAX_CSV, csv_total_limit=_MAX_CSV_TOTAL - out.csv, **mode)
     _require(assets['run_id'] == crypto['run_id'] == summary['run']['run_id'] == rid
              and set(summary['expected_host_ids']) == set(ids) == set(summary['hosts'])
              and summary['assessed'] is assets['assessed'] is crypto['assessed']
@@ -538,10 +545,10 @@ def _assemble_v3_work(published):
     return _V3Assembly(published, batch, summary, out, downloads)
 
 
-def _assemble_v3_buffers(published):
+def _assemble_v3_buffers(published, *, report_only=False):
     """Completed V3-only private assembly; no public reader or publication."""
     try:
-        return _assemble_v3_work(published)
+        return _assemble_v3_work(published, **_report_mode(report_only))
     except (run_store.StoreError, cbom_generation.CBOMGenerationError) as exc:
         code = ('PORTAL_PAYLOAD_SIZE_LIMIT' if exc.code in (
             'PORTAL_PAYLOAD_SIZE_LIMIT', 'SUMMARY_SIZE_LIMIT', 'ASSET_INDEX_SIZE_LIMIT',
@@ -561,11 +568,12 @@ def _assemble_v3_payload(published):
 
 
 
-def _assemble_v3_render_work(published):
+def _assemble_v3_render_work(published, *, report_only=False):
     # One trusted assembly. Preserve its original 9+2h files and metadata.
     # The completed state is local to this call, never a caller-supplied proof.
     from tools import portal_search
-    state = _assemble_v3_buffers(published)
+    mode = _report_mode(report_only)
+    state = _assemble_v3_buffers(published, **mode)
     context = render_portal._V3RenderContext(published, state)
     m = published.manifest
     rid, ids = m['run_id'], m['expected_host_ids']
@@ -588,7 +596,7 @@ def _assemble_v3_render_work(published):
     index, css, core = render_portal._render_v5_core(
         published, context.crypto, page_limit=page_cap, html_limit=html,
         bundle_limit=remaining, json_limit=_MAX_JSON, downloads=state.downloads,
-        reverse_inputs=(context.assets, context.summary), v3_context=context)
+        reverse_inputs=(context.assets, context.summary), v3_context=context, **mode)
     core_html = {'hosts.html', 'algorithms.html', 'libraries.html'} | {hid + '.html' for hid in ids}
     _require(type(core) is dict and set(core) == core_html | {'crypto_indexes.json'}
              and not (set(core) & expected))
@@ -612,7 +620,7 @@ def _assemble_v3_render_work(published):
     remaining = _MAX_BUNDLE - out.total - marker_size
     _require(html > 0 and remaining > 0, 'PORTAL_PAYLOAD_SIZE_LIMIT')
     search = portal_search._render_search_page(published, context.crypto, context.assets, context.summary,
-        page_limit=page_cap, html_limit=html, bundle_limit=remaining, v3_context=context)
+        page_limit=page_cap, html_limit=html, bundle_limit=remaining, v3_context=context, **mode)
     add('search.html', search, page_cap, is_html=True)
     _require(set(out.files) == expected | set(core) | {'index.html', 'portal.css', 'search.html'})
     _require(out.total + marker_size <= _MAX_BUNDLE and out.html + marker_size <= html_cap
@@ -626,10 +634,10 @@ def _assemble_v3_render_work(published):
     return _RenderPayload(rid, index, css, files, entries)
 
 
-def _assemble_v3_render_payload(published):
+def _assemble_v3_render_payload(published, *, report_only=False):
     """Private complete V7 buffers of one verified V3 snapshot, not publication."""
     try:
-        return _assemble_v3_render_work(published)
+        return _assemble_v3_render_work(published, **_report_mode(report_only))
     except (run_store.StoreError, cbom_generation.CBOMGenerationError) as exc:
         code = ('PORTAL_PAYLOAD_SIZE_LIMIT' if exc.code in (
             'PORTAL_PAYLOAD_SIZE_LIMIT', 'SUMMARY_SIZE_LIMIT', 'ASSET_INDEX_SIZE_LIMIT',

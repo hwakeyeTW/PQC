@@ -606,13 +606,16 @@ def _v5_download_context(downloads, rid, ids, raw):
 
 
 def _render_v5_core(published, projection, *, page_limit, html_limit, bundle_limit, json_limit,
-                    downloads=None, reverse_inputs=None, portal_v6=False, v3_context=None):
+                    downloads=None, reverse_inputs=None, portal_v6=False, v3_context=None, report_only=False):
     """Fixed private root/nested buffers, no receipt, marker, or publication.
 
     Only the trusted assembler supplies the existing verified projection and
     remaining byte budgets. No path, additional Store.open or reassessment.
     """
     from tools import portal_indexes as indexes
+    run_store.require(type(report_only) is bool and (not report_only or v3_context is not None),
+                      'PORTAL_PAYLOAD_INVALID')
+    presentation = {'report_only': True} if report_only else {}
     run_store.require(type(portal_v6) is bool and
                       (not portal_v6 or (downloads is not None and reverse_inputs is not None)),
                       'PORTAL_PAYLOAD_INVALID')
@@ -658,7 +661,7 @@ def _render_v5_core(published, projection, *, page_limit, html_limit, bundle_lim
                               pivots.expected_hosts == tuple(published.manifest['expected_host_ids']),
                               'PORTAL_PAYLOAD_INVALID')
         crypto_pages = indexes._render_crypto_projection(projection, page_limit=page_cap,
-                                                       total_limit=min(html, remaining), pivots=pivots)
+                                                       total_limit=min(html, remaining), pivots=pivots, **presentation)
         run_store.require(set(crypto_pages) == set(_CRYPTO_PAGES), 'INVALID_CRYPTO_INDEX_PUBLICATION')
         for name in _CRYPTO_PAGES:
             raw = crypto_pages[name]
@@ -682,7 +685,7 @@ def _render_v5_core(published, projection, *, page_limit, html_limit, bundle_lim
             mode = {'portal_v7': True} if (root_v7 or (v3_context is not None and template == 'host.html.j2')) else {'portal_v6': True} if root_v6 else {}
             for chunk in env.get_template(template).generate(
                     v=v, portal_v2=True, portal_v3=True, portal_v4=True, portal_v5=True,
-                    crypto_backlinks=backlinks, private_navigation=navigation, **mode, **context):
+                    crypto_backlinks=backlinks, private_navigation=navigation, **mode, **presentation, **context):
                 raw = chunk.encode('utf-8')
                 run_store.require(len(raw) <= limit - len(out), 'PORTAL_SIZE_LIMIT')
                 out.extend(raw)

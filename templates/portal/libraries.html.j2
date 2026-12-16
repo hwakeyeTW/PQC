@@ -9,7 +9,7 @@
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header class="masthead"><div class="wrap"><p class="brand">PQC Report Portal</p>
-<nav aria-label="Breadcrumb"><a href="../../index.html">History</a> / <a href="../index.html">{{ p.run_id }}</a> / <span aria-current="page">Libraries and packages</span></nav></div></header>
+<nav aria-label="Breadcrumb">{% if report_only|default(false) %}<span>Cross-Run History: out of scope</span>{% else %}<a href="../../index.html">History</a>{% endif %} / <a href="../index.html">{{ p.run_id }}</a> / <span aria-current="page">Libraries and packages</span></nav></div></header>
 <main id="main" class="wrap">
 <section class="hero"><h1>Libraries and packages</h1><p>Recorded inventory and saved evidence, not a readiness score or proof of service library use.</p>
 {% if pivots|default(none) is not none %}<nav class="jump" aria-label="Run sections"><a href="hosts.html">Hosts</a><a href="algorithms.html">Algorithms</a><a href="libraries.html" aria-current="page">Libraries</a><a href="certificates.html">Certificates</a><a href="services.html">Services</a><a href="findings.html">Findings</a><a href="coverage.html">Coverage</a></nav>{% else %}<nav class="jump"><a href="hosts.html">Host list</a><a href="algorithms.html">Algorithms</a></nav>{% endif %}

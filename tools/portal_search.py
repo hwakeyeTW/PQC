@@ -690,13 +690,15 @@ def _stream(chunks, limit):
 
 
 def _render_search_page(published, crypto, assets, summary, *, page_limit, html_limit, bundle_limit,
-                        v3_context=None):
+                        v3_context=None, report_only=False):
     """Render one private search.html within trusted remaining byte budgets.
 
     SEARCH-B owns charging the complete generation/receipt and activating it.
     No partial buffer is returned on a failure. No public path or flag exists.
     """
     try:
+        _require(type(report_only) is bool and (not report_only or v3_context is not None))
+        presentation = {'report_only': True} if report_only else {}
         limit = _byte_limit(page_limit, html_limit, bundle_limit)
         _require(limit > 0, 'PORTAL_PAYLOAD_SIZE_LIMIT')
         mode = {} if v3_context is None else {'v3_context': v3_context}
@@ -706,7 +708,7 @@ def _render_search_page(published, crypto, assets, summary, *, page_limit, html_
                                undefined=StrictUndefined).get_template('search.html.j2')
         return _stream(template.generate(run_id=search.rid, tables=tables, ids=search.ids,
             hosts=search.hosts, assessed=published.assessed is not None,
-            flags_known=summary['flags_known'], source=_source(search.m['source'])), limit)
+            flags_known=summary['flags_known'], source=_source(search.m['source']), **presentation), limit)
     except run_store.StoreError as exc:
         if exc.code == 'PORTAL_PAYLOAD_SIZE_LIMIT':
             raise

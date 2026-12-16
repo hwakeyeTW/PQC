@@ -519,10 +519,12 @@ def _validate_summary_v5_hosts(p):
 
 def _render_summary_projection(p, *, portal_v5=False, page_limit=None,
                                html_limit=None, bundle_limit=None, bounded_exports=False,
-                               json_limit=None, csv_limit=None, csv_total_limit=None):
+                               json_limit=None, csv_limit=None, csv_total_limit=None, report_only=False):
     # Fixed private caller only. No new projection or public authority.
     _require(type(portal_v5) is bool and type(bounded_exports) is bool
-             and (not bounded_exports or portal_v5))
+             and (not bounded_exports or portal_v5)
+             and type(report_only) is bool and (not report_only or bounded_exports))
+    presentation = {'report_only': True} if report_only else {}
     if portal_v5:
         for cap in (page_limit, html_limit, bundle_limit):
             _require(cap is None or (type(cap) is int and cap >= 0), 'SUMMARY_SIZE_LIMIT')
@@ -563,7 +565,8 @@ def _render_summary_projection(p, *, portal_v5=False, page_limit=None,
                 cap = min([cap, *(v for v in (page_limit, html_limit, bundle_limit)
                                   if v is not None)])
             out = _Bytes(cap)
-            for chunk in env.get_template(name + '.html.j2').generate(p=p, portal_v5=portal_v5):
+            for chunk in env.get_template(name + '.html.j2').generate(
+                    p=p, portal_v5=portal_v5, **presentation):
                 out.write(chunk)
             pages[name + '.html'] = out.finish()
             if portal_v5:
