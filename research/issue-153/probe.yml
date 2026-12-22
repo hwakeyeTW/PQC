@@ -1,0 +1,36 @@
+---
+- name: Controller aggregation feasibility (synthetic only)
+  hosts: synthetic_targets
+  gather_facts: false
+  connection: local
+  strategy: linear
+  tasks:
+    - name: Sample a local synthetic task result
+      fixture_probe:
+        case: "{{ fixture_case }}"
+      register: probe_receipt
+      no_log: true
+      ignore_unreachable: "{{ retain_unreachable | default(false) | bool }}"
+
+    - name: Write selected-host projection locally
+      ansible.builtin.template:
+        src: result.json.j2
+        dest: "{{ output_dir }}/result.json"
+        mode: '0600'
+      run_once: true
+      delegate_to: localhost
+      vars:
+        ansible_connection: local
+      diff: false
+
+    - name: Render the same JSON as minimal HTML locally
+      ansible.builtin.template:
+        src: result.html.j2
+        dest: "{{ output_dir }}/result.html"
+        mode: '0600'
+      run_once: true
+      delegate_to: localhost
+      vars:
+        ansible_connection: local
+        verified_view: "{{ lookup('ansible.builtin.file', output_dir ~ '/result.json') | from_json }}"
+      diff: false

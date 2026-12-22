@@ -1,0 +1,14 @@
+{%- set ns = namespace(rows=[], collected=0) -%}
+{%- for alias in ansible_play_hosts_all -%}
+  {%- set p = hostvars[alias].probe_receipt | default({}) -%}
+  {%- if p is mapping and p.unreachable | default(false) is sameas true -%}
+    {%- set state = 'UNREACHABLE' -%}
+  {%- elif p is mapping and p.fixture_ok | default(false) is sameas true and not (p.failed | default(false) or p.skipped | default(false)) -%}
+    {%- set state = 'COLLECTED' -%}
+    {%- set ns.collected = ns.collected + 1 -%}
+  {%- else -%}
+    {%- set state = 'NO_RESULT' -%}
+  {%- endif -%}
+  {%- set ns.rows = ns.rows + [{'host': alias, 'state': state}] -%}
+{%- endfor -%}
+{{ {'run_id': fixture_run, 'coverage': ('NONE' if ns.collected == 0 else 'COMPLETE' if ns.collected == ns.rows | length else 'PARTIAL'), 'rows': ns.rows} | to_nice_json }}

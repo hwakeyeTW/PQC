@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Synthetic projection</title>
+<p id="run">{{ verified_view.run_id | e }}</p>
+<p id="coverage">{{ verified_view.coverage | e }}</p>
+<table><tbody>
+{% for row in verified_view.rows %}
+<tr><td>{{ row.host | e }}</td><td>{{ row.state | e }}</td></tr>
+{% endfor %}
+</tbody></table></html>

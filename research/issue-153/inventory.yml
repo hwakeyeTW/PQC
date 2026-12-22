@@ -1,0 +1,9 @@
+all:
+  children:
+    synthetic_targets:
+      hosts:
+        fx_first: {}
+        fx_second: {}
+        fx_excluded: {}
+      vars:
+        ansible_connection: local
